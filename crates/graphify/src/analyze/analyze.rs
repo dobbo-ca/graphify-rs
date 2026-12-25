@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gostd::strings;
 
 use crate::detect::{SUPPORTED_EXTENSIONS, is_document};
+use crate::extract::is_schema_id;
 use crate::model::{Attributes, Confidence, Edge, Graph, Node, Relation, Text};
 
 /// Go `g.Nodes[id]` on a missing id: the zero `Node`.
@@ -574,7 +575,11 @@ pub(crate) fn method_ids(g: &Graph) -> HashSet<&str> {
     };
     g.edges()
         .iter()
-        .filter(|e| e.relation == Relation::METHOD || e.relation == Relation::CONTAINS && owned(e))
+        .filter(|e| {
+            e.relation == Relation::METHOD
+                // `schema.f()` is no method of its schema (D-972).
+                || e.relation == Relation::CONTAINS && !is_schema_id(&e.source) && owned(e)
+        })
         .map(|e| e.target.as_str())
         .collect()
 }
@@ -595,6 +600,10 @@ fn is_file_node_by(
     if n.label.is_empty() {
         return false;
     }
+    // A schema holds its objects as a file does (D-972).
+    if is_schema_id(id) {
+        return true;
+    }
     if !n.source_file.is_empty() && crate::graph::is_file_node_label(&n.label, &n.source_file) {
         return true;
     }
@@ -602,7 +611,12 @@ fn is_file_node_by(
     if n.label.strip_suffix("()").is_some_and(method) {
         return true;
     }
-    if n.label.ends_with("()") && degree(id) <= 1 {
+    // The edge of its schema makes no function a real entity.
+    let in_schema = || {
+        let ids = g.node_ids();
+        (g.neighbor_indexes(id).iter()).any(|&w| is_schema_id(&ids[w as usize]))
+    };
+    if n.label.ends_with("()") && (degree(id) <= 1 || degree(id) == 2 && in_schema()) {
         return true;
     }
     false

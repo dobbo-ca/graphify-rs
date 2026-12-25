@@ -59,6 +59,7 @@ mod rust;
 mod scala;
 mod shopify_json;
 mod sql;
+pub(crate) use sql::is_schema_id;
 mod swift;
 mod terraform;
 mod type_context;

@@ -1,7 +1,8 @@
 //! SQL (`.sql`) as upstream 0.9.133 `extractors/sql.py`: tables, views, routines, triggers and
 //! indexes of the tree-sitter-sql grammar, and a text scan for what the grammar cannot parse.
 //! Python's lookarounds, which `gostd::regexp` lacks, are checks on the match here. [`bind_stubs`]
-//! is the SQL part of upstream `_rewire_unique_stub_nodes`; D-970.
+//! is the SQL part of upstream `_rewire_unique_stub_nodes`; D-970. [`bind_schemas`] gives each
+//! schema one node that contains the objects named in it (D-972).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -16,10 +17,14 @@ use super::builder::{Builder, parse_root};
 use super::extract::Result;
 use crate::idutil::make_id;
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Loc, Node as GraphNode, line, rel};
+use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation, line, rel};
 
 /// One name part: double-quoted, T-SQL bracketed (`]]` is a literal `]`) or bare.
 const PART: &str = r#"(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\p{L}\p{N}_$]+)"#;
+
+/// A `CREATE SCHEMA` up to the name, which is the group; a backticked name can hold what `IDENT`
+/// cannot.
+const CREATE_SCHEMA: &str = r"CREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:TRANSIENT|EXTERNAL)\s+)?SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:AUTHORIZATION\s+)?((?:`[^`\n]+`|IDENT)(?:\s*\.\s*`[^`\n]+`)*)";
 
 /// The characters of Python's `\s`; RE2's is ASCII, without `\v`.
 const SPACE: &str = r"\t-\r\x1c-\x1f \x{85}\p{Z}";
@@ -47,7 +52,23 @@ macro_rules! patterns {
     };
 }
 
+/// What marks a schema node and its edge to an object until [`bind_schemas`], so that no name
+/// resolution before it sees them: the node's `file_type` and the edge's relation.
+const SCHEMA_MARK: &str = "sql_schema";
+/// No [`make_id`] id holds a `:`, so a schema id is no table, file or symbol.
+const SCHEMA_ID: &str = "sql:schema:";
+
+/// Whether `id` is a schema node, also with the prefix of a merged graph.
+pub(crate) fn is_schema_id(id: &str) -> bool {
+    id.contains(SCHEMA_ID)
+}
+
 patterns! {
+    NAME_PART = &format!("`[^`\n]+`|{PART}");
+    SCHEMA_DDL = &format!(r"(?i)\b{CREATE_SCHEMA}");
+    // T-SQL cannot run CREATE SCHEMA inside a batch, so scripts put it in a string.
+    SCHEMA_EXEC = &format!(r"(?i)\bEXEC(?:UTE)?\s*(?:IMMEDIATE\s+)?\(?\s*(?:(?:\[?sys\]?\s*\.\s*)?\[?sp_executesql\]?\s+)?N?'\s*{CREATE_SCHEMA}");
+    DOTTED = r"^IDENT";
     ROUTINE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:FUNCTION|PROC(?:EDURE)?)\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
     TRIGGER = r"(?is)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)(?:\b|.*?NONWORD)ON\s+(IDENT)";
     TABLE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
@@ -273,6 +294,58 @@ fn clean_part(part: &str) -> String {
     part.strip_suffix(']').unwrap_or(part).replace("]]", "]")
 }
 
+/// The schema a qualified name (`schema.obj`, `db.schema.obj`) is in, as written. Text that is no
+/// dotted name (`tempdb.dbo.#t`, a name the grammar cut) has none.
+fn schema_of(name: &str) -> Option<&str> {
+    // The grammar takes the opening backtick of BigQuery's `` `project.dataset.table` `` for a
+    // part of the first name. With less than three parts the name may be cut at a `-`.
+    let open = name.matches('`').count() == 1 && name.starts_with('`');
+    let name = if open { &name[1..] } else { name };
+    let (mut parts, mut end) = (Vec::new(), 0);
+    for m in captures(&NAME_PART, name) {
+        let (a, b) = m[0]?;
+        let gap: String = name[end..a].split(is_space).collect();
+        match gap.as_str() {
+            "" if parts.is_empty() => {}
+            "." if !parts.is_empty() => {}
+            // T-SQL `db..obj` names no schema.
+            ".." => parts.clear(),
+            // An Oracle database link.
+            "@" => break,
+            _ => return None,
+        }
+        parts.push(&name[a..b]);
+        end = b;
+    }
+    let rest = trim_space(&name[end..]);
+    let whole = rest.is_empty() || rest.starts_with('@');
+    let least = if open { 3 } else { 2 };
+    (whole && parts.len() >= least).then(|| parts[parts.len() - 2])
+}
+
+/// A name part without its quotes.
+fn unquote(part: &str) -> String {
+    for q in ["\"", "`"] {
+        if let Some(p) = part.strip_prefix(q).and_then(|p| p.strip_suffix(q)) {
+            return p.replace(&q.repeat(2), q);
+        }
+    }
+    clean_part(part)
+}
+
+/// Whether `name` is a path into the alias of a table (`FROM orders o, o.items`), so what stands
+/// before its dot is no schema. `FROM hr.emp hr JOIN hr.dept` names the schema.
+fn aliased<'a>(name: &str, table: impl Fn(&str) -> Option<&'a str>) -> bool {
+    let first = captures(&NAME_PART, name)
+        .first()
+        .map(|m| to_lower(&unquote(group(name, m, 0))));
+    name.contains('.')
+        && first.is_some_and(|first| {
+            table(&first)
+                .is_some_and(|t| schema_of(t).is_none_or(|s| to_lower(&unquote(s)) != first))
+        })
+}
+
 /// Upstream `_clean_ident`: the label of a name, T-SQL brackets removed.
 fn clean_ident(name: &str) -> String {
     if let Some((table, link)) = name.split_once('@') {
@@ -345,8 +418,9 @@ fn tail(s: &str, n: usize) -> &str {
 }
 
 /// Upstream `_routine_body_refs`: `(relation, table, offset)` of each table a masked routine
-/// body reads or writes. With `plsql` a bare `INTO` names a variable.
-fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize)> {
+/// body reads or writes, and whether the table is a path into an alias. With `plsql` a bare `INTO`
+/// names a variable.
+fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize, bool)> {
     let mut non_tables: HashSet<String> = fields(BODY_NON_TABLES)
         .into_iter()
         .map(str::to_string)
@@ -447,7 +521,10 @@ fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize)> {
     }
     refs.sort();
     refs.into_iter()
-        .map(|(at, relation, name)| (relation, name, at))
+        .map(|(at, relation, name)| {
+            let path = aliased(&name, |a| aliases.get(a).copied());
+            (relation, name, at, path)
+        })
         .collect()
 }
 
@@ -656,10 +733,45 @@ impl<'s> Sql<'s> {
         });
     }
 
-    fn add_node(&mut self, id: &str, label: &str, at: usize) {
+    /// `name` is the object's name as written, which says its schema.
+    fn add_node(&mut self, id: &str, label: &str, name: &str, at: usize) {
         if self.b.seen.insert(id.to_string()) {
             self.push_node(id, label, Some(at));
             self.b.contains(id, Self::loc(at));
+            self.in_schema(id, name, Self::loc(at));
+        }
+    }
+
+    /// The node of the schema called `part`, made on first use; `None` when `part` names nothing.
+    fn schema(&mut self, part: &str, at: Option<usize>) -> Option<String> {
+        if !names(part) {
+            return None;
+        }
+        let id = format!("{SCHEMA_ID}{}", make_id(&[part]));
+        if self.b.seen.insert(id.clone()) {
+            self.push_node(&id, &unquote(part), at);
+            if let Some(n) = self.b.res.nodes.last_mut() {
+                n.file_type = SCHEMA_MARK.into();
+            }
+            if let Some(at) = at {
+                self.b.contains(&id, Self::loc(at));
+            }
+        }
+        Some(id)
+    }
+
+    /// The edge from the schema of a qualified `name` to `id`.
+    fn in_schema(&mut self, id: &str, name: &str, at: Loc) {
+        if let Some(schema) = schema_of(name).and_then(|part| self.schema(part, None)) {
+            self.b.res.edges.push(Edge {
+                source: schema.into(),
+                target: id.into(),
+                relation: rel(SCHEMA_MARK),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.b.src,
+                source_location: at,
+                ..Edge::default()
+            });
         }
     }
 
@@ -706,16 +818,28 @@ impl<'s> Sql<'s> {
     /// The node of a table named here: the definition in this file, else a node with no source
     /// file (upstream `_ref_stub`), which [`bind_stubs`] binds across files.
     fn table_ref(&mut self, name: &str) -> String {
+        self.table_in(name, name)
+    }
+
+    /// [`Sql::table_ref`], where `written` says the schema.
+    fn table_in(&mut self, name: &str, written: &str) -> String {
         if let Some(id) = self.tables.get(&norm_ident(name)) {
             return id.clone();
         }
-        self.stub(name)
+        self.stub(name, written)
     }
 
-    fn stub(&mut self, name: &str) -> String {
+    fn stub(&mut self, name: &str, written: &str) -> String {
         let id = make_id(&[name]);
         if !id.is_empty() && self.b.seen.insert(id.clone()) {
             self.push_node(&id, &clean_ident(name), None);
+            // `SELECT .. INTO NEW.total` writes a column of the trigger's row.
+            let record = ["new.", "old."]
+                .iter()
+                .any(|r| to_lower(written).starts_with(r));
+            if !record {
+                self.in_schema(&id, written, Loc::default());
+            }
         }
         id
     }
@@ -727,7 +851,7 @@ impl<'s> Sql<'s> {
             "create_table" => {
                 if let Some(name) = self.name_of(n) {
                     let id = make_id(&[&self.b.file, name]);
-                    self.add_node(&id, &clean_ident(name), at);
+                    self.add_node(&id, &clean_ident(name), name, at);
                     self.tables.insert(norm_ident(name), id.clone());
                     for col in kids(n) {
                         if col.kind() == "column_definitions" {
@@ -739,7 +863,7 @@ impl<'s> Sql<'s> {
             "create_view" => {
                 if let Some(name) = self.name_of(n) {
                     let id = make_id(&[&self.b.file, name]);
-                    self.add_node(&id, &clean_ident(name), at);
+                    self.add_node(&id, &clean_ident(name), name, at);
                     self.tables.insert(norm_ident(name), id.clone());
                     self.reads(n, &id);
                 }
@@ -751,7 +875,7 @@ impl<'s> Sql<'s> {
                     // The name's line: junk before the statement can open the node.
                     let at = row(obj);
                     let id = make_id(&[&self.b.file, name]);
-                    self.add_node(&id, &format!("{}()", clean_ident(name)), at);
+                    self.add_node(&id, &format!("{}()", clean_ident(name)), name, at);
                     self.routines.insert(norm_ident(name), id.clone());
                     self.routine_lines.insert(id.clone(), at);
                     self.reads(n, &id);
@@ -797,7 +921,7 @@ impl<'s> Sql<'s> {
                 }
                 if let Some(index) = index.filter(|i| names(i)) {
                     let id = make_id(&[&self.b.file, index]);
-                    self.add_node(&id, index, at);
+                    self.add_node(&id, index, index, at);
                     if let Some(table) = table {
                         let target = self.table_ref(table);
                         self.add_edge(&id, &target, "indexes", at);
@@ -870,7 +994,7 @@ impl<'s> Sql<'s> {
             return;
         };
         let id = make_id(&[&self.b.file, name]);
-        self.add_node(&id, name, at);
+        self.add_node(&id, name, name, at);
         if let Some(table) = table {
             let target = self.table_ref(table);
             self.add_edge(&id, &target, "triggers", at);
@@ -893,13 +1017,13 @@ impl<'s> Sql<'s> {
         }
         let id = make_id(&[&self.b.file, name]);
         if kind == "TRIGGER" {
-            self.add_node(&id, name, at);
+            self.add_node(&id, name, name, at);
             if let Some(m) = find(&FB_FOR, text, 0) {
                 let target = self.table_ref(group(text, &m, 1));
                 self.add_edge(&id, &target, "triggers", at);
             }
         } else {
-            self.add_node(&id, &format!("{name}()"), at);
+            self.add_node(&id, &format!("{name}()"), name, at);
         }
         let mut skip: HashSet<String> =
             "select where set dual null true false first skip rows next only lateral"
@@ -1060,8 +1184,10 @@ impl<'s> Sql<'s> {
     fn reads(&mut self, top: Node<'_>, caller: &str) {
         // The CTE names in force, and per node how many of them it sees.
         let mut ctes: Vec<String> = Vec::new();
-        let mut stack = vec![(top, 0)];
-        while let Some((n, depth)) = stack.pop() {
+        // Per FROM clause, the table of each alias; a node knows the clause that it is in.
+        let mut scopes: Vec<HashMap<String, String>> = vec![HashMap::new()];
+        let mut stack = vec![(top, 0, 0)];
+        while let Some((n, depth, mut scope)) = stack.pop() {
             ctes.truncate(depth);
             let children = kids(n);
             for c in children.iter().filter(|c| c.kind() == "cte") {
@@ -1072,6 +1198,22 @@ impl<'s> Sql<'s> {
                 {
                     ctes.push(norm_ident(self.read(name)));
                 }
+            }
+            if n.kind() == "from" {
+                let joined = children.iter().filter(|c| c.kind() == "join");
+                let relations = joined
+                    .flat_map(|c| kids(*c))
+                    .chain(children.iter().copied());
+                scope = scopes.len();
+                scopes.push(
+                    relations
+                        .filter(|c| c.kind() == "relation")
+                        .filter_map(|c| match self.table_of(c) {
+                            (Some(table), Some(alias)) => Some((to_lower(&unquote(alias)), table)),
+                            _ => None,
+                        })
+                        .collect(),
+                );
             }
             if matches!(n.kind(), "from" | "join") {
                 let mut prev: Option<Node<'_>> = None;
@@ -1092,10 +1234,11 @@ impl<'s> Sql<'s> {
                             continue;
                         }
                     }
-                    let (mut name, mut link) = (None, "");
+                    let (mut name, mut link, mut end) = (None, "", 0);
                     for cc in kids(c) {
                         if cc.kind() == "object_reference" {
                             name = Some(self.read(cc));
+                            end = cc.end_byte() as usize;
                         } else if cc.kind() == "identifier" && self.read(cc).starts_with('@') {
                             link = self.read(cc);
                         }
@@ -1103,13 +1246,24 @@ impl<'s> Sql<'s> {
                     let Some(name) = name else { continue };
                     let table = format!("{name}{link}");
                     if !is_temp(&table) && !ctes.contains(&norm_ident(&table)) {
-                        let target = self.table_ref(&table);
+                        let mut written = table.as_str();
+                        // The grammar cuts `server.db.schema.obj` after three parts.
+                        let start = end - name.len();
+                        if self.src[end..].starts_with('.')
+                            && let Some(m) = find(&DOTTED, &self.src[start..], 0)
+                        {
+                            written = group(&self.src[start..], &m, 0);
+                        }
+                        if aliased(written, |a| scopes[scope].get(a).map(String::as_str)) {
+                            written = "";
+                        }
+                        let target = self.table_in(&table, written);
                         self.add_edge(caller, &target, "reads_from", row(c));
                     }
                 }
             }
             let depth = ctes.len();
-            stack.extend(children.into_iter().rev().map(|c| (c, depth)));
+            stack.extend(children.into_iter().rev().map(|c| (c, depth, scope)));
         }
     }
 
@@ -1124,6 +1278,7 @@ impl<'s> Sql<'s> {
             }
         });
         let scan = root.has_error().then(|| scan_sql(self.src));
+        self.create_schemas(scan.as_ref());
         // A CREATE TABLE inside an ERROR never reaches the walk; its node comes later.
         if let Some((masked, idents)) = &scan {
             for m in captures(&TABLE, masked) {
@@ -1173,6 +1328,48 @@ impl<'s> Sql<'s> {
         }
     }
 
+    /// The `CREATE SCHEMA` statements, by text: the grammar fails on some forms.
+    fn create_schemas(&mut self, scan: Option<&(String, Vec<Span>)>) {
+        if !to_lower(self.src).contains("schema") {
+            return;
+        }
+        let own = scan.is_none().then(|| scan_sql(self.src));
+        let Some((masked, idents)) = scan.or(own.as_ref()) else {
+            return;
+        };
+        let src = self.src;
+        for (re, text) in [(&SCHEMA_DDL, masked.as_str()), (&SCHEMA_EXEC, src)] {
+            for m in captures(re, text) {
+                let Some((start, end)) = m[0] else { continue };
+                // An EXEC in a comment or a string is blank in the scan.
+                if in_ident(idents, &m) || masked.as_bytes()[start] == b' ' {
+                    continue;
+                }
+                let shown = to_upper(tail(&masked[..start], 20))
+                    .trim_end_matches(is_space)
+                    .ends_with("SHOW");
+                // `EXEC('CREATE SCHEMA app_' + @name)` gives a part of the name.
+                let more = text[end..]
+                    .trim_start_matches(is_space)
+                    .strip_prefix('\'')
+                    .map(|r| r.trim_start_matches(is_space));
+                let cut = more.is_some_and(|r| r.starts_with(['+', '|']));
+                let name = group(text, &m, 1);
+                // `GRANT CREATE SCHEMA TO joe`, `CREATE SCHEMA IF NOT EXISTS {{ name }}`.
+                let keyword = matches!(
+                    to_upper(name).as_str(),
+                    "AUTHORIZATION" | "FROM" | "IF" | "ON" | "TO"
+                );
+                if let Some(part) = captures(&NAME_PART, name).last()
+                    && !(shown || cut || keyword)
+                {
+                    let at = self.line_at(start);
+                    self.schema(group(name, part, 0), Some(at));
+                }
+            }
+        }
+    }
+
     /// The REFERENCES an ERROR pushed out of the tree, by text.
     fn late_references(&mut self) {
         let src = self.src;
@@ -1219,10 +1416,10 @@ impl<'s> Sql<'s> {
     ) {
         // An END inside a broken header ends the body before it starts.
         let text = masked.get(from..to).unwrap_or("");
-        for (relation, table, at) in body_refs(text, plsql) {
+        for (relation, table, at, path) in body_refs(text, plsql) {
             let target = match self.tables.get(&norm_ident(&table)) {
                 Some(id) => id.clone(),
-                None => self.stub(&clean_ident(&table)),
+                None => self.stub(&clean_ident(&table), if path { "" } else { &table }),
             };
             if seen.insert((relation, target.clone())) {
                 let at = self.line_at(from + at);
@@ -1307,7 +1504,7 @@ impl<'s> Sql<'s> {
             let id = make_id(&[&self.b.file, name]);
             // A routine the tree parsed cleanly keeps the tree's edges.
             let from_tree = self.b.seen.contains(&id);
-            self.add_node(&id, &format!("{}()", clean_ident(name)), at);
+            self.add_node(&id, &format!("{}()", clean_ident(name)), name, at);
             if from_tree && !self.error_routines.contains(&id) {
                 continue;
             }
@@ -1322,7 +1519,7 @@ impl<'s> Sql<'s> {
         for (is_body, start, end, package) in packages {
             let package_id = make_id(&[&self.b.file, package]);
             let first = self.line_at(start);
-            self.add_node(&package_id, &clean_ident(package), first);
+            self.add_node(&package_id, &clean_ident(package), package, first);
             let limit = body_end(end);
             let last = self.line_at(limit);
             for m in package_members(masked, end, limit) {
@@ -1343,6 +1540,8 @@ impl<'s> Sql<'s> {
                     let at = self.line_at(m.at);
                     let label = format!("{}.{}()", clean_ident(package), m.name);
                     self.push_node(&id, &label, Some(at));
+                    // A member is in the schema of its package.
+                    self.in_schema(&id, package, Self::loc(at));
                     self.add_edge(&package_id, &id, "contains", at);
                 }
                 if let Some(span) = m.body {
@@ -1364,7 +1563,7 @@ impl<'s> Sql<'s> {
                 continue;
             }
             let at = self.line_at(start);
-            self.add_node(&id, name, at);
+            self.add_node(&id, name, name, at);
             let target = self.table_ref(group(masked, &m, 2));
             self.add_edge(&id, &target, "triggers", at);
         }
@@ -1373,11 +1572,13 @@ impl<'s> Sql<'s> {
             if in_ident(idents, &m) {
                 continue;
             }
-            let Some((start, _)) = m[0] else { continue };
+            let Some((start, end)) = m[0] else { continue };
             let name = group(masked, &m, 1);
             let at = self.line_at(start);
             let id = make_id(&[&self.b.file, name]);
-            self.add_node(&id, &clean_ident(name), at);
+            // `tempdb.dbo.#t` is cut before the `#`.
+            let written = if name_ends(masked, end) { name } else { "" };
+            self.add_node(&id, &clean_ident(name), written, at);
         }
         self.sweep();
     }
@@ -1429,7 +1630,7 @@ pub(crate) fn bind_stubs(
         .iter()
         .filter(|r| is_sql(&r.file))
         .flat_map(|r| r.nodes.iter().map(|n| (r.file.as_str(), n)))
-        .filter(|(_, n)| n.source_file.is_empty())
+        .filter(|(_, n)| n.source_file.is_empty() && n.file_type != SCHEMA_MARK)
         .collect();
     if stubs.is_empty() {
         return;
@@ -1508,6 +1709,13 @@ pub(crate) fn bind_stubs(
     if remap.is_empty() {
         return;
     }
+    // The definition a stub binds to has its own schema.
+    let mark = rel(SCHEMA_MARK);
+    for part in edges.iter_mut() {
+        part.retain(|e| {
+            e.relation != mark || !remap.contains_key(&(e.source_file.as_str(), e.target.as_str()))
+        });
+    }
     for e in edges.iter_mut().flatten() {
         let from = e.source_file;
         if let Some(to) = remap.get(&(from.as_str(), e.source.as_str())) {
@@ -1528,6 +1736,44 @@ pub(crate) fn bind_stubs(
             !(n.source_file.is_empty()
                 && bound.contains(n.id.as_str())
                 && !used.contains(n.id.as_str()))
+        });
+    }
+}
+
+/// D-972: one node per schema name in the corpus, the one a `CREATE SCHEMA` made when there is
+/// one, and `contains` for the marked edges. A schema left with no file and no object goes.
+pub(crate) fn bind_schemas(nodes: &mut [Vec<GraphNode>], edges: &mut [Vec<Edge>]) {
+    let mut best: HashMap<String, bool> = HashMap::new();
+    for n in nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.file_type == SCHEMA_MARK)
+    {
+        *best.entry(n.id.to_string()).or_default() |= !n.source_file.is_empty();
+    }
+    if best.is_empty() {
+        return;
+    }
+    let mark = rel(SCHEMA_MARK);
+    let mut used: HashSet<String> = HashSet::new();
+    for e in edges.iter_mut().flatten().filter(|e| e.relation == mark) {
+        e.relation = Relation::CONTAINS;
+        used.insert(e.source.to_string());
+    }
+    let mut made: HashSet<String> = HashSet::new();
+    for part in nodes {
+        part.retain_mut(|n| {
+            if n.file_type != SCHEMA_MARK {
+                return true;
+            }
+            let id = n.id.as_str();
+            let sourced = !n.source_file.is_empty();
+            let keep =
+                sourced == best[id] && (sourced || used.contains(id)) && made.insert(id.into());
+            if keep {
+                n.file_type = "code".into();
+            }
+            keep
         });
     }
 }

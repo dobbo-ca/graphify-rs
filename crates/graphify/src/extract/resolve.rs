@@ -3242,6 +3242,7 @@ fn resolve_all(
     drop_taken_py_values(&mut nodes, &mut edges);
     rust_constructions(&nodes, &mut edges);
     super::idsalt::fold_cs_nested(&cs_halves, &mut nodes, &mut edges);
+    super::sql::bind_schemas(&mut nodes, &mut edges);
     (nodes, edges)
 }
 
