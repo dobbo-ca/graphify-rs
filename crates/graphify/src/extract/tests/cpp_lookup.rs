@@ -1866,12 +1866,28 @@ fn overloads_fold_only_as_a_whole() {
     let two = format!("{inc}void Svc::Put(double b) {{}}\n");
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one)]);
     assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    // #840: the overloads can lie in two files, and one can have its body in the class.
     let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &one), ("b.cpp", &two)]);
-    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
-    // One overload has its body in the class: the node there is a definition already.
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
     let inline = h.replace("(int a);", "(int a) {}");
     let (nodes, _) = node_attrs(&[("svc.h", &inline), ("svc.cpp", &two)]);
-    assert_eq!(count_of(&nodes, "Svc.Put()"), 2, "{nodes:?}");
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 1, "{nodes:?}");
+    // Two files that define one overload each way are two candidates: no fold.
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("a.cpp", &both), ("b.cpp", &two)]);
+    assert_eq!(count_of(&nodes, "Svc.Put()"), 3, "{nodes:?}");
+}
+
+// #840: an export macro is read as the return type, and a header includes its `.inl.hpp`.
+#[test]
+fn a_definition_folds_past_an_export_macro_and_from_an_included_inline_file() {
+    let h = "class Svc { public:\nCV_WRAP int Go(int n) const;\n};\n#include \"svc.inl.hpp\"\n";
+    let inl = "inline int Svc::Go(int n) const { return n; }\n";
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("svc.inl.hpp", inl)]);
+    assert_eq!(count_of(&nodes, "Svc.Go()"), 1, "{nodes:?}");
+    // The parameter types still decide.
+    let other = inl.replace("(int n)", "(long n)");
+    let (nodes, _) = node_attrs(&[("svc.h", h), ("svc.inl.hpp", &other)]);
+    assert_eq!(count_of(&nodes, "Svc.Go()"), 2, "{nodes:?}");
 }
 
 // No proof, no fold: each case differs from a folding one in one thing.

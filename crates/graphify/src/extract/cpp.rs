@@ -1402,7 +1402,7 @@ impl Cpp {
     /// there (an overload, or the inline definition) is the node already. `Counter();` and
     /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
     fn cpp_flush_decls(&mut self) {
-        // The id of the declarations' node, "" when the name has an inline definition.
+        // The id of the node of the declarations.
         let mut done: HashMap<(String, String), String> = HashMap::new();
         for d in std::mem::take(&mut self.late_decls) {
             let key = (d.type_id.clone(), d.name.clone());
@@ -1425,7 +1425,13 @@ impl Cpp {
                 .iter()
                 .any(|n| n.id == plain && (n.label == label || n.label == scoped))
             {
-                done.insert(key, String::new());
+                // The inline definition is the node: the overloads declared beside it
+                // can still be defined elsewhere, so their signatures are kept.
+                self.b
+                    .res
+                    .cpp_types
+                    .push(format!("Y\td\t{plain}\t{}\t{}\t{}", d.path, d.name, d.sig));
+                done.insert(key, plain);
                 continue;
             }
             let ctor_or_dtor = d.name.starts_with('~') || d.name == d.owner;
