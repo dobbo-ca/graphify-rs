@@ -127,6 +127,8 @@ echo "$corpora" | while read -r name url sha; do
   rm -rf "$w/src/.git"
   # Read each file once, so that the first run does not pay for the disk alone.
   find "$w/src" -type f -exec cat {} + >/dev/null
+  # Both tools distrust a file read under 2 s after its mtime: the first updates take the full path.
+  sleep 2
   measure "$name"
   if [ -f "$w/out-go/graph.json" ] && [ -f "$w/out-rs/graph.json" ]; then
     # shellcheck disable=SC2046 # two words each: the time and the memory
