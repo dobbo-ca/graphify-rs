@@ -414,7 +414,7 @@ fn test_a_renamed_annotation_keeps_its_context() {
             let ext = graph(&[("app.py", &app), ("models.py", MODELS)]);
             let got: Vec<(&str, &str)> = (ext.edges.iter())
                 .filter(|e| e.relation == Relation::REFERENCES)
-                .map(|e| (&*e.target, &*e.context))
+                .map(|e| (&*e.target, e.context))
                 .collect();
             assert_eq!(got, [(want, context)], "{app}");
         }
@@ -431,5 +431,28 @@ fn test_many_exclusive_imports_of_a_name_take_linear_time() {
     let r = file_from_bytes("app.py", src.as_bytes());
     assert_eq!(r.import_aliases.len(), 60_001);
     assert!(r.import_aliases.iter().all(|a| a.lost == 0));
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}
+
+/// Each call of `x` followed every import of it: minutes here.
+#[test]
+fn test_many_calls_of_a_name_with_many_imports_follow_them_once() {
+    let init = format!(
+        "if a:\n    from .a import x\n{}",
+        "elif b:\n    from .a import x\n".repeat(8000)
+    );
+    let calls: String = (0..8000)
+        .map(|i| format!("def f{i}():\n    x()\n"))
+        .collect();
+    let main = format!("from pkg import x\n{calls}");
+    let srcs = [
+        ("pkg/__init__.py", init.as_str()),
+        ("pkg/a.py", "def x(): pass\n"),
+        ("main.py", &main),
+    ];
+    let start = std::time::Instant::now();
+    let ext = graph(&srcs);
+    let calls = ext.edges.iter().filter(|e| e.relation == Relation::CALLS);
+    assert_eq!(calls.filter(|e| e.target == "pkg_a_py_x").count(), 8000);
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
