@@ -8,6 +8,7 @@
 //! `tree-sitter-pascal` path records, so it has nothing to do here.
 //! Tests: `src/extract/tests/pascal.rs`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use gostd::path;
@@ -135,7 +136,7 @@ fn edge(src: &str, tgt: &str, relation: Relation, file: &str, loc: crate::model:
 /// The nodes and edges the Pascal files leave to the corpus, given the nodes and edges of the
 /// rest.
 pub(crate) fn resolve_pascal(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     files: &[String],
     nodes: &[Vec<Node>],
     edges: &[Vec<Edge>],
@@ -231,7 +232,7 @@ pub(crate) fn resolve_pascal(
         }
         key
     };
-    let by_file: HashMap<&str, &Result> = results.iter().map(|r| (r.file.as_str(), r)).collect();
+    let by_file: HashMap<&str, &Result> = results.iter().map(|r| (r.file.as_str(), &**r)).collect();
     let mut new_nodes: Vec<Node> = Vec::new();
     let mut new_edges: Vec<Edge> = Vec::new();
     let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.clone()).collect();

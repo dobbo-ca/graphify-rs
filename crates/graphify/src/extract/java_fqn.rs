@@ -2,6 +2,7 @@
 //! file that names a type by an explicit `import p.q.T`, which no corpus definition bears, takes the
 //! edges that reach the stub `T` to a sourceless stub labelled `p.q.T`.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::extract::Result;
@@ -11,7 +12,11 @@ use crate::model::{Edge, File, Node, Relation, file_of, rel};
 /// Retargets the edges of the Java files to the FQN stubs, and drops the stubs it left unreferenced.
 /// An `imports` edge goes where a stub of the simple name exists in some Java file's references
 /// (upstream's stubs share one id per name; here each file has its own).
-pub(super) fn rewire(results: &[Result], nodes: &mut Vec<Vec<Node>>, edges: &mut [Vec<Edge>]) {
+pub(super) fn rewire(
+    results: &[Cow<'_, Result>],
+    nodes: &mut Vec<Vec<Node>>,
+    edges: &mut [Vec<Edge>],
+) {
     // Per Java file: simple name -> FQN of its explicit imports.
     // and make_id(simple name) -> simple name, for the `imports` edges.
     type Names = HashMap<String, String>;

@@ -3,6 +3,7 @@
 //! `resolve.go` calls one function of this file, `resolveNullLabels` (`resolve.go:1036`): it is
 //! shared API, its signature proposed here (see [`resolve_null_labels`]). The rest are helpers.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::extract::{LabelInputs, ModInvoke, NullLabelRef, Result, SegVal};
@@ -28,7 +29,7 @@ fn scalar(inp: &LabelInputs, k: &str) -> SegVal {
 ///
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 pub(crate) fn resolve_null_labels(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     callers: &[(&str, String)],
     out: &mut Extraction,
 ) {

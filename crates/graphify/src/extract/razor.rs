@@ -2,6 +2,7 @@
 //! `.razor` and `.cshtml`. The `context` and `metadata` of an edge are not carried (the model has
 //! no field for them).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -231,7 +232,7 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
 /// declares imports that namespace's node, and an `@inject` type binds the one `.cs` type of its
 /// qualifier, else of the global namespace and the file's usings.
 pub(crate) fn bind_csharp(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     cs: &CsIndex<'_>,
     nodes: &mut [Vec<Node>],
     edges: &mut [Vec<Edge>],

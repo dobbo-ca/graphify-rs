@@ -3,6 +3,7 @@
 //! under its enclosing type. Methods are registered under their bare name so `x.method()` call
 //! sites resolve.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -831,7 +832,7 @@ fn java_calls(
 /// declaration) and the call index -> argument count of one file.
 pub(crate) type Overloads = HashMap<String, Vec<(String, usize, bool)>>;
 
-pub(crate) fn java_overloads(results: &[Result]) -> Overloads {
+pub(crate) fn java_overloads(results: &[Cow<'_, Result>]) -> Overloads {
     let mut out = Overloads::new();
     for r in results {
         for s in &r.java_ovl {
@@ -853,7 +854,7 @@ pub(crate) fn java_overloads(results: &[Result]) -> Overloads {
 
 /// D-242: method id (the first of an overload group) -> the parameter count and varargs of each of
 /// its overloads.
-pub(crate) fn java_arities(results: &[Result]) -> HashMap<String, Vec<(usize, bool)>> {
+pub(crate) fn java_arities(results: &[Cow<'_, Result>]) -> HashMap<String, Vec<(usize, bool)>> {
     let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
     for s in results.iter().flat_map(|r| &r.java_ovl) {
         let p: Vec<&str> = s.split(' ').collect();
@@ -911,26 +912,19 @@ pub(crate) fn java_later(ovl: &Overloads) -> HashSet<String> {
 
 /// D-128: `results` without the defs of the later overloads, which no call binds by name (the
 /// first overload stands for the group and [`java_pick`] moves the edge). `None` when none.
-pub(crate) fn java_without_later(
-    results: &[Result],
+pub(crate) fn java_without_later<'a>(
+    results: &[Cow<'a, Result>],
     later: &HashSet<String>,
-) -> Option<Vec<Result>> {
-    if !results
-        .iter()
-        .any(|r| r.defs.iter().any(|d| later.contains(&d.id)))
-    {
+) -> Option<Vec<Cow<'a, Result>>> {
+    let has = |r: &Result| r.defs.iter().any(|d| later.contains(&d.id));
+    if !results.iter().any(|r| has(r)) {
         return None;
     }
-    Some(
-        results
-            .iter()
-            .map(|r| {
-                let mut r = r.clone();
-                r.defs.retain(|d| !later.contains(&d.id));
-                r
-            })
-            .collect(),
-    )
+    let mut out = results.to_vec();
+    for r in out.iter_mut().filter(|r| has(r)) {
+        r.to_mut().defs.retain(|d| !later.contains(&d.id));
+    }
+    Some(out)
 }
 
 /// Go `javaInNestedType`: upstream's caller there is the inner method.
@@ -1666,7 +1660,7 @@ fn java_class_literals(
 /// does. No Go map is ranged over: only slices, so the order of the returned edges is the
 /// order of `chains`.
 pub(crate) fn resolve_java_chains(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     owner: &HashMap<String, String>,
     id_file: &HashMap<String, String>,
     methods: &HashMap<String, Vec<String>>,

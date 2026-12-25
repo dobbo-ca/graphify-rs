@@ -3,6 +3,7 @@
 //! COBOL. Upstream's `resolve_cobol_copybook_performs` (a `PERFORM` of a paragraph that a
 //! copybook or the copying program holds) runs over every file at once: [`copybook_performs`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
@@ -580,9 +581,10 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
 /// copybooks it copies, theirs included), or in a copybook's own files when no program copies it.
 /// `results` hold the facts [`extract_cobol`] left in `cs_types`; `edges` are the
 /// resolved ones (calls already made).
-pub(crate) fn copybook_performs(results: &[Result], edges: &[Vec<Edge>]) -> Vec<Edge> {
+pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]) -> Vec<Edge> {
     let cobol: Vec<&Result> = results
         .iter()
+        .map(|r| &**r)
         .filter(|r| {
             matches!(
                 to_lower(gostd::path::ext(&r.file)).as_str(),

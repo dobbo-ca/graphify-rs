@@ -562,7 +562,10 @@ impl Result {
 
     /// D-263: the file without what comes back when the type parameters of its methods are
     /// blanked.
-    pub(crate) fn go_without_late(&self) -> Result {
+    pub(crate) fn go_without_late(&self) -> Cow<'_, Result> {
+        if self.go_early.is_empty() {
+            return Cow::Borrowed(self);
+        }
         let mut r = self.clone();
         let lens = std::mem::take(&mut r.go_early);
         let lens: Vec<usize> = lens.iter().filter_map(|n| n.parse().ok()).collect();
@@ -578,7 +581,7 @@ impl Result {
             r.go_ifaces.truncate(ifaces);
             r.go_generics.clear();
         }
-        r
+        Cow::Owned(r)
     }
 
     /// Go `Result.call` (`extract.go:58`): the texts of `c`.

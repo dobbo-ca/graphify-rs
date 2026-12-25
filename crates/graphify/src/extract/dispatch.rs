@@ -3,6 +3,7 @@
 //! [`resolve_c_sharp_dispatch`] is shared API (graphify-rs-ihc.18): its signature is proposed
 //! here, Go-shaped; the resolve owner may change it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gostd::path;
@@ -172,7 +173,7 @@ const GO_MAX_IMPLEMENTERS: usize = 10;
 /// one with more than ten implementers. An unexported required name restricts the
 /// implementers to the interface's directory. A type with two methods of one name is skipped
 /// for that method. `nodes` gives each implementer's file and line.
-pub(crate) fn resolve_go_dispatch(results: &[Result], nodes: &[Vec<Node>]) -> Vec<Edge> {
+pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node>]) -> Vec<Edge> {
     type Key = (String, String);
     struct Iface {
         skip: bool,

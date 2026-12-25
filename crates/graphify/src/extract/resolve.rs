@@ -207,13 +207,14 @@ pub fn resolve_parts(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    let all = resolve_all(results, files, workers);
+    let whole: Vec<Cow<'_, Result>> = results.iter().map(Cow::Borrowed).collect();
+    let all = resolve_all(&whole, files, workers);
     if results.iter().all(|r| r.go_early.is_empty()) {
         return all;
     }
     // ponytail: resolves twice, only for a corpus with such a file; two views of the indexes if
     // that is ever too slow.
-    let early: Vec<Result> = results.iter().map(Result::go_without_late).collect();
+    let early: Vec<Cow<'_, Result>> = results.iter().map(Result::go_without_late).collect();
     keep_early(resolve_all(&early, files, workers), all)
 }
 
@@ -337,7 +338,7 @@ fn keep_early(
 
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
@@ -1741,7 +1742,7 @@ fn resolve_all(
     // joined in file order.
     let n_calls: usize = results.iter().map(|r| r.calls.len()).sum();
     let per_run = n_calls / workers.max(1) + 1;
-    let mut runs: Vec<&[Result]> = Vec::new();
+    let mut runs: Vec<&[Cow<'_, Result>]> = Vec::new();
     let (mut lo, mut n) = (0, 0);
     for (hi, r) in results.iter().enumerate() {
         n += r.calls.len();
@@ -2321,7 +2322,7 @@ fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
 /// The import edges and the external dependency nodes (the goroutine of `resolve.go:175`, run
 /// in the same order). `targets` holds the targets of each import, per result.
 fn import_edges<'r>(
-    results: &'r [Result],
+    results: &'r [Cow<'_, Result>],
     targets: &[Vec<Vec<String>>],
     jvm_hit: &HashSet<Key2>,
     corpus: &Corpus,
@@ -2972,7 +2973,7 @@ struct RsImpl {
 }
 
 impl RsCrates {
-    fn new(results: &[Result], corpus: &Corpus) -> Self {
+    fn new(results: &[Cow<'_, Result>], corpus: &Corpus) -> Self {
         let mut dirs: HashSet<String> = corpus
             .iter()
             .filter(|f| path::base(f) == "Cargo.toml")
@@ -4092,7 +4093,7 @@ fn java_member_base(r: &Result, anon: &str) -> Option<String> {
 }
 
 /// D-242: the Java anonymous classes.
-fn anon_ids(results: &[Result]) -> HashSet<&str> {
+fn anon_ids<'a>(results: &'a [Cow<'_, Result>]) -> HashSet<&'a str> {
     results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -4360,7 +4361,7 @@ impl<'a> Binder<'a, '_> {
     }
 
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
-    fn bind(&self, results: &[Result]) -> Vec<Vec<Edge>> {
+    fn bind(&self, results: &[Cow<'_, Result>]) -> Vec<Vec<Edge>> {
         fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
             match edges.last() {
                 None => edges.push(Vec::new()),
@@ -6213,7 +6214,7 @@ fn md_evidence(
 /// Go `resolveMarkdown`: the `references` edges of markdown links and backtick symbols, and the
 /// `contains` edges of a directory's index.md to the other markdown files there.
 fn resolve_markdown(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     files: &[String],
     corpus: &Corpus,
     quals: &HashMap<String, QualSet>,
@@ -6449,7 +6450,7 @@ fn qual_has(quals: &HashMap<String, QualSet>, id: &str, q: &str) -> bool {
 
 /// Go `defQualifiers`: each code definition id to the tokens a qualified mention may cite it
 /// by: the labels of the nodes containing it and the segments of its source path.
-fn def_qualifiers(results: &[Result]) -> HashMap<String, QualSet> {
+fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
     let mut label: HashMap<&str, &str> = HashMap::new();
     let mut parent: HashMap<&str, &str> = HashMap::new(); // contained id -> containing id
     for r in results {
@@ -6561,7 +6562,7 @@ pub(crate) fn recv_tail(s: &str) -> &str {
 
 /// D-165: the `dir\0clause` of every Go file, to tell an external test package from a package
 /// that is itself named `p_test`.
-fn go_clauses(results: &[Result]) -> HashSet<String> {
+fn go_clauses(results: &[Cow<'_, Result>]) -> HashSet<String> {
     results
         .iter()
         .filter(|r| !r.go_pkg.is_empty())
@@ -6590,7 +6591,7 @@ fn go_generic(line: &str) -> Option<[&str; 3]> {
 
 /// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
 /// method its receiver type within the package directory.
-fn def_owners(results: &[Result]) -> HashMap<String, String> {
+fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<String, String> {
     let mut owner: HashMap<String, String> = HashMap::new();
     // path without extension, type name -> top-level types of that name, for the owner names
     // only: foo.cpp finds its class in foo.h.
@@ -7326,7 +7327,7 @@ fn py_self_def<'a>(
 /// Go `resolveImportGuided`: EXTRACTED calls edges for Python calls backed by explicit
 /// `from M import N [as L]` evidence, and the call sites it bound.
 fn resolve_import_guided(
-    results: &[Result],
+    results: &[Cow<'_, Result>],
     id_file: &HashMap<String, String>,
     py: Py<'_>,
 ) -> (Vec<Edge>, HashSet<CallSite>) {

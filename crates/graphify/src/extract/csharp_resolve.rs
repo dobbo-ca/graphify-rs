@@ -8,6 +8,7 @@
 //! range, over `byName` at `csharp_resolve.go:208`, fills a first-wins map whose keys differ per
 //! name). Go's `*csTwin` pointers are indices into [`CsIndex`]'s twin store.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
@@ -98,7 +99,7 @@ pub(crate) struct CsIndex<'a> {
     ctors: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
     foreign: OnceLock<HashMap<String, usize>>,
-    results: &'a [Result],
+    results: &'a [Cow<'a, Result>],
     /// test files, by upstream's rule
     test: HashMap<String, bool>,
 }
@@ -135,7 +136,7 @@ fn unique(ids: &[String], pred: impl Fn(&str) -> bool) -> String {
 /// Shared with resolve.rs (graphify-rs-ihc.18): signature proposed here; the resolve owner may change it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn new_cs_index<'a>(
-    results: &'a [Result],
+    results: &'a [Cow<'a, Result>],
     owner: &'a HashMap<String, String>,
     local: &'a HashMap<[String; 2], Vec<String>>,
     id_file: &'a HashMap<String, String>,

@@ -2,15 +2,18 @@
 //! salted id, so `a.js`'s class `Js` and the file `a_js.js` (both `a_js_js`) stay two nodes.
 //! Tests: `src/extract/tests/idsalt.rs`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::Result;
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
 
-/// `results` with each colliding symbol renamed, or `None` when nothing collides (the usual
-/// case, which copies nothing). The file node and the headings keep their ids.
-pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
+/// `results` with each colliding symbol renamed, or `None` when nothing collides. Only a file
+/// with a renamed id is copied (#764). The file node and the headings keep their ids.
+pub(crate) fn salt_file_collisions<'a>(
+    results: &[Cow<'a, Result>],
+) -> Option<Vec<Cow<'a, Result>>> {
     let mut owner: HashMap<&str, usize> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
         // The first node is the file's own; a hand-made result with no file has none.
@@ -117,7 +120,7 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
     }
     let mut out = results.to_vec();
     for (i, old, new) in renames {
-        rename(&mut out[i], old, &new);
+        rename(out[i].to_mut(), old, &new);
     }
     Some(out)
 }
@@ -127,7 +130,7 @@ pub(crate) fn salt_file_collisions(results: &[Result]) -> Option<Vec<Result>> {
 /// and name with arity. Each file keeps its `contains` edge, now to the merged node. `None` when
 /// nothing merges.
 /// ponytail: no assembly split (upstream keeps halves under different `.csproj` dirs apart).
-pub(crate) fn merge_cs_partials(results: &[Result]) -> Option<Vec<Result>> {
+pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<Cow<'a, Result>>> {
     // (file, location, id, result index) of a half
     type Half<'a> = (&'a str, &'a str, &'a str, usize);
     // (namespace, name`arity) -> its halves
@@ -162,7 +165,7 @@ pub(crate) fn merge_cs_partials(results: &[Result]) -> Option<Vec<Result>> {
     }
     let mut out = results.to_vec();
     for (i, old, canon) in renames {
-        let r = &mut out[i];
+        let r = out[i].to_mut();
         // An edge between two halves would be a self-loop the merge makes: dropped, as upstream.
         let half = |x: &str| x == old || x == canon;
         r.edges
