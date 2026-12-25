@@ -6,6 +6,7 @@ use std::io::Write;
 
 use gostd::json::Value;
 
+use super::cleanup::validate_fragment;
 use crate::cache::hash_bytes;
 use crate::detect::is_sensitive;
 use crate::model::{Confidence, Edge, Extraction, File, Loc, Node};
@@ -137,33 +138,32 @@ pub fn enrich(
         let hash = hash_bytes(format!("{prompt}\0{}", note.content).as_bytes());
 
         let last = prev.get(&note.id);
-        let entry = match last {
-            Some(e) if e.hash == hash => e.clone(),
-            _ => match backend.extract(note) {
-                Ok(f) => {
+        let answer = match last {
+            Some(e) if e.hash == hash => valid(checked(note, e)),
+            _ => backend
+                .extract(note)
+                .map_err(|e| e.to_string())
+                .and_then(|f| {
                     let (nodes, edges) = sanitize(note, f.nodes, f.edges);
-                    Entry {
+                    valid(Entry {
                         hash,
                         nodes,
                         edges,
                         hyperedges: sanitize_hyperedges(note, f.hyperedges),
-                    }
-                }
-                Err(err) => {
-                    // Go ignores the write error of Fprintf(os.Stderr, ...).
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "  semantic: skipped {} ({err})",
-                        note.file
-                    );
-                    // D-465: the last extraction stands, under its old hash, so that the note
-                    // is tried again.
-                    let Some(e) = last else {
-                        continue;
-                    };
-                    checked(note, e)
-                }
-            },
+                    })
+                }),
+        };
+        let entry = match answer {
+            Ok(entry) => entry,
+            Err(why) => {
+                skip(note, &why);
+                // D-465: the last extraction stands, under its old hash, so that the note is
+                // tried again.
+                let Some(Ok(e)) = last.map(|e| valid(checked(note, e))) else {
+                    continue;
+                };
+                e
+            }
         };
         collect(
             &mut add_nodes,
@@ -205,7 +205,13 @@ pub fn replay(mut base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction
         if is_sensitive(&note.file) {
             continue;
         }
-        let entry = checked(note, e);
+        let entry = match valid(checked(note, e)) {
+            Ok(entry) => entry,
+            Err(why) => {
+                skip(note, &why);
+                continue;
+            }
+        };
         collect(
             &mut add_nodes,
             &mut add_edges,
@@ -280,6 +286,25 @@ fn sanitize_hyperedges(note: &Note, hyperedges: Vec<Value>) -> Vec<Value> {
             Some(h)
         })
         .collect()
+}
+
+/// The fragment, or why [`validate_fragment`] refuses it (D-470).
+fn valid(entry: Entry) -> Result<Entry, String> {
+    let errors = validate_fragment(&entry.nodes, &entry.edges);
+    if errors.is_empty() {
+        Ok(entry)
+    } else {
+        Err(errors[..errors.len().min(3)].join("; "))
+    }
+}
+
+fn skip(note: &Note, why: &dyn fmt::Display) {
+    // Go ignores the write error of Fprintf(os.Stderr, ...).
+    let _ = writeln!(
+        std::io::stderr(),
+        "  semantic: skipped {} ({why})",
+        note.file
+    );
 }
 
 /// Go `sanitize` (semantic.go:163): coerces a backend's raw output into safe semantic fragments.

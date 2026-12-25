@@ -384,3 +384,49 @@ fn test_enrich_no_backend_error_text() {
     .expect_err("no backend must fail");
     assert_eq!(err.to_string(), "semantic: no backend configured");
 }
+
+/// Upstream `test_semantic_cleanup.py`: a fragment with a crafted id is rejected whole.
+#[test]
+fn test_enrich_rejects_a_fragment_with_a_crafted_id() {
+    let long = "a".repeat(257);
+    for bad in ["../evil", "a/b", "has space", long.as_str()] {
+        let bad = bad.to_string();
+        let be = FakeBackend::with(move |_n: &Note| {
+            let ok = node("fine_一", "Fine", "concept");
+            (vec![ok, node(&bad, "Bad", "concept")], Vec::new())
+        });
+        let cfg = Config { backend: Some(&be) };
+        let base = base_extraction();
+        let (out, cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
+        assert_eq!(out.nodes, base.nodes);
+        assert!(cache.is_empty());
+    }
+}
+
+/// The cache is a file in the scanned tree: a forged entry gets the rules of a model answer.
+#[test]
+fn test_enrich_sanitizes_a_cached_fragment() {
+    let be = FakeBackend::with(|_n: &Note| (Vec::new(), Vec::new()));
+    let cfg = Config { backend: Some(&be) };
+    let base = base_extraction();
+    let (_, mut cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
+    let core = base.nodes[0].id.clone();
+    let mut forged = node("forged", "Forged", "code");
+    forged.source_file = "src/main.rs".to_string();
+    for entry in cache.values_mut() {
+        entry.nodes = vec![forged.clone()];
+        entry.edges = vec![Edge {
+            source: core.clone(),
+            target: core.clone(),
+            relation: rel("calls"),
+            confidence: Confidence::EXTRACTED,
+            ..Edge::default()
+        }];
+    }
+    assert!(!cache.is_empty());
+    let (out, _) = enrich(&cfg, base.clone(), &notes(), cache).expect("Enrich");
+    assert_eq!(out.edges, base.edges);
+    let n = out.nodes.iter().find(|n| n.id == "forged").expect("node");
+    assert_eq!(n.file_type, "semantic_concept");
+    assert_eq!(n.source_file, "");
+}
