@@ -516,3 +516,32 @@ fn test_cache_entry_follows_its_file_when_an_id_changes_owner() {
         .collect();
     assert_eq!(sources, ["foo_salt"]);
 }
+
+/// #826: a rename that keeps the id keeps the layer, when the text is the same.
+#[test]
+fn test_cache_entry_follows_a_rename_that_keeps_the_id() {
+    let be = FakeBackend::with(|n: &Note| {
+        (
+            vec![node("concept_a", "A", "concept")],
+            vec![edge(
+                &n.id,
+                "concept_a",
+                Relation::CITES,
+                Confidence::INFERRED,
+            )],
+        )
+    });
+    let cfg = Config { backend: Some(&be) };
+    let note = |file: &str, content: &str| Note {
+        id: "foo".to_string(),
+        file: file.to_string(),
+        content: content.to_string(),
+    };
+    let base = base_extraction();
+    let (_, cache) =
+        enrich(&cfg, base.clone(), &[note("foo.mdx", "a")], Cache::new()).expect("Enrich");
+    let (_, used) = replay(base.clone(), &[note("foo.md", "a")], &cache);
+    assert_eq!(used["foo"].file, "foo.md");
+    let (_, used) = replay(base, &[note("foo.md", "other text")], &cache);
+    assert!(used.is_empty());
+}

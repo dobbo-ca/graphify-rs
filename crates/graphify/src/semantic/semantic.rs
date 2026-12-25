@@ -91,11 +91,13 @@ pub type Cache = BTreeMap<String, Entry>;
 
 /// Go `Entry` (JSON keys `hash`, `nodes`, `edges`), plus upstream's `hyperedges`. `hash` covers
 /// the backend's prompt and the note. `file` is the note's file (#826): an id can change owner
-/// between runs. It is empty in a cache of an older version.
+/// between runs. `text_hash` covers the note alone, so a renamed note is known with no backend.
+/// Both are empty in a cache of an older version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub hash: String,
     pub file: String,
+    pub text_hash: String,
     pub nodes: Vec<Node>,
     pub edges: Vec<Edge>,
     pub hyperedges: Vec<Value>,
@@ -144,8 +146,12 @@ pub fn enrich(
 
         let last = lookup.get(note);
         let last = last.as_deref();
+        let text_hash = hash_bytes(note.content.as_bytes());
         let answer = match last {
-            Some(e) if e.hash == hash => valid(checked(note, e)),
+            Some(e) if e.hash == hash => valid(Entry {
+                text_hash,
+                ..checked(note, e)
+            }),
             _ => backend
                 .extract(note)
                 .map_err(|e| e.to_string())
@@ -154,6 +160,7 @@ pub fn enrich(
                     valid(Entry {
                         hash,
                         file: note.file.clone(),
+                        text_hash,
                         nodes,
                         edges,
                         hyperedges: sanitize_hyperedges(note, f.hyperedges),
@@ -242,6 +249,8 @@ pub(crate) struct Lookup<'a> {
     files: HashMap<&'a str, &'a str>,
     /// The ids of the notes.
     ids: HashSet<&'a str>,
+    /// The files of the notes.
+    notes: HashSet<&'a str>,
 }
 
 impl<'a> Lookup<'a> {
@@ -254,11 +263,13 @@ impl<'a> Lookup<'a> {
                 .map(|(k, e)| (e.file.as_str(), k.as_str()))
                 .collect(),
             ids: notes.iter().map(|n| n.id.as_str()).collect(),
+            notes: notes.iter().map(|n| n.file.as_str()).collect(),
         }
     }
 
-    /// The entry of `note`, with its edges from the note's id: the one of its file (#826). An
-    /// entry with no file is matched by id. For a page with a salted id (#810) that is also the
+    /// The entry of `note`, with its edges from the note's id: the one of its file (#826), or
+    /// the one of its id when that entry's file is gone and the text is the same (a rename that
+    /// keeps the id, `foo.mdx` to `foo.md`). An entry with no file is matched by id. For a page with a salted id (#810) that is also the
     /// plain id, unless another note has it.
     pub(crate) fn get(&self, note: &Note) -> Option<Cow<'a, Entry>> {
         let own = self.prev.get(&note.id);
@@ -267,7 +278,7 @@ impl<'a> Lookup<'a> {
         }
         let e = match self.files.get(note.file.as_str()) {
             Some(&key) => &self.prev[key],
-            None => match own.filter(|e| e.file.is_empty()) {
+            None => match own.filter(|e| e.file.is_empty() || self.renamed(e, note)) {
                 Some(e) => return Some(Cow::Borrowed(e)),
                 None => {
                     let ext = gostd::filepath::ext(&note.file);
@@ -285,6 +296,10 @@ impl<'a> Lookup<'a> {
         }
         Some(Cow::Owned(e))
     }
+
+    fn renamed(&self, e: &Entry, note: &Note) -> bool {
+        !self.notes.contains(e.file.as_str()) && e.text_hash == hash_bytes(note.content.as_bytes())
+    }
 }
 
 /// A cache entry whose hash was not checked: the cache file is in the tree, so it is sanitized
@@ -294,6 +309,7 @@ fn checked(note: &Note, e: &Entry) -> Entry {
     Entry {
         hash: e.hash.clone(),
         file: note.file.clone(),
+        text_hash: e.text_hash.clone(),
         nodes,
         edges,
         hyperedges: sanitize_hyperedges(note, e.hyperedges.clone()),

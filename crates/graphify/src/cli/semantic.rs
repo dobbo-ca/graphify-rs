@@ -17,6 +17,7 @@ use crate::semantic::{self, Backend, BedrockBackend, Config, Note};
 gostd::json_fields!(decode semantic::Entry, "semantic.Entry", {
     hash => "hash",
     file => "file" omitempty,
+    text_hash => "text_hash" omitempty,
     nodes => "nodes",
     edges => "edges",
     hyperedges => "hyperedges" omitempty,
