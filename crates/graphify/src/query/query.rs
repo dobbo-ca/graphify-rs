@@ -582,6 +582,30 @@ pub fn load(path: &Path) -> Result<Graph, Error> {
     Ok(g)
 }
 
+/// The `edges` key of a raw extraction, and whether `links` is there too.
+#[derive(Default)]
+struct EdgesAlias {
+    links: Option<Vec<Link>>,
+    edges: Option<Vec<Link>>,
+}
+
+gostd::json_fields!(decode EdgesAlias, "query.EdgesAlias", {
+    links => "links",
+    edges => "edges",
+});
+
+/// Upstream `serve._read_graph`: a file with `edges` and no `links` has its links there.
+pub(crate) fn edges_as_links(g: &mut Graph) -> Result<(), Error> {
+    let data = read_file(&g.path)?;
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    let alias: EdgesAlias = json::unmarshal(data).map_err(|e| parsing(&g.path, &e))?;
+    if let (None, Some(edges)) = (alias.links, alias.edges) {
+        g.links = edges;
+        g.reindex();
+    }
+    Ok(())
+}
+
 impl Graph {
     /// Builds `by_id` from `nodes` and drops `adj` and `edge`, which are built again on use.
     fn reindex(&mut self) {

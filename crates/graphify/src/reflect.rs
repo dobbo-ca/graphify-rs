@@ -670,7 +670,7 @@ pub fn load_overlay(graph: &Path, root: Option<&Path>) -> BTreeMap<String, Lesso
 }
 
 /// A score as Python prints a float, as upstream's lines do.
-fn py_float(f: f64) -> String {
+pub(crate) fn py_float(f: f64) -> String {
     if f != 0.0 && !(1e-4..1e16).contains(&f.abs()) {
         let s = format!("{f:e}");
         let (m, e) = s.split_once('e').unwrap_or((&s, "0"));
