@@ -873,3 +873,27 @@ fn deep_and_wide_using_lists_stay_cheap_and_bind_as_unread() {
         assert!(held < 8 * e.len(), "{held} for {}", e.len());
     }
 }
+
+#[test]
+fn a_long_alias_target_is_not_followed() {
+    let long = "z".repeat(5000);
+    let head: String = (0..60)
+        .map(|i| format!("namespace m{i} {{ using L = L.{long}; "))
+        .collect();
+    let close = "}".repeat(60);
+    let e = format!("{head}public class E : L.Box {{ public void M() {{ this.A(); }} }} {close}\n");
+    let got = binds(&[("A.cs", BOX), ("E.cs", &e)]);
+    assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+}
+
+#[test]
+fn an_if_in_a_comment_and_a_comment_in_a_namespace_are_not_read() {
+    // The alias of the `#if` group is in doubt, so the reference binds.
+    let e = "/*\n#if NOT\n*/\n#if X\nusing Box = Ext.Crate;\n#endif\nnamespace R { public class E : Box { public void M() { this.A(); } } }\n";
+    let got = binds(&[("A.cs", BOX), ("E.cs", e)]);
+    assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+    let a = "namespace N./* x */B { public class Box { public void A() {} } }\n";
+    let e = "namespace Q { public class E : N.B.Box { public void M() { this.A(); } } }\n";
+    let got = binds(&[("A.cs", a), ("E.cs", e)]);
+    assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+}

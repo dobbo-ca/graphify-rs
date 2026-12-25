@@ -1347,8 +1347,16 @@ fn cs_arity_key(name: &str, arity: usize) -> String {
 
 /// Go `csNamespace`: the namespace `n` declares inside `ns`.
 fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
+    let mut name = field_text(n, "name", src);
+    if name.contains('/') {
+        // A comment is no part of the name (`A./* x */B`).
+        let masked = cs_mask(name.as_bytes()).0;
+        name = String::from_utf8_lossy(&masked)
+            .split_whitespace()
+            .collect();
+    }
     // Spaces split CsTypes codes.
-    let name = field_text(n, "name", src).replace(' ', "\t");
+    let name = name.replace(' ', "\t");
     if ns.is_empty() {
         return name;
     }
@@ -2698,11 +2706,12 @@ enum PpItem {
 }
 
 /// #674: the bytes of each outermost `#if` group of `src`.
-// ponytail: a line of a raw string or a comment that starts with `#if` counts too.
 fn cs_if_groups(src: &[u8]) -> Vec<std::ops::Range<usize>> {
     let (mut out, mut depth, mut start, mut at) = (Vec::new(), 0usize, 0, 0);
-    for l in src.split_inclusive(|c| *c == b'\n') {
-        let word = l.trim_ascii_start().strip_prefix(b"#");
+    // A line in a comment or a string is no directive.
+    let (_, dirs) = cs_mask(src);
+    for (l, dir) in src.split_inclusive(|c| *c == b'\n').zip(dirs) {
+        let word = l.trim_ascii_start().strip_prefix(b"#").filter(|_| dir);
         let word = word.map_or(&b""[..], <[u8]>::trim_ascii_start);
         if word.starts_with(b"if") {
             if depth == 0 {

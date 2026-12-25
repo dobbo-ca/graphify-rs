@@ -8976,7 +8976,11 @@ fn cs_names_other(
     let full = cs_plain(&format!("{ns}.{name}"));
     let full = full.trim_start_matches('.');
     // Past the caps the name is in doubt, and the reference binds as if it were not read.
-    if own.iter().any(|s| s.uses.len() > CS_USES) {
+    let long = |s: &CsScope| {
+        let bytes: usize = s.uses.iter().map(|(_, u)| u.len()).sum();
+        s.uses.len() > CS_USES || bytes > CS_BYTES
+    };
+    if own.iter().any(long) {
         return false;
     }
     let mut steps = CS_STEPS;
@@ -8988,6 +8992,10 @@ fn cs_names_other(
 /// each name is looked for among all the `using`s.
 const CS_USES: usize = 64;
 const CS_STEPS: u32 = 256;
+/// Each step reads them all, and the name, which grows by an alias target at each step: the bytes
+/// of the `using`s and of a name that are read at most.
+const CS_BYTES: usize = 4096;
+const CS_PATH: usize = 256;
 
 /// A C# dotted name without its white space and the `@` of a verbatim identifier.
 pub(super) fn cs_plain(s: &str) -> String {
@@ -9004,7 +9012,7 @@ impl CsScope<'_> {
         };
         *steps = left;
         // An array, a pointer, a tuple, a comment or an escape is not read.
-        if path.contains(['[', '?', '*', '(', '/', '\\']) {
+        if path.len() > CS_PATH || path.contains(['[', '?', '*', '(', '/', '\\']) {
             return true;
         }
         if let Some(p) = path.strip_prefix("global::") {
@@ -9020,9 +9028,10 @@ impl CsScope<'_> {
             .filter(|(at, _)| *at < below)
             .filter_map(|(at, u)| {
                 let (a, to) = u.strip_prefix('&')?.split_once('=')?;
-                (cs_plain(a) == head).then(|| (*at, cs_plain(to)))
+                (cs_plain(a) == head).then_some((*at, to))
             })
-            .max_by_key(|(at, _)| *at);
+            .max_by_key(|(at, _)| *at)
+            .map(|(at, to)| (at, cs_plain(to)));
         let Some((at, to)) = alias else {
             // Relative to any namespace: which of them has the first name is not known.
             let rest = full.strip_suffix(bare);
