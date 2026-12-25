@@ -4500,6 +4500,17 @@ impl RsCrates {
                             // A `mod` of the name is what the `use` means, not the package.
                             && !self.inline.contains(&(key.0.clone(), u.orig.clone()))
                             && !self.decls.get(&key.0).is_some_and(|d| d.contains(&u.orig))
+                            // Nor is it when another `use` of the root binds the name, or a
+                            // glob of the root may bring it.
+                            && !self.globs.contains_key(&key.0)
+                            && self
+                                .uses
+                                .get(&(key.0.clone(), u.orig.clone()))
+                                .is_none_or(|v| {
+                                    v.iter().all(|o| {
+                                        o.path.is_empty() && o.root.is_empty() && o.orig == u.orig
+                                    })
+                                })
                             && self.in_corpus(&key.0, &u.orig) =>
                         {
                             Some((key.0, u.orig.as_str()))

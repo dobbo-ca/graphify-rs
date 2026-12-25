@@ -6544,3 +6544,46 @@ fn test_rust_rename_at_the_root_of_another_crate_is_not_read() {
     let got = run_crates(&[other, mine, jobs, main, lib], &pkgs);
     assert_eq!(calls(&got), Vec::<String>::new());
 }
+
+// D-413 (#751): the root renames a package only when nothing else of it brings the name.
+#[test]
+fn test_rust_root_rename_of_a_name_that_the_root_binds_makes_no_edge() {
+    let types = (
+        "proto/src/types.rs",
+        "pub struct Req;\nimpl Req { pub fn check(&self) {} }\n",
+    );
+    let proto = ("proto/src/lib.rs", "pub mod types;\n");
+    let inner = (
+        "app/src/inner.rs",
+        "pub mod proto { pub mod types { pub struct Req; impl Req { pub fn check(&self) {} } } }\n",
+    );
+    let a = (
+        "app/src/a.rs",
+        "use crate::pb::types::Req;\npub fn go(r: Req) { r.check(); }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("proto", "proto", &[]), ("app", "app", &[])];
+    for (bound, binds) in [
+        ("use crate::inner::proto;\npub use proto as pb;\n", false),
+        (
+            "pub use crate::inner::proto;\npub use proto as pb;\n",
+            false,
+        ),
+        ("pub use inner::proto;\npub use proto as pb;\n", false),
+        (
+            "use crate::inner::proto;\npub(crate) use proto as pb;\n",
+            false,
+        ),
+        ("use crate::inner::*;\npub use proto as pb;\n", false),
+        ("pub use proto;\npub use proto as pb;\n", true),
+        ("pub use proto as pb;\n", true),
+    ] {
+        let root = format!("pub mod inner;\npub mod a;\n{bound}");
+        let root = ("app/src/lib.rs", root.as_str());
+        let got = run_crates(&[proto, types, root, inner, a], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Req.check()"),
+            binds,
+            "{bound}"
+        );
+    }
+}
