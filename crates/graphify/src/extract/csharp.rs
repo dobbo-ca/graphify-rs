@@ -2604,6 +2604,7 @@ fn cs_signature(b: &mut Builder, id: &str, m: Node<'_>, skip: &HashSet<String>, 
         cs_params(b, id, ps, &skip, src);
     }
     cs_type_refs(b, id, m.child_by_field_name("returns"), &skip, src);
+    let before = b.res.type_refs.len();
     for al in named(m) {
         if al.kind() != "attribute_list" {
             continue;
@@ -2623,6 +2624,9 @@ fn cs_signature(b: &mut Builder, id: &str, m: Node<'_>, skip: &HashSet<String>, 
                 );
             }
         }
+    }
+    for r in &mut b.res.type_refs[before..] {
+        r.context = "attribute".into();
     }
 }
 

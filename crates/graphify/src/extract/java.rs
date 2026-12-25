@@ -1647,6 +1647,7 @@ fn java_record_components(
 /// class literals in their arguments, once per name. A qualified annotation keeps its whole name.
 fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
     let mut seen: HashSet<String> = HashSet::new();
+    let before = b.res.type_refs.len();
     for i in 0..n.named_child_count() {
         let Some(mods) = n.named_child(i) else {
             continue;
@@ -1673,6 +1674,9 @@ fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<Strin
             }
         }
         break;
+    }
+    for r in &mut b.res.type_refs[before..] {
+        r.context = "attribute".into();
     }
 }
 

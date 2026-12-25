@@ -2905,7 +2905,7 @@ fn import_edges<'r>(
                     {
                         let e = &mut parts[i as usize / IMP_PART][i as usize % IMP_PART];
                         // import() site wins
-                        (e.deferred, e.imp, e.type_only) = (true, im, false);
+                        (e.deferred, e.imp, e.type_only, e.reexport) = (true, im, false, false);
                         continue;
                     }
                     push(
@@ -7137,6 +7137,8 @@ impl<'a> Binder<'a, '_> {
                 }
                 // upstream writes `macro_argument_call` for a target in the caller's file only
                 let macro_arg = macro_arg && text(id_file, &tgt) == r.file;
+                // a zig call into another file is `call`; `link_context` gives the others none
+                let zig_cross = r.file.ends_with(".zig") && text(id_file, &tgt) != r.file;
                 add(
                     &mut edges,
                     Edge {
@@ -7154,8 +7156,8 @@ impl<'a> Binder<'a, '_> {
                             "collection"
                         } else if macro_arg {
                             "macro_argument_call"
-                        } else if super::cobol::is_cobol(&r.file) {
-                            "call" // a `CALL`; a `PERFORM` has none (`link_context`)
+                        } else if zig_cross || super::cobol::is_cobol(&r.file) {
+                            "call" // a COBOL `CALL`; a `PERFORM` has none (`link_context`)
                         } else {
                             ""
                         },

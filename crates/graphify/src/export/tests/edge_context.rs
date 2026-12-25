@@ -261,3 +261,188 @@ fn test_link_context_per_language() {
         ],
     );
 }
+
+/// Upstream reads the type of a declaration, never its value, its default or its body.
+#[test]
+fn test_link_context_of_a_type_is_not_the_value_beside_it() {
+    check(
+        &[(
+            "a.rs",
+            "struct Foo;\nstatic A: Vec<Foo> = Vec::from(Foo);\nconst B: Vec<Foo> = Vec::from(Foo);\nstatic C: Foo = make::<Foo>();\nstruct H;\nimpl H { const D: Vec<Foo> = of(Foo); }\nfn m(p: Box<dyn Iterator<Item = Foo>>) {}\n",
+        )],
+        &[
+            ("A", "references", "Foo", "generic_arg"),
+            ("B", "references", "Foo", "generic_arg"),
+            ("C", "references", "Foo", "field"),
+            ("H.D", "references", "Foo", "generic_arg"),
+            ("m()", "references", "Foo", "generic_arg"),
+        ],
+    );
+    check(
+        &[(
+            "a.scala",
+            "class Foo\nclass A {\n  val a: List[Foo] = List(Foo(1))\n  var b: List[Foo] = List(Foo(1))\n  val c: Foo = make[Foo]()\n  def m(p: List[Foo] = List(Foo(1))): Unit = ()\n  def n(p: Foo): Unit = { val x = make[Foo](); () }\n}\nclass B(val q: List[Foo] = List(Foo(1)))\n",
+        )],
+        &[
+            ("A", "references", "Foo", "field"),
+            ("A.m()", "references", "Foo", "generic_arg"),
+            ("A.n()", "references", "Foo", "parameter_type"),
+            ("B", "references", "Foo", "generic_arg"),
+        ],
+    );
+    for (field, value) in [
+        ("List<Foo> a = List.of(Foo.X);", "generic_arg"),
+        ("Foo b = make.<Foo>x();", "field"),
+    ] {
+        let src = format!("class Foo {{}}\nclass A {{\n  {field}\n}}\n");
+        check(&[("a.java", &src)], &[("A", "references", "Foo", value)]);
+    }
+    check(
+        &[(
+            "a.java",
+            "class Foo {}\nclass B { Foo m() { return this.<Foo>x(); } }\n",
+        )],
+        &[("B.m()", "references", "Foo", "return_type")],
+    );
+    for (member, value) in [
+        ("List<Foo> a = M(Foo.X);", "generic_arg"),
+        ("Foo b = M<Foo>();", "field"),
+        ("List<Foo> P { get; } = M(Foo.X);", "generic_arg"),
+        ("Foo Q { get; } = M<Foo>();", "field"),
+        ("List<Foo> R => M(Foo.X);", "generic_arg"),
+        ("Foo S { get => M<Foo>(); }", "field"),
+    ] {
+        let src = format!("class Foo {{}}\nclass A {{\n  {member}\n}}\n");
+        check(&[("a.cs", &src)], &[("A", "references", "Foo", value)]);
+    }
+    check(
+        &[(
+            "a.cs",
+            "class Foo {}\nclass A {\n  void m(List<Foo> p = Foo.X) {}\n}\n",
+        )],
+        &[("A.m()", "references", "Foo", "generic_arg")],
+    );
+    for (member, value) in [
+        ("val a: List<Foo> = of(Foo)", "generic_arg"),
+        ("val b: Foo = make<Foo>()", "field"),
+        ("val c: List<Foo> get() = of(Foo)", "generic_arg"),
+        ("val d: List<Foo> by lazy { of(Foo) }", "generic_arg"),
+    ] {
+        let src = format!("class Foo\nclass A {{\n  {member}\n}}\n");
+        check(&[("a.kt", &src)], &[("A", "references", "Foo", value)]);
+    }
+    check(
+        &[(
+            "a.kt",
+            "class Foo\nclass A {\n  fun m(p: List<Foo> = of(Foo)) {}\n}\nclass B(val q: List<Foo> = of(Foo))\n",
+        )],
+        &[
+            ("A.m()", "references", "Foo", "generic_arg"),
+            ("B", "references", "Foo", "generic_arg"),
+        ],
+    );
+    for (member, value) in [
+        ("List<Foo> a = of(Foo());", "generic_arg"),
+        ("List<Foo> a{Foo()};", "generic_arg"),
+        ("Foo b = make<Foo>();", "field"),
+    ] {
+        let src = format!("class Foo {{}};\nclass A {{\n  {member}\n}};\n");
+        check(&[("a.cpp", &src)], &[("A", "references", "Foo", value)]);
+    }
+    check(
+        &[(
+            "a.cpp",
+            "class Foo {};\nclass A {\n  void m(List<Foo> p = of(Foo())) {}\n};\n",
+        )],
+        &[("A.m()", "references", "Foo", "generic_arg")],
+    );
+    for (member, value) in [
+        ("var a: List<Foo> = of(Foo.x)", "generic_arg"),
+        ("let b: Foo = make<Foo>()", "field"),
+        ("var c: List<Foo> { return of(Foo.x) }", "generic_arg"),
+    ] {
+        let src = format!("class Foo {{}}\nclass A {{\n  {member}\n}}\n");
+        check(&[("a.swift", &src)], &[("A", "references", "Foo", value)]);
+    }
+    check(
+        &[(
+            "a.swift",
+            "class Foo {}\nclass A {\n  func m(p: List<Foo> = of(Foo.x)) {}\n}\n",
+        )],
+        &[(".m()", "references", "Foo", "generic_arg")],
+    );
+    check(
+        &[(
+            "a.py",
+            "class Foo: pass\nclass A:\n    def m(self, p: list[Foo] = [Foo]): pass\n",
+        )],
+        &[("A.m()", "references", "Foo", "generic_arg")],
+    );
+    check(
+        &[(
+            "a.go",
+            "package a\n\ntype Foo struct{}\ntype G[T any] struct{}\n\nvar b Foo = G[Foo]{}\n",
+        )],
+        &[("a.go", "references", "Foo", "generic_arg")],
+    );
+}
+
+/// Upstream adds the annotations of a method after its signature, and the last context wins.
+#[test]
+fn test_link_context_of_an_annotation_wins_over_the_signature() {
+    check(
+        &[(
+            "a.java",
+            "class FooException extends Exception {}\n@interface Ann { Class<?> value(); }\nclass A {\n  @ExceptionHandler(FooException.class)\n  void handle(FooException e) {}\n  @Ann(value = FooException.class)\n  void m() {}\n  void p(@Ann(FooException.class) FooException e) {}\n}\n",
+        )],
+        &[
+            ("A.handle()", "references", "FooException", "attribute"),
+            ("A.m()", "references", "FooException", "attribute"),
+            // upstream reads the annotations of the declaration, not of a parameter
+            ("A.p()", "references", "FooException", "parameter_type"),
+        ],
+    );
+    check(
+        &[("a.cs", "class Foo {}\nclass A { [Foo] void M(Foo f) {} }\n")],
+        &[("A.M()", "references", "Foo", "attribute")],
+    );
+    check(
+        &[("a.kt", "class Foo\nclass A {\n  @Foo fun m(p: Foo) {}\n}\n")],
+        &[("A.m()", "references", "Foo", "attribute")],
+    );
+}
+
+#[test]
+fn test_link_context_of_a_zig_call_into_another_file() {
+    check(
+        &[
+            (
+                "server.zig",
+                "const add = @import(\"math.zig\").add;\nfn near() void {}\nfn boot() void { near(); _ = add(1, 2); }\n",
+            ),
+            (
+                "math.zig",
+                "pub fn add(a: i32, b: i32) i32 { return a + b; }\n",
+            ),
+        ],
+        &[
+            ("boot()", "calls", "add()", "call"),
+            ("boot()", "calls", "near()", ""),
+        ],
+    );
+}
+
+/// An `import()` that takes over an `export ... from` edge is an `import`, as upstream.
+#[test]
+fn test_link_context_of_a_deferred_import_is_not_re_export() {
+    check(
+        &[
+            (
+                "a.ts",
+                "export { A } from './b';\nsetup(() => import('./b'));\n",
+            ),
+            ("b.ts", "export class A {}\n"),
+        ],
+        &[("a.ts", "imports_from", "b.ts", "import")],
+    );
+}

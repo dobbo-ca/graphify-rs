@@ -12,7 +12,8 @@ use super::extract::TypeRef;
 use crate::model::Loc;
 use crate::model::Text;
 
-type Names = HashMap<(Loc, String), &'static str>;
+/// The context of a name on a line, and in how many bodies and values it was written.
+type Names = HashMap<(Loc, String), (&'static str, u32)>;
 
 thread_local! {
     static NAMES: RefCell<Names> = RefCell::default();
@@ -41,6 +42,11 @@ mod is {
     pub const ATTRIBUTE_LIST: u32 = 1 << 17;
     pub const ENUM_ENTRY: u32 = 1 << 18;
     pub const TYPE_ALIAS: u32 = 1 << 19;
+    /// A value or a body without an `=` before it.
+    pub const VALUE: u32 = 1 << 20;
+    pub const EQUALS: u32 = 1 << 21;
+    /// What follows an `=` here is a type, not a value.
+    pub const TYPE_AFTER_EQUALS: u32 = 1 << 22;
 }
 
 fn classify(kind: &str) -> u32 {
@@ -96,6 +102,28 @@ fn classify(kind: &str) -> u32 {
         // Swift: the types of an enum case
         (is::ENUM_ENTRY, kind == "enum_entry"),
         (is::TYPE_ALIAS, kind == "type_definition"),
+        // C#'s `=>`, Swift's computed property, Kotlin's accessors and `by`, C++'s `T x{..}`
+        (
+            is::VALUE,
+            matches!(
+                kind,
+                "arrow_expression_clause"
+                    | "computed_property"
+                    | "willset_didset_block"
+                    | "getter"
+                    | "setter"
+                    | "property_delegate"
+                    | "initializer_list"
+            ),
+        ),
+        (is::EQUALS, kind == "="),
+        (
+            is::TYPE_AFTER_EQUALS,
+            kind.starts_with("type_")
+                || kind.starts_with("typealias")
+                || has("type_parameter")
+                || kind == "default_type",
+        ),
         (is::FUNCTION_TYPE, kind.ends_with("function_type")),
         (is::FUNCTION, has("function") || has("method")),
         (is::CONSTRUCTOR, has("constructor")),
@@ -116,19 +144,23 @@ struct Open {
     frozen: bool,
     /// The line of the function whose signature this is in: the line its references carry.
     func: Option<Loc>,
+    /// How many bodies and values enclose it.
+    depth: u32,
 }
 
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
 const COMPONENTS: &str = "components";
 
 /// Notes the typed names of one tree. A later name of a line wins, as upstream keeps the last
-/// context of an edge.
+/// context of an edge, but not one inside a body or a value: upstream reads only the type.
 pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut stack: Vec<Open> = Vec::new();
     // The byte ranges that hold a function's return type.
     let mut returns: Vec<(u32, u32)> = Vec::new();
     // `classify` by symbol: a tree has many nodes of few kinds.
     let mut kinds = [0u32; 1024];
+    // the node after an `=` is the value or the default of a declaration
+    let mut after_equals = false;
     root.preorder(|n| {
         while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
             stack.pop();
@@ -142,10 +174,17 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
-        let (mut ctx, parent, mut frozen, mut func) = stack
-            .last()
-            .map_or(("", 0, false, None), |o| (o.ctx, o.kind, o.frozen, o.func));
-        if kind & is::BODY != 0 {
+        let (mut ctx, parent, mut frozen, mut func, mut depth) =
+            stack.last().map_or(("", 0, false, None, 0), |o| {
+                (o.ctx, o.kind, o.frozen, o.func, o.depth)
+            });
+        let value = kind & is::VALUE != 0 || !n.is_extra() && std::mem::take(&mut after_equals);
+        // `@A(value = X.class)` is all annotation
+        if kind & is::EQUALS != 0 && ctx != "attribute" && parent & is::TYPE_AFTER_EQUALS == 0 {
+            after_equals = true;
+        }
+        if kind & is::BODY != 0 || value {
+            depth += 1;
             ctx = "";
             frozen = false;
             func = None;
@@ -214,16 +253,23 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 kind,
                 frozen,
                 func,
+                depth,
             });
         } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
+                let mut put = |at| {
+                    let old = m.entry((at, name.clone())).or_insert((ctx, depth));
+                    if depth <= old.1 {
+                        *old = (ctx, depth);
+                    }
+                };
                 if let Some(at) = func.filter(|at| *at != line(n)) {
-                    m.insert((at, name.clone()), ctx);
+                    put(at);
                 }
-                m.insert((line(n), name), ctx);
+                put(line(n));
             });
         }
         true
@@ -240,7 +286,7 @@ pub(super) fn apply(refs: &mut [TypeRef]) {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
         // an extractor's `variable_type` or `type_bound` gives way to the syntax's `generic_arg`
         let weak = t.context == "variable_type" || t.context == "type_bound";
-        if let Some(ctx) = names.get(&(t.loc, last.to_string()))
+        if let Some((ctx, _)) = names.get(&(t.loc, last.to_string()))
             && (t.context.is_empty() || weak && *ctx == "generic_arg")
         {
             t.context = (*ctx).into();
@@ -266,8 +312,8 @@ mod tests {
         for (kind, bits) in [
             ("declaration_list", is::BODY),
             ("template_argument_list", is::TYPE_ARGUMENTS),
-            ("type_parameter", is::TYPE_PARAMETER),
-            ("type_parameters", 0),
+            ("type_parameter", is::TYPE_PARAMETER | is::TYPE_AFTER_EQUALS),
+            ("type_parameters", is::TYPE_AFTER_EQUALS),
             ("formal_parameters", is::PARAMETER_LIST | is::PARAMETER),
             ("public_field_definition", is::FIELD),
             ("function_type", is::FUNCTION_TYPE | is::FUNCTION),
@@ -276,7 +322,8 @@ mod tests {
                 is::FUNCTION | is::FUNCTION_DECLARATION,
             ),
             ("constructor_declaration", is::CONSTRUCTOR),
-            ("type_identifier", is::NAME),
+            ("type_identifier", is::NAME | is::TYPE_AFTER_EQUALS),
+            ("=", is::EQUALS),
             ("(", 0),
         ] {
             assert_eq!(classify(kind), is::SEEN | bits, "{kind}");
