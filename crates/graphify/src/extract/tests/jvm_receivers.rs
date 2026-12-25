@@ -340,6 +340,21 @@ fn test_a_scala_bare_call_names_the_own_abstract_method_931() {
         &[["A.scala:Job.go()", "calls", "A.scala:Job.step()"]],
         &[["A.scala:Job.go()", "calls", "B.scala:Unrelated.step()"]],
     );
+    // The abstract method of a trait mixed in.
+    check_files(
+        &[
+            (
+                "A.scala",
+                "package a\nclass Base\ntrait Step {\n  def step(): Int\n}\nabstract class Job extends Base with Step {\n  def go(): Int = step()\n}\n",
+            ),
+            (
+                "B.scala",
+                "package b\nobject Unrelated {\n  def step(): Int = 1\n}\n",
+            ),
+        ],
+        &[["A.scala:Job.go()", "calls", "A.scala:Step.step()"]],
+        &[["A.scala:Job.go()", "calls", "B.scala:Unrelated.step()"]],
+    );
 }
 
 #[test]

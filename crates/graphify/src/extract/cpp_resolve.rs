@@ -18,6 +18,7 @@ use std::sync::{Arc, OnceLock};
 
 use gostd::path;
 
+use super::cpp::cpp_base_name;
 use super::extract::Result;
 use super::resolve::{SYSTEM_DIRS, is_c_family};
 use crate::model::{Edge, Loc, Node, Relation};
@@ -590,6 +591,21 @@ impl CppTypes {
                     }
                 }
                 _ => {}
+            }
+        }
+        // #932: a member written `Box<int>::f` is of the primary when no `Box<int>` is defined.
+        for c in x.class_of.values_mut() {
+            if c.contains('<') && !x.classes.contains_key(c) {
+                c.truncate(cpp_base_name(c).len());
+            }
+        }
+        for d in &mut defs {
+            let at = d
+                .qual
+                .find('<')
+                .map_or(0, |i| d.qual[..i].rfind("::").map_or(0, |i| i + 2));
+            if d.qual.contains('<') && !x.classes.contains_key(&d.qual[at..]) {
+                d.qual = cpp_base_name(d.qual);
             }
         }
         if !x.class_of.is_empty() {

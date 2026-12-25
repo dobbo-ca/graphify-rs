@@ -655,10 +655,10 @@ fn test_java_chain_through_cached_result() {
 }
 
 // Upstream's nested Item makes the name ambiguous. D-162: a nested type now has a node, so the
-// file that holds it binds its own `Item` (the label `Item.run()` is the nested one's), while a
-// file that does not hold it still finds the name ambiguous.
+// file that holds it binds its own `Item` (the label `Item.run()` is the nested one's). #931: a
+// file of the package that does not hold it means the top-level `Item`, the only one in scope.
 #[test]
-fn test_java_chain_nested_namesake_unlinked() {
+fn test_java_chain_nested_namesake_linked() {
     want_edges(
         &srcs_of(&[
             ("Item.java", "class Item { void run() {} }\n"),
@@ -672,8 +672,11 @@ fn test_java_chain_nested_namesake_unlinked() {
                 "class Own { static class Item { void run() {} } void u() { new Item().run(); } }\n",
             ),
         ]),
-        &[("Own.u()", "calls", "Item.run()")],
-        &[("Use.u()", "calls", "Item.run()")],
+        &[
+            ("Own.u()", "calls", "Item.run()"),
+            ("Use.u()", "calls", "Item.run()"),
+        ],
+        &[],
     );
 }
 

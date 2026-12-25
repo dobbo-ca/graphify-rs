@@ -2325,8 +2325,12 @@ fn resolve_all(
                 continue;
             } else {
                 bound = true;
-                // D-394: a nested Kotlin type has the default methods of its interfaces.
-                if t.relation == "inherits" || kt_base {
+                // D-394: a nested Kotlin type has the default methods of its interfaces; #931: a
+                // Scala type those of its traits.
+                if t.relation == "inherits"
+                    || kt_base
+                    || t.relation == "mixes_in" && ext == ".scala"
+                {
                     // D-392: no C# name lookup from here finds that type.
                     if has_ext(&t.file, ".cs") && !cs_alias && !cs_found {
                         let decls = cs_decls.get_or_init(|| cs_decls_of(results));
@@ -6236,7 +6240,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// #931: a bare Java, Kotlin or Scala call names a method of the caller's own type or of a base
     /// of it before any other type's, an override in a subclass included. `None` leaves the call to
     /// its name: no such method takes the arguments, or Kotlin can mean another (in a lambda or an
-    /// extension function, the receiver's).
+    /// extension function, the receiver's; `kt_call` decides for a nested type).
     fn jvm_own_call(
         &self,
         c: &CallText,
@@ -6249,7 +6253,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             || !(is_jvm(file) || has_ext(file, ".scala"))
             || kotlin
                 && (args.is_none_or(KtCall::in_lambda)
-                    || self.kt_ext.contains(c.caller_id.as_str()))
+                    || self.kt_ext.contains(c.caller_id.as_str())
+                    || self.nested.contains(c.caller_id.as_str()))
         {
             return None;
         }
@@ -6262,17 +6267,26 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             self.java_fits(id, argc)
         };
+        let (supers, open) = if kotlin {
+            (self.kt_supers, self.kt_open)
+        } else {
+            (self.supers, self.open_super)
+        };
+        let own = text(self.owner, &c.caller_id);
+        let sets = [self.nested, self.stubs];
         let id = self_target_where(
-            text(self.owner, &c.caller_id),
+            own,
             &c.callee,
             false,
             self.methods,
-            self.supers,
-            self.open_super,
-            [self.nested, self.stubs],
+            supers,
+            open,
+            sets,
             &fits,
         );
-        Some(id).filter(|id| !id.is_empty())
+        // An overload of the caller's own Kotlin type is for `kt_own`, which none here passed.
+        let overload = kotlin && self.jovl.contains_key(&id) && text(self.owner, &id) == own;
+        Some(id).filter(|id| !id.is_empty() && !overload)
     }
 
     /// Whether the Java method `id`, or an overload of it, takes `argc` arguments. What is not known
@@ -7866,11 +7880,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
                     let mut all: Cow<'_, [Text]> = Cow::Borrowed(ids(self.global_c, &c.callee));
                     // A Go receiver typed as an interface binds to the interface method.
-                    // #931: nor is an abstract Scala method out of a bare call's sight.
-                    if all.iter().all(|id| foreign(id))
-                        || has_ext(&r.file, ".go")
-                        || c.recv.is_empty() && has_ext(&r.file, ".scala")
-                    {
+                    if all.iter().all(|id| foreign(id)) || has_ext(&r.file, ".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
@@ -8140,7 +8150,12 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                     }
                     if !c.recv.is_empty() && !module_path {
-                        let q = recv_tail(&c.recv);
+                        // #932: a C++ specialization (`Box<int>`) is named with its arguments.
+                        let q = if fam == "native" && c.recv.ends_with('>') {
+                            &c.recv
+                        } else {
+                            recv_tail(&c.recv)
+                        };
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped
                         // `store` is no `Store.Put`. A qualified type (`p.Store`) names an
@@ -9771,6 +9786,10 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
         for d in &r.defs {
             if !d.owner.is_empty() {
                 sibling.insert(k2(no_ext(&d.file), &d.owner), Vec::new());
+                if is_c_family(&d.file) {
+                    let primary = super::cpp::cpp_base_name(&d.owner);
+                    sibling.insert(k2(no_ext(&d.file), primary), Vec::new());
+                }
             }
         }
     }
@@ -9813,10 +9832,16 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
                 );
                 let fam = langfamily::of(&d.file);
                 let mut found: Vec<Text> = Vec::new();
-                for s in sibling
-                    .get(&k2(no_ext(&d.file), &d.owner))
-                    .map_or(&[][..], Vec::as_slice)
-                {
+                let of = |name: &str| {
+                    let all = sibling.get(&k2(no_ext(&d.file), name));
+                    all.map_or(&[][..], Vec::as_slice)
+                };
+                let mut types = of(&d.owner);
+                // #932: `void Box<int>::f()` with no specialization `Box<int>` is of `Box`.
+                if types.is_empty() && is_c_family(&d.file) {
+                    types = of(super::cpp::cpp_base_name(&d.owner));
+                }
+                for s in types {
                     // a forward declaration repeats the id
                     if s.file != d.file
                         && !fam.is_empty()
