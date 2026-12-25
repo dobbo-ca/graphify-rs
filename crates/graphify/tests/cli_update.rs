@@ -218,6 +218,39 @@ fn update_keeps_community_ids() {
     }
 }
 
+/// D-233: `build` and `update`, with its cached C# files, split the halves of a nested `partial` type
+/// by the project files on disk now, one that is no XML too.
+#[test]
+fn update_splits_nested_csharp_halves_by_the_project_files() {
+    let t = TempDir::new();
+    let r = t.path();
+    for (dir, m) in [("p1", "A"), ("p2", "B")] {
+        t.write(
+            &format!("{dir}/Program.cs"),
+            &format!("partial class Program {{ partial class Options {{ void {m}() {{}} }} }}\n"),
+        );
+    }
+    let halves = |cmd: &str| {
+        ok_in(r, &[cmd, "."], &[]);
+        let g = read(&t.join("graphify-out/graph.json"));
+        g.matches("\"label\":\"Options\"").count()
+    };
+    assert_eq!(halves("build"), 1);
+    t.write(
+        "p1/P1.csproj",
+        "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+    );
+    t.write("p2/P2.csproj", "not a project");
+    assert_eq!(
+        [halves("update"), halves("update"), halves("build")],
+        [2; 3]
+    );
+    for f in ["p1/P1.csproj", "p2/P2.csproj"] {
+        std::fs::remove_file(t.join(f)).expect("remove");
+    }
+    assert_eq!([halves("update"), halves("build")], [1; 2]);
+}
+
 /// #613: `update` of a path in another graphed tree updates that tree's graph; a git repository
 /// of its own inside it still takes its own.
 #[test]
