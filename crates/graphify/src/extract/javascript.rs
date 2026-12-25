@@ -17,7 +17,7 @@ use gostd::strings::{bytes_trim_space, fields, to_upper};
 use super::builder::{Builder, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{DYN_IMPORT, Def, Imp, Result};
 use super::golang::{field_text, unquote};
-use super::jsnew::JsNews;
+use super::jsnew::{JsNews, is_class_name};
 use super::lua::{child_by_kind, first_named};
 use super::python::set;
 use super::resolve::recv_tail;
@@ -2872,7 +2872,7 @@ impl Js {
     /// names the members this file gives it (`Api.get = function () {}`).
     fn js_hides_class(&self, c: Node<'_>, f: Node<'_>, recv: &str, method: &str) -> bool {
         let name = recv_tail(recv);
-        if !name.starts_with(char::is_uppercase) {
+        if !is_class_name(name) {
             return false;
         }
         let Some(o) = f.child_by_field_name("object") else {
@@ -2884,7 +2884,7 @@ impl Js {
         match self.js_news.hides(c, name) {
             Some(true) => {
                 let id = self.b.plain_id(&[name, method]);
-                !self.b.res.defs.iter().any(|d| d.id == id)
+                !(self.b.seen.contains(&id) && self.b.res.defs.iter().any(|d| d.id == id))
             }
             hidden => hidden.is_some(),
         }

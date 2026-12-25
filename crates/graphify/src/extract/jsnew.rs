@@ -152,6 +152,11 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     }
 }
 
+/// Whether `name` starts with a capital, as a class does.
+pub(super) fn is_class_name(name: &str) -> bool {
+    name.starts_with(char::is_uppercase)
+}
+
 /// The node that holds the declaration `n`, exported or not: `program` for one of the file
 /// itself, `internal_module` or `module` for one of a TS namespace.
 fn holder(n: Node<'_>) -> Option<&'static str> {
@@ -226,8 +231,12 @@ impl JsNews {
         }
     }
 
-    /// Records that `scope` binds `name`, and whether that hides a class of the name.
+    /// Records that `scope` binds `name`, and whether that hides a class of the name. Only a
+    /// capitalised name can be one.
     fn hide(&mut self, scope: Span, name: &str, hides: bool) {
+        if !is_class_name(name) {
+            return;
+        }
         let names = self.hides.entry(scope).or_default();
         *names.entry(name.to_string()).or_default() |= hides;
     }
@@ -259,6 +268,9 @@ impl JsNews {
         pattern_names(nm, src, &mut names);
         if module {
             self.modules.extend(names.iter().cloned());
+        }
+        if !names.iter().any(|x| is_class_name(x)) {
+            return;
         }
         // A class of a namespace, and a class value of the file, is still the class.
         let holder = holder(decl);
@@ -440,10 +452,14 @@ impl JsNews {
                     };
                     bind_type(self.scopes.entry(outer).or_default(), &nm, typ);
                     // A class of the file or of a namespace is the class.
-                    if match kind {
-                        "class_declaration" | "abstract_class_declaration" => outer != self.root,
-                        _ => typ == "!fn" || kind == "enum_declaration",
-                    } && !matches!(holder(n), Some("internal_module" | "module"))
+                    if is_class_name(&nm)
+                        && match kind {
+                            "class_declaration" | "abstract_class_declaration" => {
+                                outer != self.root
+                            }
+                            _ => typ == "!fn" || kind == "enum_declaration",
+                        }
+                        && !matches!(holder(n), Some("internal_module" | "module"))
                     {
                         self.hide(outer, &nm, true);
                     }
