@@ -6,7 +6,7 @@ use std::path::Path;
 use gostd::json::{self, RawMessage, Value};
 
 use super::query::{Error, parsing, read_file};
-use crate::export::read_hyperedges;
+use crate::export::{hyperedge_source, read_hyperedges};
 use crate::goerr::path_error;
 
 /// Go `mergeMaxBytes`.
@@ -61,8 +61,8 @@ gostd::json_fields!(decode LinkKey, "query.linkKey", {
 });
 
 /// Go `Merge`: writes the union of `current` and `other` to `current` (nodes by id, current
-/// wins; edges by (source, target, relation); hyperedges by id), or fails on corrupt or
-/// oversized input.
+/// wins; edges by (source, target, relation); hyperedges by (id, source_file)), or fails on
+/// corrupt or oversized input.
 pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
     let cur = load_raw_graph(current)?;
     let oth = load_raw_graph(other)?;
@@ -93,20 +93,28 @@ pub fn merge(current: &Path, other: &Path) -> Result<(), Error> {
         }
     }
 
-    // Upstream `merge-graphs` (#2484): both sides' hyperedges, the first of an id wins, written
-    // to the top level and to a `graph.hyperedges` slot that current already has.
-    let mut hyperedges = Vec::new();
-    let mut seen_hyper = HashSet::new();
-    for h in [current, other].into_iter().flat_map(read_hyperedges) {
-        let id = match &h {
+    // Upstream `merge-graphs` (#2484): both sides' hyperedges, written to the top level and to a
+    // `graph.hyperedges` slot that current already has. All of current's stay; one of other's is
+    // dropped when current has its (id, source_file), upstream's identity (#3981).
+    let key = |h: &Value| {
+        let id = match h {
             Value::Object(m) => m
                 .get("id")
                 .filter(|v| matches!(v, Value::String(s) if !s.is_empty())),
             _ => None,
         };
+        let id =
+            id.map(|id| Value::Array(vec![id.clone(), Value::String(hyperedge_source(h).into())]));
         // One without an id is only a duplicate of an equal one.
-        let key = json::marshal(id.unwrap_or(&h)).map_err(|e| Error::Other(e.to_string()))?;
-        if seen_hyper.insert(key) {
+        json::marshal(id.as_ref().unwrap_or(h)).map_err(|e| Error::Other(e.to_string()))
+    };
+    let mut hyperedges = read_hyperedges(current);
+    let have = hyperedges
+        .iter()
+        .map(key)
+        .collect::<Result<HashSet<_>, _>>()?;
+    for h in read_hyperedges(other) {
+        if !have.contains(&key(&h)?) {
             hyperedges.push(h);
         }
     }

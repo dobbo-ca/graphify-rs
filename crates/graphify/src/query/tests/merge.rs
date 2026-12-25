@@ -185,20 +185,22 @@ fn test_merge_rejects_too_many_nodes() {
     }
 }
 
-/// #725, upstream #2484: both sides' hyperedges, current wins an id; a `graph.hyperedges` slot,
-/// which Python writes, is read and kept in step.
+/// #725, upstream #2484 and #3981: all of current's hyperedges stay, and other's are added by
+/// (id, source_file); a `graph.hyperedges` slot, which Python writes, is read and kept in step.
 #[test]
 fn test_merge_unions_hyperedges() {
-    let (_c, current) = write_file(
-        r#"{"nodes":[],"links":[],"graph":{"hyperedges":[{"id":"h1","label":"mine"}]},
-"hyperedges":[{"id":"h1","label":"mine"}]}"#,
-    );
-    let (_o, other) = write_file(
-        r#"{"nodes":[],"links":[],
-"graph":{"hyperedges":[{"id":"h1","label":"theirs"},{"id":"h2"}]}}"#,
-    );
+    let mine = r#"{"id":"h1","label":"mine","source_file":"a.md"},{"id":"h1","nodes":["x"],"source_file":"b.md"},{"id":"h1","nodes":["y"],"source_file":"b.md"}"#;
+    let new = r#"{"id":"h1","source_file":"c.md"},{"id":"h2"}"#;
+    let (_c, current) = write_file(&format!(
+        r#"{{"nodes":[],"links":[],"graph":{{"hyperedges":[{mine}]}},"hyperedges":[{mine}]}}"#
+    ));
+    let (_o, other) = write_file(&format!(
+        r#"{{"nodes":[],"links":[],
+"graph":{{"hyperedges":[{{"id":"h1","label":"theirs","source_file":"a.md"}},{new}]}}}}"#
+    ));
     merge(&current, &other).unwrap_or_else(|e| panic!("{e}"));
     let data = fs::read_to_string(&current).expect("read merged");
-    let union = r#""hyperedges":[{"id":"h1","label":"mine"},{"id":"h2"}]"#;
-    assert_eq!(data.matches(union).count(), 2, "{data}");
+    let compact: String = data.split_whitespace().collect();
+    let union = format!(r#""hyperedges":[{mine},{new}]"#);
+    assert_eq!(compact.matches(&union).count(), 2, "{data}");
 }
