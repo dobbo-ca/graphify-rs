@@ -5767,3 +5767,42 @@ fn test_rust_macro_call_binds_a_proc_macro_only() {
         }
     }
 }
+
+// D-412 (#751): a `pub(crate)` method is one of its package only.
+#[test]
+fn test_rust_pub_crate_method_stops_at_its_package() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub(crate) fn own(&self) {} }\n",
+    );
+    let core = (
+        "core/src/lib.rs",
+        "pub mod db;\npub mod run;\npub mod t;\npub mod x;\n",
+    );
+    let go = "use crate::db::Pg;\nfn go(p: &Pg) { p.own(); }\n";
+    let out = "use my_core::db::Pg;\nfn out(p: &Pg) { p.own(); }\n";
+    // A module directory with a `Cargo.toml` of its own is in the crate.
+    let tmpl = (
+        "core/src/t/mod.rs",
+        "pub struct T;\nimpl T { pub(crate) fn t(&self) {} }\n",
+    );
+    let inner = "use crate::t::T;\nfn inner(p: &T) { p.t(); }\n";
+    let got = run_crates(
+        &[
+            core,
+            db,
+            tmpl,
+            ("core/src/x.rs", inner),
+            ("core/src/run.rs", go),
+            ("app/src/lib.rs", out),
+        ],
+        &[
+            ("core", "my-core", &[]),
+            ("core/src/t", "tmpl", &[]),
+            ("app", "app", &["my-core"]),
+        ],
+    );
+    assert!(has_edge(&got, "go()", "calls", "Pg.own()"));
+    assert!(has_edge(&got, "inner()", "calls", "T.t()"));
+    assert!(!has_edge(&got, "out()", "calls", "Pg.own()"));
+}

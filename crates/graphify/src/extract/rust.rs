@@ -2796,7 +2796,8 @@ impl Ex<'_> {
                     });
                 // 1: the crate and beyond; 2: the parent module; 0: the module of the file.
                 let public = match seen_by.as_deref() {
-                    Some("pub" | "pub(crate)" | "pub(incrate)") => 1,
+                    Some("pub") => 1,
+                    Some("pub(crate)" | "pub(incrate)") => 3,
                     Some("pub(self)" | "pub(inself)") => 0,
                     // `super` in an inline `mod` does not leave the file. A path names an
                     // ancestor module: the parent at least.
