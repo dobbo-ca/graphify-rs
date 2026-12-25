@@ -61,15 +61,11 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
             continue;
         }
         let id = make_id(&["pkg", &name]);
-        // `[lib] name`: what a `use` of the library writes, when it is not the package name.
         if eco == "cargo"
             && let Ok(src) = std::fs::read(root.join(rel))
             && let Ok(data) = toml::decode(&src)
         {
-            let lib = as_str(as_table(data.get("lib")).and_then(|l| l.get("name")));
-            if !lib.is_empty() {
-                libs.push(format!(".L\t{lib}\t{rel}"));
-            }
+            libs.extend(cargo_layout(&data, rel));
         }
         if eco == "go" {
             go_mods.insert(gostd::filepath::dir(rel), name.clone());
@@ -292,6 +288,37 @@ fn parse_cargo(data: &Table) -> Parsed {
     // `version.workspace = true` is a table: no version, as upstream
     let version = as_str(pkg.and_then(|p| p.get("version")));
     (name.to_string(), deps, version.to_string())
+}
+
+/// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
+/// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
+/// under another name than its package (`kernel = { package = "my-core" }`).
+fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let lib = as_table(data.get("lib"));
+    for (tag, key) in [(".L", "name"), (".B", "path")] {
+        let v = as_str(lib.and_then(|l| l.get(key)));
+        if !v.is_empty() {
+            out.push(format!("{tag}\t{v}\t{rel}"));
+        }
+    }
+    let targets = as_table(data.get("target"))
+        .into_iter()
+        .flat_map(|t| t.values())
+        .filter_map(|t| as_table(Some(t)));
+    for table in std::iter::once(data).chain(targets) {
+        for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
+            for (name, dep) in as_table(table.get(kind)).into_iter().flatten() {
+                let package = as_str(as_table(Some(dep)).and_then(|d| d.get("package")));
+                if !package.is_empty() {
+                    let name = name.replace('-', "_");
+                    let package = package.replace('-', "_");
+                    out.push(format!(".R\t{name}\t{package}\t{rel}"));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Go `cargoDepNames`: the keys of a dependency table, sorted; nothing for a non-table.

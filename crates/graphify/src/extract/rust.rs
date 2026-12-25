@@ -2569,6 +2569,13 @@ impl Ex<'_> {
                     ) {
                         // `let x: _` writes no type.
                         (Some(p), Some(mut t)) if node_text(t, src) != "_" => {
+                            // `&mut T`, not `&mut &T`: `&mut self` takes it as it is.
+                            let by_mut = t
+                                .child_by_field_name("type")
+                                .is_some_and(|x| x.kind() != "reference_type")
+                                && (0..t.child_count())
+                                    .filter_map(|i| t.child(i))
+                                    .any(|c| c.kind() == "mutable_specifier");
                             // `other: &Self` is the type of the `impl`.
                             let mut inner = t;
                             while inner.kind() == "reference_type"
@@ -2601,13 +2608,21 @@ impl Ex<'_> {
                             {
                                 ty.clear();
                             }
+                            // `\x08`: written `&mut`.
+                            if by_mut && !ty.is_empty() && !ty.starts_with(['\x02', '\x07']) {
+                                ty.insert(0, '\x08');
+                            }
                             // `\x02`: a written type that does not bind, or two of them.
                             let p = node_text(p, src);
                             let at = out
                                 .entry(p.trim_start_matches("r#").to_string())
                                 .or_insert_with(|| ty.clone());
-                            if *at != ty || ty.is_empty() {
+                            if at.trim_start_matches('\x08') != ty.trim_start_matches('\x08')
+                                || ty.is_empty()
+                            {
                                 *at = "\x02".to_string();
+                            } else if *at != ty {
+                                *at = at.trim_start_matches('\x08').to_string();
                             }
                         }
                         _ => rest.extend(pat),

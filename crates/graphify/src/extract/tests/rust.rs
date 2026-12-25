@@ -91,6 +91,15 @@ fn run(srcs: &[(&str, &str)]) -> Extraction {
 /// with a stub node and a `depends_on` edge for each dependency, as `introspect_manifests` makes
 /// them. An empty directory is the root manifest.
 fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extraction {
+    run_crates_with(srcs, pkgs, &[])
+}
+
+/// [`run_crates`] with more lines of the manifest pass (`.R`, `.B`).
+fn run_crates_with(
+    srcs: &[(&str, &str)],
+    pkgs: &[(&str, &str, &[&str])],
+    layout: &[&str],
+) -> Extraction {
     kinds::register_kinds();
     let mut results: Vec<_> = srcs
         .iter()
@@ -105,7 +114,10 @@ fn run_crates(srcs: &[(&str, &str)], pkgs: &[(&str, &str, &[&str])]) -> Extracti
         source_location: "L1".into(),
         ..Node::default()
     };
-    let mut manifest = Extracted::default();
+    let mut manifest = Extracted {
+        rs_mods: layout.iter().map(|l| (*l).to_string()).collect(),
+        ..Extracted::default()
+    };
     for (dir, name, _) in pkgs {
         let rel = if dir.is_empty() {
             "Cargo.toml".to_string()
@@ -6282,4 +6294,82 @@ fn test_rust_wrapper_namesake_of_many_impls_is_looked_up_once() {
     run(&files);
     let took = start.elapsed();
     assert!(took.as_secs() < 30, "{took:?}");
+}
+
+// D-412 (#751): `&mut self` takes a `&mut T` receiver as it is, before a `&self` default.
+#[test]
+fn test_rust_mut_receiver_takes_the_method_that_needs_no_new_borrow() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    for (inherent, default, recv, binds) in [
+        ("&mut self", "&self", "&mut Pg", true),
+        ("&mut self", "&self", "&Pg", false),
+        ("&mut self", "&self", "Pg", false),
+        ("&mut self", "&self", "&mut &Pg", false),
+        ("&self", "&mut self", "&mut Pg", false),
+        ("&self", "&mut self", "Pg", true),
+        ("&self", "self", "&mut Pg", false),
+    ] {
+        let db = format!(
+            "pub trait Repo {{ fn flush({default}) {{}} }}\npub struct Pg;\nimpl Repo for Pg {{}}\nimpl Pg {{ pub fn flush({inherent}) {{}} }}\n"
+        );
+        let app = format!("use crate::db::{{Pg, Repo}};\nfn go(p: {recv}) {{ p.flush(); }}\n");
+        let files = [lib, ("src/db.rs", db.as_str()), ("src/app.rs", &app)];
+        assert_eq!(
+            !call_files(&files, "go()").is_empty(),
+            binds,
+            "{inherent} {default} {recv}"
+        );
+    }
+}
+
+// D-413 (#751): a renamed dependency and a crate that a `use` at the root renames.
+#[test]
+fn test_rust_type_through_a_renamed_package_binds() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let core = ("core/src/lib.rs", "pub mod db;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let renamed = ".R\tkernel\tmy_core\tapp/Cargo.toml";
+    let go = "use kernel::db::Pg;\nfn go(p: Pg) { p.flush(); }\n";
+    let got = run_crates_with(&[core, db, ("app/src/lib.rs", go)], &pkgs, &[renamed]);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+    // The name is the package's that renames: not another's.
+    let got = run_crates_with(
+        &[core, db, ("app/src/lib.rs", go)],
+        &pkgs,
+        &[".R\tkernel\tmy_core\tother/Cargo.toml"],
+    );
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+    let root = ("app/src/lib.rs", "pub use my_core as core;\npub mod a;\n");
+    let a = (
+        "app/src/a.rs",
+        "use crate::core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    let got = run_crates(&[core, db, root, a], &pkgs);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
+// D-413 (#751): a library whose root is not `src/lib.rs`.
+#[test]
+fn test_rust_type_binds_through_a_lib_path_of_its_own() {
+    let db = (
+        "core/src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/core.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    for (root, binds) in [("pub mod db;\n", true), ("pub mod other;\n", false)] {
+        let got = run_crates_with(&[("core/src/core.rs", root), db, app], &pkgs, &[path]);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Pg.flush()"),
+            binds,
+            "{root}"
+        );
+    }
 }
