@@ -27,7 +27,7 @@ case "$1 $2" in
 END
 ;;
 "pr view") echo '{"number":1,"title":"one","baseRefName":"main","author":{"login":"ann"}}' ;;
-"pr diff") echo 'src/a.py' ;;
+"pr diff") [ -e "$HOME/fail$3" ] && exit 1; echo 'src/a.py' ;;
 *) exit 1 ;;
 esac
 "#;
@@ -131,6 +131,23 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
 
     for status in ["CI-FAIL", "STALE", "PENDING", "APPROVED", "READY"] {
         assert!(out.contains(status), "{status}: {out}");
+    }
+
+    // A file list that `gh` cannot give is unknown impact, never "safe to merge".
+    for n in [3, 4, 5, 6] {
+        write(&root.join(format!("fail{n}")), "");
+    }
+    let out = run(&["prs", "--conflicts"], "");
+    assert!(!out.contains("safe to merge"), "{out}");
+    assert!(out.contains("file list of PR #3, #4, #5, #6:"), "{out}");
+    assert!(out.contains("unknown: files unread"), "{out}");
+    let out = run(&["prs", "3"], "");
+    assert!(
+        out.contains("Graph impact:  unknown: files unread"),
+        "{out}"
+    );
+    for n in [3, 4, 5, 6] {
+        std::fs::remove_file(root.join(format!("fail{n}"))).expect("remove");
     }
 
     let out = run(&["prs", "--worktrees"], "");

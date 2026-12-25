@@ -64,6 +64,8 @@ struct Pr {
     communities: Vec<i64>,
     nodes: usize,
     files: Vec<String>,
+    /// `gh pr diff` failed: the impact is unknown, not zero.
+    unread: bool,
 }
 
 impl Pr {
@@ -93,6 +95,9 @@ impl Pr {
     }
 
     fn blast_radius(&self) -> String {
+        if self.unread {
+            return "unknown: files unread".to_string();
+        }
         if self.nodes == 0 {
             return String::new();
         }
@@ -282,6 +287,7 @@ fn parse_pr(item: &Value, expected_base: &str) -> Option<Pr> {
         communities: Vec::new(),
         nodes: 0,
         files: Vec::new(),
+        unread: false,
     })
 }
 
@@ -309,17 +315,16 @@ fn fetch_prs(repo: Option<&str>, base: &str, cwd: Option<&Path>) -> Option<Vec<P
     Some(prs)
 }
 
-fn fetch_files(number: i64, repo: Option<&str>, cwd: Option<&Path>) -> Vec<String> {
+/// The files a PR changes; `None` when `gh` fails or times out.
+fn fetch_files(number: i64, repo: Option<&str>, cwd: Option<&Path>) -> Option<Vec<String>> {
     let n = number.to_string();
     let mut args = vec!["pr", "diff", &n, "--name-only"];
     if let Some(r) = repo {
         args.extend(["--repo", r]);
     }
-    let out = gh(cwd, &args).map_or_else(String::new, |o| go_lossy(&o));
-    out.lines()
-        .map(|l| clean(l.trim()))
-        .filter(|l| !l.is_empty())
-        .collect()
+    let out = go_lossy(&gh(cwd, &args)?);
+    let lines = out.lines().map(|l| clean(l.trim()));
+    Some(lines.filter(|l| !l.is_empty()).collect())
 }
 
 /// Branch to worktree path.
@@ -361,7 +366,9 @@ fn attach_impact(prs: &mut [&mut Pr], g: &[query::Node], repo: Option<&str>, cwd
         std::thread::scope(|s| {
             for pr in chunk {
                 s.spawn(move || {
-                    pr.files = fetch_files(pr.number, repo, cwd);
+                    let files = fetch_files(pr.number, repo, cwd);
+                    pr.unread = files.is_none();
+                    pr.files = files.unwrap_or_default();
                     (pr.communities, pr.nodes) = impact(&pr.files, g);
                 });
             }
@@ -638,12 +645,28 @@ fn render_conflicts(
             }
         }
     }
+    let unread: Vec<String> = prs
+        .iter()
+        .filter(|pr| pr.base == base && pr.unread)
+        .map(|pr| format!("#{}", pr.number))
+        .collect();
+    if !unread.is_empty() {
+        let t = format!(
+            "\n  Could not read the file list of PR {}: its overlap is unknown.",
+            unread.join(", ")
+        );
+        w!(out, "{}\n", p.yellow(&t))?;
+    }
     if !any {
         let t = "\n  No graph impact data - run with a valid graph.json to detect conflicts.\n";
         return w!(out, "{}\n", p.dim(t));
     }
     by_community.retain(|(_, v)| v.len() > 1);
     if by_community.is_empty() {
+        if !unread.is_empty() {
+            let t = "\n  No community overlap between the other open PRs.\n";
+            return w!(out, "{}\n", p.dim(t));
+        }
         let t = "\n  No community overlap between open PRs - safe to merge in any order.\n";
         return w!(out, "{}\n", p.green(t));
     }
@@ -712,6 +735,9 @@ fn render_detail(out: Out<'_>, p: Paint, pr: &Pr) -> Result<(), Error> {
                 w!(out, "{}\n", p.dim(&more))?;
             }
         }
+    } else if pr.unread {
+        let t = pr.blast_radius();
+        w!(out, "\n  {}  {t}\n", p.bold("Graph impact:"))?;
     }
     w!(out, "\n")
 }
@@ -890,7 +916,7 @@ pub(super) fn impact_text(
     let Some(pr) = gh_json(cwd, &args, repo).and_then(|v| parse_pr(&v, "")) else {
         return format!("Error: PR #{number} not found or gh not authenticated.");
     };
-    let files = fetch_files(number, repo, cwd);
+    let files = fetch_files(number, repo, cwd).unwrap_or_default();
     if files.is_empty() {
         return format!("PR #{number}: no changed files found (may require gh auth).");
     }
