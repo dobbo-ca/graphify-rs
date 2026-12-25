@@ -53,11 +53,13 @@ static TOOLKIT_METHOD: LazyLock<Regexp> =
 /// The files of the run and its root: where the code-behind and the view models are looked up.
 /// `vms` holds, per project directory, the `*ViewModel` nodes its C# files declare.
 pub(crate) struct Scan {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     files: Vec<String>,
     vms: Mutex<HashMap<String, Arc<Vec<Node>>>>,
     /// Per project directory, the digest of its C# files ([`deps_digest`]).
     deps: Mutex<HashMap<String, String>>,
+    /// The Shopify themes of the run, for `liquid.rs`.
+    pub(super) themes: super::liquid::Themes,
 }
 
 static SCAN: RwLock<Option<Arc<Scan>>> = RwLock::new(None);
@@ -71,6 +73,7 @@ impl Scan {
             files,
             vms: Mutex::default(),
             deps: Mutex::default(),
+            themes: Default::default(),
         }
     }
 }
@@ -80,21 +83,23 @@ pub fn set_scan(root: &Path, files: &[String]) {
     *SCAN.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Scan::new(root, files)));
 }
 
-/// The root of the run, for `css.rs`.
-pub(super) fn scan_root() -> Option<PathBuf> {
-    let scan = SCAN.read().unwrap_or_else(PoisonError::into_inner).clone();
-    scan.map(|s| s.root.clone())
+/// The run, for `css.rs` and `liquid.rs`.
+pub(super) fn active_scan() -> Option<Arc<Scan>> {
+    SCAN.read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
 /// The digest of the C# files a XAML result reads (its code-behind and view models, all in the
 /// project directory): the cache key of a `.xaml` file covers them, so a changed `.cs` re-extracts
 /// the views. A `.css` file of a Shopify theme has one too (D-480): `layout/theme.liquid` decides
-/// what it gives. Empty for any other file or with no scan.
+/// what it gives. A theme's `.liquid` and page `.json` files read the rest of the theme (D-483).
+/// Empty for any other file or with no scan.
 pub(crate) fn deps_digest(rel: &str) -> String {
     let scan = SCAN.read().unwrap_or_else(PoisonError::into_inner).clone();
     scan.map_or_else(String::new, |s| {
         if super::css::in_theme(&s.root, rel) {
             "shopify theme".to_string()
+        } else if let Some(d) = super::liquid::theme_digest(&s, rel) {
+            d
         } else {
             deps_digest_in(&s, rel)
         }

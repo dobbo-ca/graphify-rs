@@ -3142,7 +3142,13 @@ fn plain_js(file: &str) -> bool {
     matches!(
         to_lower(path::ext(file)).as_str(),
         ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts"
-    )
+    ) || file.ends_with(".js.liquid")
+}
+
+/// Whether the specifiers `file` imports resolve as JS/TS ones: [`js_like`], or a `.js.liquid`
+/// asset, which is Liquid for name binding (D-483).
+pub(super) fn js_imports(file: &str) -> bool {
+    js_like(file) || file.ends_with(".js.liquid")
 }
 
 /// D-181: `ref_<package>` of an external JS/TS specifier, or `ref_<specifier>` for a relative one
@@ -6958,8 +6964,10 @@ impl<'a> Binder<'a, '_> {
                 {
                     tgt.clear();
                 }
-                // Never bind a call to a definition in a different language family.
-                let component_alias = langfamily::component(&r.file)
+                // Never bind a call to a definition in a different language family. A JS file's
+                // import of a `.js.liquid` asset binds the name anyway, as upstream (D-483).
+                let component_alias = (langfamily::component(&r.file)
+                    || text(id_file, &tgt).ends_with(".js.liquid"))
                     && c.recv.is_empty()
                     && (ws_call == Some(tgt.as_str())
                         || self
@@ -6971,6 +6979,11 @@ impl<'a> Binder<'a, '_> {
                     && !component_alias
                 {
                     tgt.clear();
+                }
+                // The import is the evidence: `graph::build` drops an INFERRED call across
+                // families.
+                if component_alias && text(id_file, &tgt).ends_with(".js.liquid") {
+                    conf = Confidence::EXTRACTED;
                 }
                 // D-224: a bare JS/TS call to a builtin global (`parseInt()`) names the builtin,
                 // not another file's definition of that name, unless an import binds it.
@@ -9324,7 +9337,7 @@ pub(crate) fn import_targets(
             }
             let t = match rel_base(&im.file, &spec) {
                 // #392, #454: a bare JS/TS specifier can be an alias of a corpus file.
-                _ if js_like(&im.file) && !spec.starts_with(['.', '/']) => {
+                _ if js_imports(&im.file) && !spec.starts_with(['.', '/']) => {
                     corpus.workspaces.alias(&im.file, &spec, corpus)
                 }
                 Some(base) => resolve_js_path(&base, &im.file, corpus),
@@ -9370,7 +9383,7 @@ fn resolve_lua_module(from: &str, module: &str, corpus: &Corpus) -> String {
 /// first names its TypeScript source.
 pub(super) fn resolve_js_path(base: &str, from: &str, corpus: &Corpus) -> String {
     // TypeScript names the output file: `./x.js` is x.ts on disk.
-    if js_like(from) && !corpus.contains(base) {
+    if js_imports(from) && !corpus.contains(base) {
         let tos: &[&str] = match path::ext(base) {
             ".js" => &[".ts", ".tsx"],
             ".jsx" => &[".tsx"],
@@ -9390,7 +9403,7 @@ pub(super) fn resolve_js_path(base: &str, from: &str, corpus: &Corpus) -> String
 /// "". Not part of [`import_targets`]: it is no tie-break for any name, so only the import edges
 /// and the names the statement itself takes read it.
 pub(crate) fn workspace_target(im: &Imp, corpus: &Corpus) -> String {
-    if !js_like(&im.file) {
+    if !js_imports(&im.file) {
         return String::new();
     }
     let spec = js_spec_path(&im.file, &im.spec);
@@ -9611,7 +9624,7 @@ fn is_jvm(file: &str) -> bool {
 /// starts with '.'; an alias like '@/x.js?v=1' is left whole).
 fn js_spec_path<'a>(file: &str, spec: &'a str) -> &'a str {
     match spec.find(['?', '#']) {
-        Some(i) if spec.starts_with('.') && js_like(file) => &spec[..i],
+        Some(i) if spec.starts_with('.') && js_imports(file) => &spec[..i],
         _ => spec,
     }
 }

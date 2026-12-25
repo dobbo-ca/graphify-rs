@@ -704,7 +704,12 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
             super::javascript::extract_js_file(rel, src, typescript::language())
         }
         ".tf" | ".tfvars" | ".hcl" => super::terraform::extract_terraform(rel, src),
+        // D-483: a theme's templates and section groups, before the config walker.
+        ".json" if super::liquid::is_theme_json(rel) => {
+            Some(super::shopify_json::extract_theme_json(rel, raw))
+        }
         ".json" => super::json::extract_json(rel, src),
+        ".liquid" => super::liquid::extract_liquid(rel, raw),
         // D-173: a package manifest (`manifest.rs`), never YAML keys (upstream routes it first).
         ".yaml" | ".yml"
             if matches!(gostd::filepath::base(rel).as_str(), "apm.yml" | "apm.yaml") =>

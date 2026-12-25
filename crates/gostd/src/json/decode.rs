@@ -71,7 +71,7 @@ impl<'a> DecodeState<'a> {
     }
 
     /// The first byte of the next value (Go `PeekKind`).
-    fn peek(&mut self) -> u8 {
+    pub fn peek(&mut self) -> u8 {
         self.ws();
         self.data[self.off]
     }

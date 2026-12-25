@@ -58,7 +58,11 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
             // The same guard for EXTRACTED imports and references: an unresolved `import time`
             // must not bind by bare stem onto a `time.ts` across a language boundary (#1749).
             // A non-code endpoint has no family, so config/manifest/md -> code edges stay.
-            Relation::IMPORTS | Relation::IMPORTS_FROM | Relation::REFERENCES => cross(),
+            // A `.liquid` file legitimately places assets of other languages: its extractor emits
+            // only file-verified edges (D-483).
+            Relation::IMPORTS | Relation::IMPORTS_FROM | Relation::REFERENCES => {
+                cross() && langfamily::of(&s.source_file) != "liquid"
+            }
             _ => false,
         };
         if phantom {
