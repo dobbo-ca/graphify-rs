@@ -197,9 +197,14 @@ impl<'a> JsMods<'a> {
             if !imported {
                 // #925: `export { X as Y }` of its own X is an export of this very file.
                 let own = local != as_ && !self.local_of(&r.file, local).is_empty();
+                let (target, name) = if own {
+                    (r.file.clone(), local.to_string())
+                } else {
+                    Default::default()
+                };
                 self.reex.entry(r.file.clone()).or_default().push(JsRe {
-                    target: own.then(|| r.file.clone()).unwrap_or_default(),
-                    name: own.then(|| local.to_string()).unwrap_or_default(),
+                    target,
+                    name,
                     as_: as_.to_string(),
                     ..JsRe::default()
                 });

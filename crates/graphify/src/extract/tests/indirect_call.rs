@@ -210,7 +210,7 @@ class C:
         ),
     ]);
     let mut got: Vec<_> = indirect(&edges).iter().map(|e| (&*e.0, &*e.2)).collect();
-    got.sort_unstable();
+    got.sort();
     assert_eq!(
         got,
         [

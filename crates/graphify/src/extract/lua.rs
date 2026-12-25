@@ -36,7 +36,7 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
                 let text = node_text(n, src);
                 let names = text.trim_start_matches("local").split('=').next();
                 let names = names.into_iter().flat_map(|s| s.split(','));
-                locals.extend(names.map(|s| s.trim().to_string()));
+                locals.extend(names.map(|s| gostd::strings::trim_space(s).to_string()));
             }
             if n.kind() != "function_declaration" {
                 return true;
