@@ -105,6 +105,24 @@ fn validate_section_and_cycles_do_not_skip_arguments() {
 }
 
 #[test]
+fn source_text_of_the_default_graph_and_of_an_outside_one() {
+    let dir = TempDir::new();
+    dir.write("a/a.py", "def f():\n    pass\n");
+    std::fs::create_dir(dir.join("b")).expect("mkdir b");
+    let a = dir.join("a");
+    let env = &[("GRAPHIFY_OUT", "out")];
+    ok_in(&a, &["update", "."], env);
+    let graph = a.join("out/graph.json");
+    // Read from another directory: the absolute marker is the root.
+    let r = ok_in(&dir.join("b"), &["def", "f", "--graph", s(&graph)], &[]);
+    assert!(r.stdout.contains("def f():"), "{}", r.stdout);
+    // The default graph spelled another way, with a marker of another machine.
+    dir.write("a/out/.graphify_root", "/ci/build");
+    let r = ok_in(&a, &["def", "f", "--graph", s(&graph)], env);
+    assert!(r.stdout.contains("def f():"), "{}", r.stdout);
+}
+
+#[test]
 fn outside_graph_reads_no_source_above_it() {
     let dir = TempDir::new();
     dir.write("a.py", "def unrelated():\n    pass\n");

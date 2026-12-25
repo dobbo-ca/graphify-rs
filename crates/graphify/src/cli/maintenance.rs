@@ -546,7 +546,12 @@ fn hook_script(h: &str, self_: &str, sub: &str) -> String {
 (
 set +eu
 [ "${{GRAPHIFY_SKIP_HOOK:-0}}" = "1" ] && exit 0
-# A blank value, `.` or `..` is no output directory, as graphify itself reads it.
+# GRAPHIFY_OUT is trimmed, and a blank value, `.` or `..` is no output directory, as graphify
+# itself reads it.
+if [ -n "${{GRAPHIFY_OUT:-}}" ]; then
+  GRAPHIFY_OUT=${{GRAPHIFY_OUT#"${{GRAPHIFY_OUT%%[![:space:]]*}}"}}
+  GRAPHIFY_OUT=${{GRAPHIFY_OUT%"${{GRAPHIFY_OUT##*[![:space:]]}}"}}
+fi
 case "${{GRAPHIFY_OUT:-}}" in *[!./[:space:]]*) ;; *) unset GRAPHIFY_OUT ;; esac
 {args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
 cd "$_gfy_root${{_gfy_sub:+/$_gfy_sub}}" 2>/dev/null || exit 0

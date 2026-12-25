@@ -288,19 +288,25 @@ pub(super) fn cmd_lookup(
 }
 
 /// The source tree the graph at `graph_path` was built from: the root its `.graphify_root`
-/// marker records when that is usable, else the directory above graphify-out. A `--graph` file
-/// that is in no out directory has its own directory, as upstream `graph_root_for`: the one above
-/// may hold unrelated files of the same names.
+/// marker records when that is usable, else the directory above graphify-out. For a `--graph` file
+/// other than the default graph, an absolute marker that names a directory is taken as it is, as
+/// upstream `graph_root_for`; one that is in no out directory has its own directory, as the one
+/// above may hold unrelated files of the same names.
 pub(super) fn source_root(graph_path: &str) -> String {
     let out = gostd::filepath::dir(graph_path);
-    let in_out = gostd::filepath::base(&out) == "graphify-out"
-        || out == gostd::filepath::dir(&default_graph_path());
+    // By absolute path: `--graph` and GRAPHIFY_OUT may spell the default graph differently.
+    let abs = |p: &str| gostd::filepath::abs(std::path::Path::new(p)).ok();
+    let default = abs(&out) == abs(&gostd::filepath::dir(&default_graph_path()));
+    let in_out = default || gostd::filepath::base(&out) == "graphify-out";
     let base = if in_out {
         gostd::filepath::dir(&out)
     } else {
         out.clone()
     };
     let mut rec = read_root_marker(&join(&[&out, super::main::ROOT_FILE_NAME]));
+    if !default && is_abs(&rec) && std::path::Path::new(&rec).is_dir() {
+        return rec;
+    }
     if rec.is_empty() {
         rec = base.clone();
     } else if !is_abs(&rec) {

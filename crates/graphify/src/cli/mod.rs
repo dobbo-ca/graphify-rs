@@ -269,7 +269,7 @@ usage:
   graphify merge-driver <base> <current> <other>  git merge driver: union-merge two graph.json files
   graphify merge-graphs <g1> <g2>... merge graph.json files of several repos into one, ids prefixed by repo [--out F --previous F]
   graphify global <add|remove|list|path>  one graph of many repos in ~/.graphify (add <graph.json> [--as TAG])
-  graphify validate            check graph.json for structural problems
+  graphify validate [graph.json]  check graph.json for structural problems [--graph path]
   graphify diagnose multigraph report same-endpoint edge collapse risk [--graph path --json --max-examples N --directed|--undirected --extract-path path]
   graphify benchmark [graph.json]  token reduction of graph queries against reading the whole corpus
   graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries

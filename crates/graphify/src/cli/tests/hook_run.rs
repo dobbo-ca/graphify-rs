@@ -271,6 +271,24 @@ fn a_hook_is_replaced_not_truncated_and_keeps_its_mode() {
 }
 
 #[test]
+fn a_padded_graphify_out_is_trimmed() {
+    let r = Repo::new();
+    std::fs::create_dir(r.root.join("gout")).unwrap();
+    r.stub_hooks(&["post-commit"], "");
+    let out = Command::new("/bin/sh")
+        .arg(r.root.join(".git/hooks/post-commit"))
+        .current_dir(&r.root)
+        .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+        .env("GRAPHIFY_SKIP_HOOK", "0")
+        .env("GRAPHIFY_OUT", " gout\t")
+        .output()
+        .unwrap();
+    assert!(text(out.stderr).contains(STARTED));
+    assert!(r.recorded().starts_with("update "));
+    wait(|| !r.root.join("gout/.hook-lock").exists());
+}
+
+#[test]
 fn a_dead_lock_does_not_stop_the_rebuild() {
     let r = Repo::new();
     let lock = r.root.join("graphify-out/.hook-lock");

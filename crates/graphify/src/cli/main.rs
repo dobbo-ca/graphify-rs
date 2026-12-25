@@ -1119,7 +1119,6 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
     Ok(())
 }
 
-/// The error of a walk that found nothing.
 /// The end of a `build` or `update` whose write was refused: exit 1, as upstream.
 fn not_written(out_dir: &str, stderr: Out<'_>) -> Result<(), Error> {
     let graph = join(&[out_dir, "graph.json"]);
@@ -1130,6 +1129,7 @@ fn not_written(out_dir: &str, stderr: Out<'_>) -> Result<(), Error> {
     Err(Error::Exit(1))
 }
 
+/// The error of a walk that found nothing.
 fn no_files(root: &str) -> Error {
     Error::Msg(format!("no supported source files found under {root}"))
 }
