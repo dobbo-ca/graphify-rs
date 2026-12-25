@@ -813,7 +813,7 @@ pub(crate) fn write_outputs(
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     } else if sem.keep {
         let ext;
-        (ext, hyper) = semantic_keep(root, &walk.raw, extract::join(nodes, edges));
+        (ext, hyper) = semantic_keep(root, &walk.raw, extract::join(nodes, edges), &graph_path);
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
     // Only the semantic layer makes nodes that dedup may fold (D-471). `update` replays it from
@@ -1595,9 +1595,9 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
 
 /// The nodes and links of a graph.json as the model has them, weights included.
 #[derive(Default)]
-struct StoredGraph {
-    nodes: Vec<crate::model::Node>,
-    links: Vec<crate::model::Edge>,
+pub(crate) struct StoredGraph {
+    pub(crate) nodes: Vec<crate::model::Node>,
+    pub(crate) links: Vec<crate::model::Edge>,
 }
 
 gostd::json_fields!(decode StoredGraph, "cli.storedGraph", {

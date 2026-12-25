@@ -106,3 +106,33 @@ fn update_no_dedup_keeps_both_concepts() {
     let graph = std::fs::read_to_string(t.join("graphify-out/graph.json")).expect("graph.json");
     assert!(graph.contains("concept_flux_two"), "{graph}");
 }
+
+// #790: no cache, as in a clone that commits only graph.json: the layer is read from graph.json.
+#[test]
+fn update_keeps_the_concept_layer_without_a_cache() {
+    let t = TempDir::new();
+    write(&t.join("doc.md"), "# Doc\n\ntext\n");
+    write(&t.join("gone.md"), "# Gone\n\ntext\n");
+    run(&t, &["build", "."]);
+    let cache = t.join("graphify-out/.graphify_semantic.json");
+    write(
+        &cache,
+        r#"{"doc":{"hash":"old","nodes":[{"id":"concept_flux","label":"Flux"}],
+"edges":[{"source":"doc","target":"concept_flux","relation":"cites"}],
+"hyperedges":[{"id":"h","nodes":["concept_flux"]}]},
+"gone":{"hash":"old","nodes":[{"id":"concept_old","label":"Old"}],
+"edges":[{"source":"gone","target":"concept_old","relation":"cites"}]}}"#,
+    );
+    run(&t, &["update", ".", "--force"]);
+    std::fs::remove_file(&cache).expect("remove the cache");
+    std::fs::remove_file(t.join("gone.md")).expect("remove the note");
+    write(&t.join("b.py"), "def b():\n    pass\n");
+
+    let graph = run(&t, &["update", "."]);
+    assert!(graph.contains(r#""id":"concept_flux""#), "{graph}");
+    assert!(graph.contains(r#""target":"concept_flux""#), "{graph}");
+    let want = r#""nodes":["concept_flux"],"source_file":"doc.md""#;
+    assert!(graph.contains(want), "{graph}");
+    // The concept of a deleted note goes with it.
+    assert!(!graph.contains("concept_old"), "{graph}");
+}
