@@ -2726,8 +2726,37 @@ fn resolve_all(
     nodes.push(pas_nodes);
     edges.push(pas_edges);
     drop_taken_py_values(&mut nodes, &mut edges);
+    rust_constructions(&nodes, &mut edges);
     super::idsalt::fold_cs_nested(&cs_halves, &mut nodes, &mut edges);
     (nodes, edges)
+}
+
+/// #845: a Rust call of a type (`Point(1, 2)`) is a `references` edge with context
+/// `constructor`, as upstream marks it: the target of a `.rs` call is no `name()` node. A
+/// graph holds one `references` edge per pair, and this one comes first, so it takes the
+/// confidence of a signature reference it replaces.
+fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
+    let values: HashSet<&str> = (nodes.iter().flatten())
+        .filter(|n| !n.label.ends_with(')'))
+        .map(|n| n.id.as_str())
+        .collect();
+    let rust = |e: &Edge| e.source_file.as_str().ends_with(".rs");
+    let extracted: HashSet<(Text, Text)> = (edges.iter().flatten())
+        .filter(|e| {
+            e.relation == Relation::REFERENCES && e.confidence == Confidence::EXTRACTED && rust(e)
+        })
+        .map(|e| (e.source, e.target))
+        .collect();
+    for e in edges.iter_mut().flatten() {
+        if e.relation == Relation::CALLS && rust(e) && values.contains(e.target.as_str()) {
+            e.relation = Relation::REFERENCES;
+            e.context = "constructor";
+            if extracted.contains(&(e.source, e.target)) {
+                e.confidence = Confidence::EXTRACTED;
+                e.confidence_score = 1.0;
+            }
+        }
+    }
 }
 
 /// D-265, D-390, D-391: takes out a Python variable, field or Enum member, or a Java or C# field,

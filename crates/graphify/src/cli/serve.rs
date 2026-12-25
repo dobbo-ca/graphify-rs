@@ -405,7 +405,10 @@ impl McpServer {
         let rel_filter = to_lower(arg_string(args, "relation_filter"));
         let mut items = Vec::new();
         for nb in &ex.neighbors {
-            if !rel_filter.is_empty() && !to_lower(&nb.relation).contains(&rel_filter) {
+            if !rel_filter.is_empty()
+                && !to_lower(&nb.relation).contains(&rel_filter)
+                && !(nb.construction && "calls".contains(&rel_filter))
+            {
                 continue;
             }
             let arrow = if nb.direction == "<-" { "<--" } else { "-->" };
