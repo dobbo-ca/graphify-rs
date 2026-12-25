@@ -21,7 +21,7 @@ const MANIFEST: &str = ".graphify_obsidian_manifest.json";
 const CONFIG: &str = ".obsidian/graph.json";
 const CANVAS: &str = "graph.canvas";
 const COMMUNITY: &str = "_COMMUNITY_";
-const COLORS: [u32; 10] = [
+pub(super) const COLORS: [u32; 10] = [
     0x4E79A7, 0xF28E2B, 0xE15759, 0x76B7B2, 0x59A14F, 0xEDC948, 0xB07AA1, 0xFF9DA7, 0x9C755F,
     0xBAB0AC,
 ];

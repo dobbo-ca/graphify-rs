@@ -1,0 +1,337 @@
+//! Upstream 0.9.126 `to_html` (`exporters/html.py`): `graph.html`, a vis-network page.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
+
+use gostd::json::{Value, marshal};
+
+use super::cypher::{py_str, text};
+use super::export::Error;
+use super::obsidian::COLORS;
+use super::view::View;
+use crate::fsutil::write_file_atomic;
+use crate::security::sanitize_label;
+
+/// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
+const PAGE: &str = include_str!("graph.html");
+
+/// The most nodes the page draws one by one (upstream `MAX_NODES_FOR_VIZ`).
+pub const MAX_NODES_FOR_VIZ: usize = 5000;
+
+/// What [`html_from_json`] did.
+#[derive(Debug, PartialEq)]
+pub enum Html {
+    /// One page node per graph node.
+    Full,
+    /// Over the limit: one page node per community.
+    Aggregated { nodes: usize, edges: usize },
+    /// Over the limit with fewer than two communities: nothing written.
+    Skipped,
+}
+
+struct Node {
+    id: String,
+    label: String,
+    community: i64,
+    community_name: String,
+    source_file: String,
+    file_type: String,
+    degree: usize,
+    members: Option<usize>,
+}
+
+struct Edge {
+    from: String,
+    to: String,
+    title: String,
+    confidence: String,
+}
+
+fn s(v: impl Into<String>) -> Value {
+    Value::String(v.into())
+}
+
+fn n(v: usize) -> Value {
+    Value::Number(v as f64)
+}
+
+fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
+    Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+}
+
+fn color(community: i64) -> String {
+    format!("#{:06X}", COLORS[community.rem_euclid(10) as usize])
+}
+
+/// JSON for a `<script>` element: `marshal` writes every `<` as `\u003c`, so no value can
+/// close the element or open a comment.
+fn script_json(v: Vec<Value>) -> Result<String, Error> {
+    let b = marshal(&Value::Array(v)).map_err(Error::Json)?;
+    String::from_utf8(b).map_err(|e| Error::Other(e.to_string()))
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#x27;")
+}
+
+/// The path from the output folder on, so the page does not hold the host's directories.
+fn title(out: &Path) -> String {
+    let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
+    let from = parts
+        .iter()
+        .position(|p| p.starts_with("graphify-out"))
+        .unwrap_or(parts.len().saturating_sub(1));
+    parts[from..].join("/")
+}
+
+fn render(
+    out: &Path,
+    nodes: &[Node],
+    edges: &[Edge],
+    legend: &BTreeMap<i64, (String, usize)>,
+    hyperedges: Vec<Value>,
+) -> Result<(), Error> {
+    let max_degree = nodes.iter().map(|x| x.degree).max().unwrap_or(0).max(1);
+    let max_members = nodes
+        .iter()
+        .filter_map(|x| x.members)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let js_nodes = nodes.iter().map(|x| {
+        let c = color(x.community);
+        let (size, font) = match x.members {
+            Some(m) => (m as f64 / max_members as f64, 12),
+            // Only high-degree nodes show their label; the others on hover.
+            None => (
+                x.degree as f64 / max_degree as f64,
+                if x.degree as f64 >= max_degree as f64 * 0.15 {
+                    12
+                } else {
+                    0
+                },
+            ),
+        };
+        let mut v = object([
+            ("id", s(x.id.as_str())),
+            ("label", s(x.label.as_str())),
+            (
+                "color",
+                object([
+                    ("background", s(c.as_str())),
+                    ("border", s(c.as_str())),
+                    (
+                        "highlight",
+                        object([("background", s("#ffffff")), ("border", s(c.as_str()))]),
+                    ),
+                ]),
+            ),
+            (
+                "size",
+                Value::Number(((10.0 + 30.0 * size) * 10.0).round_ties_even() / 10.0),
+            ),
+            ("font", object([("size", n(font)), ("color", s("#ffffff"))])),
+            // A string: vis-network sets it as `innerText`, never as HTML.
+            ("title", s(x.label.as_str())),
+            ("community", Value::Number(x.community as f64)),
+            ("community_name", s(x.community_name.as_str())),
+            ("source_file", s(x.source_file.as_str())),
+            ("file_type", s(x.file_type.as_str())),
+            ("degree", n(x.degree)),
+        ]);
+        if let (Value::Object(o), Some(m)) = (&mut v, x.members) {
+            o.insert("member_count".into(), n(m));
+        }
+        v
+    });
+    let js_edges = edges.iter().map(|e| {
+        let sure = e.confidence == "EXTRACTED";
+        object([
+            ("from", s(e.from.as_str())),
+            ("to", s(e.to.as_str())),
+            ("title", s(e.title.as_str())),
+            ("dashes", Value::Bool(!sure)),
+            ("width", n(if sure { 2 } else { 1 })),
+            (
+                "color",
+                object([("opacity", Value::Number(if sure { 0.7 } else { 0.35 }))]),
+            ),
+            ("confidence", s(e.confidence.as_str())),
+        ])
+    });
+    // The page puts a legend label in `innerHTML`: it alone is HTML-escaped.
+    let js_legend = legend.iter().map(|(&c, (name, count))| {
+        object([
+            ("cid", Value::Number(c as f64)),
+            ("color", s(color(c))),
+            ("label", s(escape(name))),
+            ("count", n(*count)),
+        ])
+    });
+    let slots = [
+        ("title", escape(&sanitize_label(&title(out)))),
+        (
+            "stats",
+            format!(
+                "{} nodes &middot; {} edges &middot; {} communities",
+                nodes.len(),
+                edges.len(),
+                legend.len()
+            ),
+        ),
+        ("nodes", script_json(js_nodes.collect())?),
+        ("edges", script_json(js_edges.collect())?),
+        ("legend", script_json(js_legend.collect())?),
+        ("hyperedges", script_json(hyperedges)?),
+    ];
+    // One pass over the template: a label holding `@@edges@@` stays a label.
+    let mut page = String::new();
+    for (i, part) in PAGE.split("@@").enumerate() {
+        if i % 2 == 0 {
+            page.push_str(part);
+        } else if let Some((_, v)) = slots.iter().find(|(k, _)| *k == part) {
+            page.push_str(v);
+        }
+    }
+    // A linked graph.html is replaced, not written through.
+    write_file_atomic(out, page.as_bytes(), 0o644).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// `export html`: over `limit` nodes, the page shows communities and the links between them.
+pub fn html_from_json(
+    json_path: &Path,
+    labels: &Path,
+    out: &Path,
+    limit: usize,
+) -> Result<Html, Error> {
+    let v = View::load(json_path, labels)?;
+    let mut community = vec![0i64; v.nodes.len()];
+    for (&c, members) in &v.communities {
+        for &i in members {
+            community[i] = c;
+        }
+    }
+    let legend: BTreeMap<i64, (String, usize)> = v
+        .communities
+        .iter()
+        .map(|(&c, m)| (c, (v.community_name(c), m.len())))
+        .collect();
+
+    // A graph with more nodes than the browser can draw is aggregated at any limit.
+    if v.nodes.len() > limit.min(MAX_NODES_FOR_VIZ) {
+        let member: HashMap<&str, i64> = v
+            .communities
+            .iter()
+            .flat_map(|(&c, m)| m.iter().map(move |&i| (i, c)))
+            .map(|(i, c)| (v.ids[i].as_str(), c))
+            .collect();
+        let mut links: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        for e in &v.edges {
+            let end = |k: &str| member.get(text(e, k)?.as_str()).copied();
+            if let (Some(a), Some(b)) = (end("source"), end("target"))
+                && a != b
+            {
+                *links.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        if legend.len() <= 1 {
+            return Ok(Html::Skipped);
+        }
+        if legend.len() > MAX_NODES_FOR_VIZ {
+            return Err(Error::Other(format!(
+                "graph has {} communities - too large for HTML viz (limit: {MAX_NODES_FOR_VIZ})",
+                legend.len()
+            )));
+        }
+        let nodes: Vec<Node> = legend
+            .iter()
+            .map(|(&c, (name, count))| Node {
+                id: c.to_string(),
+                label: name.clone(),
+                community: c,
+                community_name: name.clone(),
+                source_file: String::new(),
+                file_type: String::new(),
+                degree: links.keys().filter(|(a, b)| *a == c || *b == c).count(),
+                members: Some(*count),
+            })
+            .collect();
+        let edges: Vec<Edge> = links
+            .iter()
+            .map(|(&(a, b), &w)| Edge {
+                from: a.to_string(),
+                to: b.to_string(),
+                title: format!("{w} cross-community edges [AGGREGATED]"),
+                confidence: "AGGREGATED".to_string(),
+            })
+            .collect();
+        let hyperedges = v
+            .hyperedges
+            .iter()
+            .filter_map(|h| {
+                let Value::Object(h) = h else { return None };
+                let Some(Value::Array(ids)) = h.get("nodes") else {
+                    return None;
+                };
+                let mut seen = BTreeSet::new();
+                let of: Vec<Value> = ids
+                    .iter()
+                    .filter_map(|id| member.get(py_str(id).as_str()))
+                    .filter(|&&c| seen.insert(c))
+                    .map(|c| s(c.to_string()))
+                    .collect();
+                if of.len() < 2 {
+                    return None;
+                }
+                let label = text(h, "label")
+                    .unwrap_or_else(|| text(h, "relation").unwrap_or_default().replace('_', " "));
+                Some(object([
+                    ("id", s(text(h, "id").unwrap_or_default())),
+                    ("label", s(label)),
+                    ("nodes", Value::Array(of)),
+                ]))
+            })
+            .collect();
+        render(out, &nodes, &edges, &legend, hyperedges)?;
+        return Ok(Html::Aggregated {
+            nodes: nodes.len(),
+            edges: edges.len(),
+        });
+    }
+
+    let attr = |i: usize, k: &str| sanitize_label(&text(&v.nodes[i], k).unwrap_or_default());
+    let nodes: Vec<Node> = (0..v.nodes.len())
+        .map(|i| Node {
+            id: v.ids[i].clone(),
+            label: v.label(i),
+            community: community[i],
+            community_name: v.community_name(community[i]),
+            source_file: attr(i, "source_file"),
+            file_type: attr(i, "file_type"),
+            degree: v.degree(i),
+            members: None,
+        })
+        .collect();
+    let edges: Vec<Edge> = v
+        .edges
+        .iter()
+        .map(|e| {
+            let get = |k: &str| text(e, k).unwrap_or_default();
+            // `_src`/`_tgt` keep the direction an undirected graph loses.
+            let end = |k: &str, or: &str| text(e, k).unwrap_or_else(|| get(or));
+            let confidence = text(e, "confidence").unwrap_or_else(|| "EXTRACTED".to_string());
+            Edge {
+                from: end("_src", "source"),
+                to: end("_tgt", "target"),
+                title: sanitize_label(&format!("{} [{confidence}]", get("relation"))),
+                confidence,
+            }
+        })
+        .collect();
+    render(out, &nodes, &edges, &legend, v.hyperedges.clone())?;
+    Ok(Html::Full)
+}

@@ -4,6 +4,7 @@ mod cypher;
 #[allow(clippy::module_inception)]
 mod export;
 mod formats;
+mod html;
 mod obsidian;
 mod okf;
 mod oldnodes;
@@ -17,6 +18,7 @@ pub use export::{
     pretty_json, read_hyperedges, read_shrink_guard, to_json, walk_excluded, write_communities,
 };
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
+pub use html::{Html, MAX_NODES_FOR_VIZ, html_from_json};
 pub use obsidian::obsidian_from_json;
 pub use okf::okf_from_json;
 pub use push::{push_to_falkordb, push_to_neo4j};
