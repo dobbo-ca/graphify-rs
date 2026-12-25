@@ -252,3 +252,50 @@ fn test_java_method_receiver_type_table() {
         ],
     );
 }
+
+/// Upstream `test_java_parameter_shadowing.py` (#5925): a name of the scope hides the field `name`,
+/// whatever its type. `forEach`, `caught` and `pattern` are graphify-rs only (D-216).
+#[test]
+fn test_a_java_parameter_hides_the_field_of_its_name() {
+    let name = "class Name {\n  Name(String s) { }\n  String trim() { return null; }\n}\n";
+    let hidden = [
+        "void go(String name) { name.trim(); }",
+        "void go(final String name) { name.trim(); }",
+        "void go(java.lang.String name) { name.trim(); }",
+        "void go(int name) { name.trim(); }",
+        "void go(String[] name) { name.trim(); }",
+        "void go(String... name) { name.trim(); }",
+        "void go(Name... name) { name.trim(); }",
+        "void go(int other, String name) { name.trim(); }",
+        "<T> void go(T name) { name.trim(); }",
+        "void go() { F f = (Name... name) -> name.trim(); }",
+        "void go(L l) { for (String name : l) name.trim(); }",
+        "void go() { try { a(); } catch (E name) { name.trim(); } }",
+        "void go() { try (R name = r()) { name.trim(); } }",
+        "void go(Object o) { if (o instanceof String name) name.trim(); }",
+        "void go(Object o) { switch (o) { case String name -> name.trim(); default -> {} } }",
+    ];
+    let edge = [["Order.go()", "calls", "Name.trim()"]];
+    for m in hidden {
+        let order = format!("class Order {{\n  private Name name;\n  {m}\n}}\n");
+        check(&[("Name.java", name), ("Order.java", &order)], &[], &edge);
+    }
+    let ctor = "class Order {\n  private Name name;\n  Order(String name) { this.name = new Name(name.trim()); }\n}\n";
+    check(
+        &[("Name.java", name), ("Order.java", ctor)],
+        &[],
+        &[["Order.Order()", "calls", "Name.trim()"]],
+    );
+    let seen = [
+        "void go() { name.trim(); }",
+        "void go(String other) { name.trim(); }",
+        "void go(Name name) { name.trim(); }",
+        "void go(String name) { this.name.trim(); }",
+        "void set(String name) { }\n  void go() { name.trim(); }",
+        "void go(L l) { for (Name name : l) name.trim(); }",
+    ];
+    for m in seen {
+        let order = format!("class Order {{\n  private Name name;\n  {m}\n}}\n");
+        check(&[("Name.java", name), ("Order.java", &order)], &edge, &[]);
+    }
+}

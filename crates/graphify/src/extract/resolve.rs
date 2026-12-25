@@ -28,7 +28,7 @@ use super::extract::{
 };
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
-    java_without_later, resolve_java_chains,
+    java_type_path, java_without_later, resolve_java_chains,
 };
 use super::javascript::{
     JS_FACTORY_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV, TS_DESTRUCTURED_RECV,
@@ -689,7 +689,8 @@ fn resolve_all(
 
     // D-394: the types nested in a Java type, which have no def, by owner and name.
     let mut java_types = NamesIn::new();
-    if results.iter().any(|r| is_kotlin(&r.file)) {
+    {
+        let anon = anon_ids(results);
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             let label: HashMap<&str, &str> = (r.nodes.iter())
                 .map(|n| (n.id.as_str(), n.label.as_str()))
@@ -697,6 +698,7 @@ fn resolve_all(
             for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
                 if let Some(l) = label.get(e.target.as_str()).filter(|l| !l.ends_with(')'))
                     && !id_file.contains_key(e.target.as_str())
+                    && !anon.contains(e.target.as_str())
                 {
                     let v = java_types.entry(e.source).or_default();
                     v.entry((*l).into()).or_default().push(e.target);
@@ -1152,8 +1154,11 @@ fn resolve_all(
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    // D-394: the superclass of each Kotlin and Java type, as its name is written there.
-    let kt_bases: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+    // D-394: the superclass of each Kotlin and Java type, as its name is written there; and D-162:
+    // by Java file and place, what each type reference written with a qualifier names, "" outside
+    // the corpus.
+    type JavaPaths<'a> = HashMap<&'a str, HashMap<usize, String>>;
+    let kt_bases: OnceLock<(HashMap<String, Vec<String>>, JavaPaths<'_>)> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
         let (none, open) = (HashSet::new(), HashSet::new());
@@ -1189,11 +1194,19 @@ fn resolve_all(
             }
         }
         let near = ImportedSet::new(&imp_targets);
+        // The type or method around each Java one; one nested in a type has no def.
+        let java_owner: HashMap<Text, Text> = (results.iter())
+            .filter(|r| r.file.ends_with(".java"))
+            .flat_map(|r| &r.edges)
+            .filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
+            .map(|e| (e.target, e.source))
+            .collect();
         // The superclasses of each type, and those with the interfaces of the Java types, where a
         // type inherits the member types of its bases in `up`.
         let round = |up: &HashMap<String, Vec<String>>| {
             let mut m: HashMap<String, Vec<String>> = HashMap::new();
             let mut all: HashMap<String, Vec<String>> = HashMap::new();
+            let mut written = JavaPaths::new();
             let on = |k: &str, n: &str| kt_on(up, k, n);
             for r in results.iter().filter(|r| is_jvm(&r.file)) {
                 let java = !is_kotlin(&r.file);
@@ -1237,22 +1250,25 @@ fn resolve_all(
                 };
                 for (i, t) in r.type_refs.iter().enumerate() {
                     let base = t.relation == "inherits";
-                    if !base && !(java && t.relation == "implements") {
+                    let parent = base || java && t.relation == "implements";
+                    if !parent && !(java && (!t.qual.is_empty() || t.name.contains('.'))) {
                         continue;
                     }
                     let path = match paths.get(i.to_string().as_str()) {
                         Some(p) => (*p).to_string(),
+                        None if java => java_type_path(&[t.qual.as_str(), &t.name].join(".")),
                         None => [t.qual.as_str(), &t.name].join("."),
                     };
                     let path = path.trim_start_matches('.');
                     let root = path.split('.').next().unwrap_or_default();
                     // The members of a Java type are in scope in its body only.
-                    let from = if java {
-                        text(&owner, &t.from_id)
+                    let around = if java { &java_owner } else { &owner };
+                    let from = if java && parent {
+                        text(around, &t.from_id)
                     } else {
                         &t.from_id
                     };
-                    let mut id = kt_path(path, from, &owner, on, top);
+                    let mut id = kt_path(path, from, around, on, top);
                     if !id.is_empty() {
                     } else if java {
                         // `pkg.Type`
@@ -1264,7 +1280,17 @@ fn resolve_all(
                         let ids = keep(ids(&global, path), is_type);
                         id = disambiguate(&ids, &r.file, &id_file, &near);
                     }
-                    if !id.is_empty() {
+                    // A path that starts at a type binds no namesake of its last name. The types
+                    // nested in a Groovy or Scala one are known by name only.
+                    if java && path.contains('.') && (!id.is_empty() || kt_upper(root)) {
+                        let outer = kt_path(root, from, around, on, top);
+                        let file = text(&id_file, &outer);
+                        if !id.is_empty() || file.is_empty() || is_jvm(file) {
+                            let at = written.entry(r.file.as_str()).or_default();
+                            at.insert(i, id.clone());
+                        }
+                    }
+                    if parent && !id.is_empty() {
                         if base {
                             m.entry(t.from_id.to_string()).or_default().push(id.clone());
                         }
@@ -1272,18 +1298,19 @@ fn resolve_all(
                     }
                 }
             }
-            (m, all)
+            (m, all, written)
         };
         // A base can itself be a type that a type around inherits: again until none changes.
         let mut got = round(&HashMap::new());
         for _ in 0..16 {
             let next = round(&got.1);
-            if next.1 == got.1 {
+            let done = next.1 == got.1;
+            got = next;
+            if done {
                 break;
             }
-            got = next;
         }
-        got.0
+        (got.0, got.2)
     };
     let base_names: HashSet<&str> = results
         .iter()
@@ -1341,7 +1368,15 @@ fn resolve_all(
                 }
             }
         }
-        for t in &r.type_refs {
+        // D-162: what the Java references written with a qualifier name.
+        let written = (r.file.ends_with(".java")
+            && (r.java_ovl.iter().any(|s| s.starts_with("q "))
+                || r.type_refs
+                    .iter()
+                    .any(|t| !t.qual.is_empty() || t.name.contains('.'))))
+        .then(|| kt_bases.get_or_init(kt_bases_of).1.get(r.file.as_str()))
+        .flatten();
+        for (at, t) in r.type_refs.iter().enumerate() {
             // D-231: a Ruby mixin binds by its constant path only (upstream ruby_resolution).
             if t.relation == "mixes_in" && langfamily::of(&t.file) == "ruby" {
                 let rb = rb_consts.get_or_init(|| RbConsts::new(results));
@@ -1468,7 +1503,7 @@ fn resolve_all(
             // leaves a bare name to the binding by name.
             let kt_base = kt_in && !is_ref;
             let kt_type = if kt_in {
-                let bases = kt_bases.get_or_init(kt_bases_of);
+                let bases = &kt_bases.get_or_init(kt_bases_of).0;
                 // The member types of a type, inherited ones too.
                 let on = |k: &str, n: &str| kt_on(bases, k, n);
                 let top = |n: &str| {
@@ -1505,6 +1540,9 @@ fn resolve_all(
             if let Some(id) = kt_type {
                 stub_only = id.is_empty();
                 tgt = id;
+            } else if let Some(id) = written.and_then(|w| w.get(&at)) {
+                stub_only = id.is_empty();
+                tgt.clone_from(id);
             } else if let Some(id) = jvm_id {
                 tgt.clone_from(id);
             } else if let Some(id) = py_type {
@@ -1932,7 +1970,13 @@ fn resolve_all(
                             out.cs_unsure.insert(t.from_id.to_string());
                         }
                     }
-                    out.supers.push((t.from_id.to_string(), tgt.clone(), true));
+                    // One nested in a Java type has no def, so no call sees its methods.
+                    if ext == ".java" && !id_file.contains_key(tgt.as_str()) {
+                        out.open_super.insert(t.from_id.to_string());
+                        out.edged_super.insert(t.from_id.to_string());
+                    } else {
+                        out.supers.push((t.from_id.to_string(), tgt.clone(), true));
+                    }
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     out.php_traits.push((t.from_id.to_string(), tgt.clone()));
                 }
@@ -2036,7 +2080,7 @@ fn resolve_all(
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
     if (results.iter()).any(|r| is_kotlin(&r.file) && r.defs.iter().any(|d| d.nested)) {
-        let bases = kt_bases.get_or_init(kt_bases_of);
+        let bases = &kt_bases.get_or_init(kt_bases_of).0;
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
                 if let Some(b) = bases.get(t.from_id.as_str()) {
@@ -5587,12 +5631,7 @@ impl<'a> Binder<'a, '_> {
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
                 HashMap::new()
             } else {
-                java_argc(r, "c")
-            };
-            let uncommented = if self.arities.is_empty() {
-                HashMap::new()
-            } else {
-                java_argc(r, "k")
+                java_argc(r)
             };
             let typed_recv: HashMap<usize, (&str, bool)> = r
                 .go_typed
@@ -6209,13 +6248,12 @@ impl<'a> Binder<'a, '_> {
                 // no definition of the corpus.
                 let self_def = || py_self_def(r, &c.caller_id, id_file, owner);
                 let self_class = || text(owner, self_def());
-                let anon_argc = uncommented.get(&i).or_else(|| jargc.get(&i)).copied();
+                let java_argc = jargc.get(&i).copied();
                 let lexical = if c.recv.is_empty() {
-                    self.anon_call(&c.caller_id, &c.callee, anon_argc)
+                    self.anon_call(&c.caller_id, &c.callee, java_argc)
                 } else {
                     None
                 };
-                let in_anon = lexical.is_some();
                 let lexical = lexical
                     .or_else(|| self.kt_call(r, &c.caller_id, &c.recv, &c.callee, &imported));
                 if !tgt.is_empty() {
@@ -7047,12 +7085,7 @@ impl<'a> Binder<'a, '_> {
                     continue;
                 }
                 if !tgt.is_empty() {
-                    let argc = if in_anon {
-                        anon_argc
-                    } else {
-                        jargc.get(&i).copied()
-                    };
-                    tgt = java_pick(self.jovl, &tgt, argc);
+                    tgt = java_pick(self.jovl, &tgt, java_argc);
                 }
                 if tgt.is_empty()
                     && let Some(t) = var_recv.get(&i)

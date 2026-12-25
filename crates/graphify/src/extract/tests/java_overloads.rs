@@ -131,7 +131,7 @@ fn test_same_count_overloads_bind_to_the_first() {
 }
 
 #[test]
-fn test_a_count_that_fits_several_overloads_binds_to_the_first() {
+fn test_a_count_that_fits_several_overloads_binds_to_the_first_that_fits() {
     let g = G::new(&[(
         "T.java",
         "public class T {
@@ -144,7 +144,60 @@ fn test_a_count_that_fits_several_overloads_binds_to_the_first() {
     )]);
     let f = g.ids("T.f()");
     assert_eq!(f.len(), 3, "{:?}", g.nodes);
-    assert_eq!(g.called(g.ids("T.call()")[0]), [f[0]]);
+    assert_eq!(g.called(g.ids("T.call()")[0]), [f[1]]);
+}
+
+/// Upstream #5920: `build(A)` never takes a call with two arguments, bare, typed or inherited.
+#[test]
+fn test_a_call_never_binds_an_overload_its_count_rules_out() {
+    let g = G::new(&[
+        (
+            "Svc.java",
+            "class Svc {
+  String build(String a) { return a; }
+  String build(String a, Integer n) { return a; }
+  String build(String a, Boolean b) { return a; }
+  String same() { return build(\"x\", true); }
+  String noted() { return build(\"x\" /* only one */); }
+}
+",
+        ),
+        (
+            "Caller.java",
+            "class Caller {
+  private final Svc svc = new Svc();
+  String direct() { return svc.build(\"x\", Boolean.TRUE); }
+}
+",
+        ),
+        (
+            "Sub.java",
+            "class Sub extends Svc {
+  String go() { return build(\"x\", 1); }
+}
+",
+        ),
+    ]);
+    let build = g.ids("Svc.build()");
+    assert_eq!(build.len(), 3, "{:?}", g.nodes);
+    for caller in ["Svc.same()", "Caller.direct()", "Sub.go()"] {
+        assert_eq!(g.called(g.ids(caller)[0]), [build[1]], "{caller}");
+    }
+    assert_eq!(g.called(g.ids("Svc.noted()")[0]), [build[0]]);
+}
+
+#[test]
+fn test_varargs_overload_accepts_extra_arguments() {
+    let g = G::new(&[(
+        "V.java",
+        "class V {
+  void log(String a) {}
+  void log(String fmt, Object... args) {}
+  void use() { log(\"a\", 1, 2); }
+}
+",
+    )]);
+    assert_eq!(g.called(g.ids("V.use()")[0]), [g.ids("V.log()")[1]]);
 }
 
 #[test]
