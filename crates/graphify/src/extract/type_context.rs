@@ -13,7 +13,15 @@ use crate::model::Loc;
 use crate::model::Text;
 
 /// The context of a name on a line, and in how many bodies and values it was written.
-type Names = HashMap<(Loc, String), (&'static str, u32)>;
+type Seen = Option<(&'static str, u32)>;
+
+/// The `Seen` of a name on a line, for each kind of source that can hold it: a type or a file,
+/// a function, a closure. A one-line class has a header and members, with an edge each.
+type Names = HashMap<(Loc, String), [Seen; 3]>;
+
+const TYPE: usize = 0;
+const METHOD: usize = 1;
+const CLOSURE: usize = 2;
 
 thread_local! {
     static NAMES: RefCell<Names> = RefCell::default();
@@ -22,7 +30,7 @@ thread_local! {
 /// What `note` asks of the name of a node kind, one bit for each question.
 mod is {
     pub const SEEN: u32 = 1;
-    /// A body: the outer position ends here.
+    /// A body of code: the outer position ends here.
     pub const BODY: u32 = 1 << 1;
     pub const TYPE_ARGUMENTS: u32 = 1 << 2;
     pub const TYPE_PARAMETER: u32 = 1 << 3;
@@ -45,8 +53,13 @@ mod is {
     /// A value or a body without an `=` before it.
     pub const VALUE: u32 = 1 << 20;
     pub const EQUALS: u32 = 1 << 21;
-    /// What follows an `=` here is a type, not a value.
-    pub const TYPE_AFTER_EQUALS: u32 = 1 << 22;
+    /// What follows an `=` here is not a value: it is a type, or the rest of `operator=`.
+    pub const NO_VALUE_AFTER_EQUALS: u32 = 1 << 22;
+    /// A list of members: the outer position ends here, but a member's type is a declared one.
+    pub const MEMBERS: u32 = 1 << 23;
+    /// The declaration of a function: a source of its own.
+    pub const DECLARED_FUNCTION: u32 = 1 << 24;
+    pub const ANONYMOUS_FUNCTION: u32 = 1 << 25;
 }
 
 fn classify(kind: &str) -> u32 {
@@ -56,8 +69,45 @@ fn classify(kind: &str) -> u32 {
             is::BODY,
             matches!(
                 kind,
-                "block" | "body" | "compound_statement" | "statement_block" | "class_body"
-            ) || kind.ends_with("declaration_list") && kind != "ordered_field_declaration_list",
+                "block"
+                    | "body"
+                    | "compound_statement"
+                    | "statement_block"
+                    | "function_body"
+                    | "constructor_body"
+            ),
+        ),
+        (
+            is::MEMBERS,
+            kind == "class_body"
+                || kind.ends_with("declaration_list") && kind != "ordered_field_declaration_list",
+        ),
+        (
+            is::DECLARED_FUNCTION,
+            (has("function") || has("method") || has("constructor"))
+                && [
+                    "_declaration",
+                    "_definition",
+                    "_item",
+                    "_declarator",
+                    "_signature",
+                    "_statement",
+                    "_elem",
+                ]
+                .iter()
+                .any(|end| kind.ends_with(end))
+                || matches!(
+                    kind,
+                    "init_declaration"
+                        | "secondary_constructor"
+                        | "operator_declaration"
+                        | "conversion_operator_declaration"
+                ),
+        ),
+        // PHP's `{closure}`, a node of its own
+        (
+            is::ANONYMOUS_FUNCTION,
+            has("anonymous_function") || kind == "arrow_function",
         ),
         (
             is::TYPE_ARGUMENTS,
@@ -118,8 +168,9 @@ fn classify(kind: &str) -> u32 {
         ),
         (is::EQUALS, kind == "="),
         (
-            is::TYPE_AFTER_EQUALS,
-            kind.starts_with("type_")
+            is::NO_VALUE_AFTER_EQUALS,
+            kind == "operator_name"
+                || kind.starts_with("type_")
                 || kind.starts_with("typealias")
                 || has("type_parameter")
                 || kind == "default_type",
@@ -146,6 +197,9 @@ struct Open {
     func: Option<Loc>,
     /// How many bodies and values enclose it.
     depth: u32,
+    /// `TYPE` or `METHOD`: what declares the names here.
+    source: usize,
+    closure: bool,
 }
 
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
@@ -174,17 +228,26 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
-        let (mut ctx, parent, mut frozen, mut func, mut depth) =
-            stack.last().map_or(("", 0, false, None, 0), |o| {
-                (o.ctx, o.kind, o.frozen, o.func, o.depth)
+        let (mut ctx, parent, mut frozen, mut func, mut depth, mut source, mut closure) = stack
+            .last()
+            .map_or(("", 0, false, None, 0, TYPE, false), |o| {
+                (
+                    o.ctx, o.kind, o.frozen, o.func, o.depth, o.source, o.closure,
+                )
             });
+        if kind & is::MEMBERS != 0 {
+            (source, closure) = (TYPE, false);
+        } else if kind & is::DECLARED_FUNCTION != 0 {
+            source = METHOD;
+        }
+        closure |= kind & is::ANONYMOUS_FUNCTION != 0;
         let value = kind & is::VALUE != 0 || !n.is_extra() && std::mem::take(&mut after_equals);
         // `@A(value = X.class)` is all annotation
-        if kind & is::EQUALS != 0 && ctx != "attribute" && parent & is::TYPE_AFTER_EQUALS == 0 {
+        if kind & is::EQUALS != 0 && ctx != "attribute" && parent & is::NO_VALUE_AFTER_EQUALS == 0 {
             after_equals = true;
         }
-        if kind & is::BODY != 0 || value {
-            depth += 1;
+        if kind & (is::BODY | is::MEMBERS) != 0 || value {
+            depth += u32::from(kind & is::BODY != 0 || value);
             ctx = "";
             frozen = false;
             func = None;
@@ -254,6 +317,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                 frozen,
                 func,
                 depth,
+                source,
+                closure,
             });
         } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
@@ -261,9 +326,13 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
                 let mut put = |at| {
-                    let old = m.entry((at, name.clone())).or_insert((ctx, depth));
-                    if depth <= old.1 {
-                        *old = (ctx, depth);
+                    let seen = m.entry((at, name.clone())).or_default();
+                    for (i, old) in seen.iter_mut().enumerate() {
+                        if (i == source || closure && i == CLOSURE)
+                            && old.is_none_or(|old| depth <= old.1)
+                        {
+                            *old = Some((ctx, depth));
+                        }
                     }
                 };
                 if let Some(at) = func.filter(|at| *at != line(n)) {
@@ -278,18 +347,33 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
 
 /// Gives each `references` of one file its context, unless its extractor set one, and forgets the
 /// names noted so far.
-pub(super) fn apply(refs: &mut [TypeRef]) {
+pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
     let names = NAMES.take();
+    // Where to look first for the names of a source, by the shape of its label.
+    let order: HashMap<&str, &[usize]> = nodes
+        .iter()
+        .filter(|n| n.label.ends_with("()"))
+        .map(|n| {
+            let order: &[usize] = if n.label.contains('{') {
+                &[CLOSURE, METHOD, TYPE]
+            } else {
+                &[METHOD, TYPE]
+            };
+            (&*n.id, order)
+        })
+        .collect();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
     let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
         // an extractor's `variable_type` or `type_bound` gives way to the syntax's `generic_arg`
         let weak = t.context == "variable_type" || t.context == "type_bound";
-        if let Some((ctx, _)) = names.get(&(t.loc, last.to_string()))
-            && (t.context.is_empty() || weak && *ctx == "generic_arg")
+        let order = order.get(&*t.from_id).copied().unwrap_or(&[TYPE, METHOD]);
+        if let Some(seen) = names.get(&(t.loc, last.to_string()))
+            && let Some((ctx, _)) = order.iter().find_map(|&i| seen[i])
+            && (t.context.is_empty() || weak && ctx == "generic_arg")
         {
-            t.context = (*ctx).into();
+            t.context = ctx.into();
         }
         if !t.context.is_empty() {
             last_of.insert((t.from_id, t.name), t.context);
@@ -310,19 +394,27 @@ mod tests {
     #[test]
     fn a_kind_is_classified_by_its_name() {
         for (kind, bits) in [
-            ("declaration_list", is::BODY),
+            ("declaration_list", is::MEMBERS),
+            ("function_body", is::BODY | is::FUNCTION),
+            ("operator_name", is::NO_VALUE_AFTER_EQUALS),
             ("template_argument_list", is::TYPE_ARGUMENTS),
-            ("type_parameter", is::TYPE_PARAMETER | is::TYPE_AFTER_EQUALS),
-            ("type_parameters", is::TYPE_AFTER_EQUALS),
+            (
+                "type_parameter",
+                is::TYPE_PARAMETER | is::NO_VALUE_AFTER_EQUALS,
+            ),
+            ("type_parameters", is::NO_VALUE_AFTER_EQUALS),
             ("formal_parameters", is::PARAMETER_LIST | is::PARAMETER),
             ("public_field_definition", is::FIELD),
             ("function_type", is::FUNCTION_TYPE | is::FUNCTION),
             (
                 "function_declaration",
-                is::FUNCTION | is::FUNCTION_DECLARATION,
+                is::FUNCTION | is::FUNCTION_DECLARATION | is::DECLARED_FUNCTION,
             ),
-            ("constructor_declaration", is::CONSTRUCTOR),
-            ("type_identifier", is::NAME | is::TYPE_AFTER_EQUALS),
+            (
+                "constructor_declaration",
+                is::CONSTRUCTOR | is::DECLARED_FUNCTION,
+            ),
+            ("type_identifier", is::NAME | is::NO_VALUE_AFTER_EQUALS),
             ("=", is::EQUALS),
             ("(", 0),
         ] {

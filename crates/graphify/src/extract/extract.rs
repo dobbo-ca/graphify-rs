@@ -654,7 +654,7 @@ pub fn file(root: &Path, rel: &str) -> io::Result<Result> {
 pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
     super::kinds::register_kinds();
     let parsed = file_from_bytes_inner(rel, src).map(|mut r| {
-        super::type_context::apply(&mut r.type_refs);
+        super::type_context::apply(&mut r.type_refs, &r.nodes);
         // All results stay in memory until the resolve, so the spare room of the large ones counts.
         r.nodes.shrink_to_fit();
         r.edges.shrink_to_fit();
@@ -669,7 +669,7 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
     match parsed {
         Some(r) => r,
         None => {
-            super::type_context::apply(&mut []);
+            super::type_context::apply(&mut [], &[]);
             let mut r = Builder::new(rel).res;
             r.over_budget = true;
             r

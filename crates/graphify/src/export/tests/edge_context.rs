@@ -446,3 +446,126 @@ fn test_link_context_of_a_deferred_import_is_not_re_export() {
         &[("a.ts", "imports_from", "b.ts", "import")],
     );
 }
+
+/// `=` in `operator=` starts no value: the parameters after it are declared types.
+#[test]
+fn test_link_context_of_an_assignment_operator() {
+    check(
+        &[(
+            "a.cpp",
+            "class Foo {};\nclass Mgr {\n  Mgr& operator=(\n      const Foo& x) { return *this; }\n};\n",
+        )],
+        &[("Mgr.operator=()", "references", "Foo", "parameter_type")],
+    );
+    check(
+        &[(
+            "a.cpp",
+            "class Foo {};\ntemplate<typename T> class Base {};\nstruct A { Base<Foo> operator=(const Foo& x) { return 1; } };\n",
+        )],
+        &[("A.operator=()", "references", "Foo", "parameter_type")],
+    );
+    check(
+        &[(
+            "a.cpp",
+            "class Foo {};\ntemplate<typename T> class Base {};\nFoo A::operator=(const Base<Foo>& x) { }\n",
+        )],
+        &[("A.operator=()", "references", "Foo", "generic_arg")],
+    );
+}
+
+/// A one-line type has a header and members: each source takes its own context.
+#[test]
+fn test_link_context_of_a_type_and_its_members_on_one_line() {
+    let cases: &[(&str, &str, &[(&str, &str)])] = &[
+        (
+            "a.rs",
+            "struct Foo;\nstruct W;\nimpl From<Foo> for W { fn from(f: Foo) -> Self { W } }\n",
+            &[("W.from()", "parameter_type")],
+        ),
+        (
+            "A.java",
+            "class Foo {}\ninterface H<T> {}\nclass A implements H<Foo> { void m(Foo t) {} }\n",
+            &[("A.m()", "parameter_type"), ("A", "generic_arg")],
+        ),
+        (
+            "B.java",
+            "class Foo {}\nclass H<T> {}\nclass Box extends H<Foo> { Foo value; }\n",
+            &[("Box", "field")],
+        ),
+        (
+            "C.java",
+            "class Foo {}\ninterface R<T> {}\ninterface FooRepo extends R<Foo> { Foo find(int id); }\n",
+            &[
+                ("FooRepo", "generic_arg"),
+                ("FooRepo.find()", "return_type"),
+            ],
+        ),
+        (
+            "D.java",
+            "class Foo {}\nclass B<T> {}\nclass P { P(Foo x) { B<Foo> y = null; } }\n",
+            &[("P.P()", "parameter_type")],
+        ),
+        (
+            "A.cs",
+            "class Foo {}\nclass B<T> {}\nclass FooBox : B<Foo> { public Foo Value { get; set; } }\n",
+            &[("FooBox", "field")],
+        ),
+        (
+            "B.cs",
+            "class Foo {}\nclass Svc(Foo foo) { public Foo Get() => foo; }\n",
+            &[("Svc.Get()", "return_type"), ("Svc", "field")],
+        ),
+        (
+            "a.kt",
+            "class Foo\nclass P(private val f: Foo) { fun p(): Foo = f }\n",
+            &[("P", "field"), ("P.p()", "return_type")],
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass B<T> {}\nclass P {}\nextension P: B<Foo> { func p(x: Foo) {} }\n",
+            &[(".p()", "parameter_type")],
+        ),
+        (
+            "b.swift",
+            "class Foo {}\nclass B<T> {}\nfunc s(x: Foo) { let y: B<Foo> = B() }\n",
+            &[("s()", "parameter_type")],
+        ),
+        (
+            "a.scala",
+            "class Foo\nclass P(f: Foo) { def s: Foo = f }\n",
+            &[("P", "field"), ("P.s()", "return_type")],
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\ntemplate<typename T> class B {};\nclass C : public B<Foo> { Foo x; };\n",
+            &[("C", "field")],
+        ),
+        (
+            "b.cpp",
+            "class Foo {};\ntemplate<typename T = Foo> class Dt { Foo x; };\n",
+            &[("Dt", "field")],
+        ),
+        (
+            "a.php",
+            "<?php\nclass Foo {}\nfunction mk(Foo $a): array { return array_map(function ($x): Foo { return $x; }, []); }\n",
+            &[("mk()", "parameter_type"), ("{closure#1}()", "return_type")],
+        ),
+    ];
+    for (file, src, sources) in cases {
+        let want: Vec<_> = sources
+            .iter()
+            .map(|(s, c)| (*s, "references", "Foo", *c))
+            .collect();
+        check(&[(file, src)], &want);
+    }
+    check(
+        &[
+            ("a.ts", "export class Foo {}\n"),
+            (
+                "b.ts",
+                "import { Foo } from './a';\ninterface H<T> {}\nexport class A implements H<Foo> { m(t: Foo): void {} }\n",
+            ),
+        ],
+        &[("A.m()", "references", "Foo", "parameter_type")],
+    );
+}
