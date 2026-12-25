@@ -62,7 +62,21 @@ same() {
     god-nodes)
       g=$(mktemp)
       sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
-      cmp -s "$g" "$2"; r=$?; rm -f "$g"; [ $r = 0 ] && return 0 ;;
+      cmp -s "$g" "$2"; r=$?
+      # D-206: Rust ranks no Markdown heading, so its list has rows from below Go's cut. The Go rows
+      # it does have must be its first ones, in order. One row per line, without the rank.
+      rows() {
+        sed -E 's/^  [0-9]+\. //' "$1" | awk 'NR == 1 && $0 == "[" { j = 1; next }
+          !j { print; next }
+          /^  }/ { print r; r = ""; next } { r = r $0 }'
+      }
+      if [ $r != 0 ]; then
+        t=$(mktemp); u=$(mktemp)
+        rows "$2" > "$t"
+        rows "$g" | grep -Fxf "$t" > "$u"
+        head -n "$(wc -l < "$u")" "$t" | cmp -s - "$u"; r=$?; rm -f "$t" "$u"
+      fi
+      rm -f "$g"; [ $r = 0 ] && return 0 ;;
     esac ;;
   *.stderr)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)

@@ -55,6 +55,8 @@ const GO_BUILTINS: [&str; 18] = [
 fn is_non_symbol(n: &Node) -> bool {
     !n.is_heading() && NON_SYMBOL.contains(&n.file_type.as_str())
 }
+/// How many member edges `tests` follows below NAME.
+const MEMBER_DEPTH: usize = 8;
 /// How many rg misses `callers` prints.
 const MISS_CAP: usize = 50;
 
@@ -795,23 +797,23 @@ fn chain(
     let mut found = None;
     'bfs: while let Some(cur) = queue.pop_front() {
         for l in adj.get(cur).into_iter().flatten() {
+            // Before `seen`: a recursive FROM can be the goal too (upstream #5948).
+            if goal.contains(l.target.as_str()) {
+                found = Some(*l);
+                break 'bfs;
+            }
             if seen.insert(l.target.as_str()) {
                 prev.insert(l.target.as_str(), l);
                 queue.push_back(l.target.as_str());
-                if goal.contains(l.target.as_str()) {
-                    found = Some(l.target.as_str());
-                    break 'bfs;
-                }
             }
         }
     }
-    let Some(mut cur) = found else {
+    let Some(last) = found else {
         return w!(stdout, "no call path from '{from}' to '{to}'\n");
     };
-    let mut path = Vec::new();
-    while let Some(l) = prev.get(cur) {
+    let mut path = vec![last];
+    while let Some(l) = prev.get(path[path.len() - 1].source.as_str()) {
         path.push(*l);
-        cur = l.source.as_str();
     }
     for l in path.iter().rev() {
         let line = line_of(&l.source_location);
@@ -955,13 +957,28 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
 }
 
 fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let nodes = resolve(v, name);
-    if nodes.is_empty() {
-        return not_found(v, stderr, name);
+    let node = resolve_one(v, stderr, name)?;
+    // Tests call a type's members far more often than the type (upstream #6183). A file holds
+    // unrelated symbols, so its members never count.
+    let mut ids: HashSet<&str> = HashSet::from([node.id.as_str()]);
+    let mut frontier = ids.clone();
+    for _ in 0..MEMBER_DEPTH {
+        frontier.retain(|id| v.by_id.get(id).is_some_and(|n| !is_file_node(n)));
+        frontier =
+            v.g.links
+                .iter()
+                .filter(|l| matches!(l.relation.as_str(), "method" | "contains"))
+                .filter(|l| frontier.contains(l.source.as_str()))
+                .map(|l| l.target.as_str())
+                .filter(|id| ids.insert(id))
+                .collect();
+        if frontier.is_empty() {
+            break;
+        }
     }
     let mut rows: Vec<(String, u32, String)> = Vec::new();
     for l in v.g.links.iter().filter(|l| is_call(l)) {
-        if !nodes.iter().any(|n| n.id == l.target) {
+        if !ids.contains(l.target.as_str()) {
             continue;
         }
         let file = match l.source_file.as_str() {
@@ -982,7 +999,7 @@ fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     rows.sort();
     rows.dedup();
     if rows.is_empty() {
-        return w!(stdout, "no tests found exercising {}\n", nodes[0].label);
+        return w!(stdout, "no tests found exercising {}\n", node.label);
     }
     for (f, l, label) in rows {
         w!(
