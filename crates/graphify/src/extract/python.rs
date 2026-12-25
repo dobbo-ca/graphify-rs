@@ -2932,7 +2932,6 @@ fn py_import_names(st: Node<'_>, src: &[u8], f: &mut impl FnMut(&str, &str)) -> 
 
 // The kinds pyBind acts on, then those of the pyCalls walk: pyBind's, the local typer's and the
 // call itself.
-static PY_GLOBAL_KINDS: OnceLock<u32> = OnceLock::new();
 static PY_BIND_KINDS: OnceLock<u32> = OnceLock::new();
 static PY_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 static PY_DEF_KINDS: OnceLock<u32> = OnceLock::new();
@@ -3008,25 +3007,7 @@ fn py_bind(c: Node<'_>, src: &[u8], deep: bool, bound: &mut HashSet<String>) -> 
         "function_definition" | "class_definition" | "lambda" => {
             py_targets(c.child_by_field_name("name"), src, bound);
             if !deep {
-                let mask = *PY_GLOBAL_KINDS.get().expect("register_kinds");
-                walk_kinds(Some(c), mask, |gv| {
-                    let mut names = HashSet::new();
-                    py_targets(Some(gv), src, &mut names);
-                    // A def that only reads the name binds nothing.
-                    let mut def = gv.parent();
-                    while let Some(d) = def.filter(|d| d.kind() != "function_definition") {
-                        def = d.parent();
-                    }
-                    if let Some(body) = def.and_then(|d| d.child_by_field_name("body")) {
-                        let mut own = HashSet::new();
-                        super::builder::walk(Some(body), |n| {
-                            n.kind() != "global_statement" && py_bind(n, src, false, &mut own)
-                        });
-                        names.retain(|n| own.contains(n));
-                    }
-                    bound.extend(names);
-                    true
-                });
+                py_global_binds(c, src, bound);
                 return false;
             }
         }
@@ -3071,6 +3052,32 @@ fn py_bind(c: Node<'_>, src: &[u8], deep: bool, bound: &mut HashSet<String>) -> 
         _ => {}
     }
     true
+}
+
+/// Adds the names that a def or class in `scope`, itself included, declares `global` and binds. A
+/// scope that only reads such a name binds nothing. Each body is read once, whatever the nesting.
+fn py_global_binds(scope: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
+    let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+    let mut scopes = vec![scope];
+    while let Some(scope) = scopes.pop() {
+        let (mut own, mut global) = (HashSet::new(), HashSet::new());
+        walk_kinds(scope.child_by_field_name("body"), mask, |n| {
+            match n.kind() {
+                "function_definition" | "class_definition" => {
+                    py_targets(n.child_by_field_name("name"), src, &mut own);
+                    scopes.push(n);
+                    false
+                }
+                "global_statement" => {
+                    py_targets(Some(n), src, &mut global);
+                    false
+                }
+                "lambda" => false,
+                _ => py_bind(n, src, false, &mut own),
+            }
+        });
+        bound.extend(global.into_iter().filter(|n| own.contains(n)));
+    }
 }
 
 /// Go `pyTargets`: adds the names an assignment target t rebinds or mutates: the identifiers of
@@ -3411,7 +3418,6 @@ fn py_type_var_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     let lang = arborist_grammars::python::language();
-    let _ = PY_GLOBAL_KINDS.set(lang.kind_mask(&["global_statement"]));
     let bind = lang.kind_mask(&[
         "function_definition",
         "class_definition",
