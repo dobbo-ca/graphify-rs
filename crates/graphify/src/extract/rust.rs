@@ -540,7 +540,11 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
         match c.kind() {
             "attribute_item" => {
                 cfg |= rs_names_cfg(c, src);
-                proc |= node_text(c, src) == "#[proc_macro]";
+                // Any spelling: spaces, a comment, `cfg_attr(.., proc_macro)`.
+                walk(Some(c), |t| {
+                    proc |= node_text(t, src).trim_start_matches("r#") == "proc_macro";
+                    true
+                });
             }
             // `#![cfg(..)]`: the whole module, and every module below it.
             "inner_attribute_item" if rs_names_cfg(c, src) => out.push(".C".to_string()),

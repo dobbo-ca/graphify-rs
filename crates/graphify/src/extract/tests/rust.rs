@@ -5745,7 +5745,13 @@ fn test_rust_roots_are_those_of_each_file_371() {
 fn test_rust_macro_call_binds_a_proc_macro_only() {
     let manifests = [("m", "m", &[][..]), ("app", "app", &["m"])];
     let go = "use m::sql;\nfn go() { sql!(select); }\nfn go2() { m::sql!(x); }\n";
-    for (attr, bound) in [("/// Doc.\n#[proc_macro]\n", true), ("", false)] {
+    for (attr, bound) in [
+        ("/// Doc.\n#[proc_macro]\n", true),
+        ("# [ proc_macro /* c */ ]\n", true),
+        ("#[cfg_attr(feature = \"q\", proc_macro)]\n", true),
+        ("#[proc_macro_attribute]\n", false),
+        ("", false),
+    ] {
         let lib = format!("{attr}pub fn sql(i: TokenStream) -> TokenStream {{ i }}\n");
         let got = run_crates(
             &[("m/src/lib.rs", &lib), ("app/src/lib.rs", go)],
