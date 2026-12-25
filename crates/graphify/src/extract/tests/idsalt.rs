@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::extract::idsalt::salt_file_collisions;
 use crate::extract::{file_from_bytes, kinds, resolve};
+use crate::idutil::{make_id, salt_id};
 use crate::model::Extraction;
 
 fn run(srcs: &[(&str, &str)]) -> Extraction {
@@ -614,4 +615,184 @@ fn test_markdown_does_not_take_a_dart_concept_id() {
     }
     assert!(has_edge(&c, "Cart", "defines", "cartProvider"));
     assert!(has_edge(&c, "go", "navigates", "Route /home"));
+}
+
+#[test]
+fn test_python_files_of_one_file_id_stay_two_nodes() {
+    let ext = run(&[
+        (
+            "test/utils.py",
+            "def load():\n    return 1\n\ndef only_a():\n    return load()\n",
+        ),
+        ("test_utils.py", "def load():\n    return 2\n"),
+        (
+            "main.py",
+            "from test.utils import load\n\ndef main():\n    return load()\n",
+        ),
+    ]);
+    let file = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map(|n| n.source_file.to_string()).unwrap_or_default()
+    };
+    let ends = |rel: &str| -> BTreeSet<(String, String)> {
+        let of = ext.edges.iter().filter(|e| e.relation.as_str() == rel);
+        of.map(|e| (file(&e.source), file(&e.target))).collect()
+    };
+    let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+    assert!(ends("imports_from").contains(&pair("main.py", "test/utils.py")));
+    for f in ["test/utils.py", "test_utils.py"] {
+        let id = salt_id(&make_id(&[f]), f);
+        assert!(ext.nodes.iter().any(|n| n.id == id), "{f}");
+    }
+}
+
+/// A symbol of two folded files keeps its plain id outside C, so every reference that recomputes
+/// it still binds (D-041).
+#[test]
+fn test_references_to_symbols_of_folded_files_still_bind() {
+    let py = "class _Eq:\n    pass\n\nclass Kid(_Eq):\n    pass\n";
+    let ts = "export function loader() {}\nexport class Loader {}\n";
+    let rs = "m!(Mode);\nimpl Mode { pub fn go(self) {} }\npub fn run() -> Mode { todo!() }\n";
+    let tf = "variable \"region\" {}\n";
+    let main_tf = "resource \"aws_instance\" \"i\" {\n  region = var.region\n}\n";
+    let ext = run(&[
+        ("t/u.py", py),
+        ("t_u.py", py),
+        ("src/a/b.ts", ts),
+        ("src/a_b.ts", ts),
+        (
+            "src/main.ts",
+            "import { Loader } from './a/b'\nclass M extends Loader {}\n",
+        ),
+        ("r/a/b.rs", rs),
+        ("r/a_b.rs", rs),
+        ("m/a-b/var.tf", tf),
+        ("m/a-b/main.tf", main_tf),
+        ("m/a_b/var.tf", tf),
+    ]);
+    let sourced: HashSet<&str> = ext
+        .nodes
+        .iter()
+        .filter(|n| !n.source_file.is_empty())
+        .map(|n| n.id.as_str())
+        .collect();
+    for (label, relation) in [
+        ("_Eq", "inherits"),
+        ("Loader", "inherits"),
+        ("Loader", "imports"),
+        ("Mode", "references"),
+        ("var.region", "references"),
+    ] {
+        let to: Vec<_> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == relation)
+            .filter(|e| {
+                ext.nodes
+                    .iter()
+                    .any(|n| n.id == e.target && n.label == label)
+            })
+            .collect();
+        assert!(!to.is_empty(), "{relation} {label}");
+        for e in to {
+            assert!(sourced.contains(&*e.target), "{relation} {label} is a stub");
+        }
+    }
+}
+
+#[test]
+fn test_a_type_name_that_folds_to_nothing_makes_no_stub_in_a_folded_file() {
+    let sc = "class W { def f(x: M[String, ?]): Int = 1 }\n";
+    let ext = run(&[("s/a/b.scala", sc), ("s/a_b.scala", sc)]);
+    assert!(!ext.nodes.iter().any(|n| n.label == "?"), "{:?}", ext.nodes);
+}
+
+/// A script's call of another one of its own file id, and a solution's project nodes.
+#[test]
+fn test_extracted_edges_and_project_nodes_follow_a_salted_file() {
+    let ext = run(&[
+        ("wd.sh", "bash ./_wd.sh\n"),
+        ("_wd.sh", "echo hi\n"),
+        (
+            "a.slnx",
+            "<Solution><Project Path=\"x/y.csproj\" /><Project Path=\"x_y.csproj\" /></Solution>",
+        ),
+        ("x/y.csproj", "<Project></Project>"),
+        ("x_y.csproj", "<Project></Project>"),
+    ]);
+    let id = |f: &str| salt_id(&make_id(&[f]), f);
+    let has = |s: &str, t: &str| ext.edges.iter().any(|e| e.source == s && e.target == t);
+    assert!(has(&id("wd.sh"), &id("_wd.sh")));
+    let sln = make_id(&["a.slnx"]);
+    assert!(has(&sln, &id("x/y.csproj")) && has(&sln, &id("x_y.csproj")));
+    // The solution's node of a project is the project file's own.
+    let projects = ext
+        .nodes
+        .iter()
+        .filter(|n| n.source_file.ends_with(".csproj"));
+    let ids: HashSet<&str> = projects.map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+}
+
+/// A project path with no file, folding onto a real one, makes no second node.
+#[test]
+fn test_missing_project_of_a_folded_path_makes_no_second_node() {
+    let ext = run(&[
+        (
+            "a.slnx",
+            "<Solution><Project Path=\"x/y.csproj\" /><Project Path=\"x_y.csproj\" /></Solution>",
+        ),
+        ("x_y.csproj", "<Project></Project>"),
+    ]);
+    let projects: Vec<_> = ext
+        .nodes
+        .iter()
+        .filter(|n| n.label != "a.slnx")
+        .map(|n| n.id.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert_eq!(projects, [make_id(&["x_y.csproj"])]);
+}
+
+/// Files with no `Result.file`, ids built without the extension, and two paths of one id named
+/// in one file.
+#[test]
+fn test_every_reference_to_a_folded_file_follows_it() {
+    let ext = run(&[
+        ("a-b/x.tf", "resource \"aws_vpc\" \"v\" {}\n"),
+        ("a_b/x.tf", "resource \"aws_eip\" \"e\" {}\n"),
+        ("p/q.cls", "public class A {}\n"),
+        ("p_q.cls", "public class A {}\n"),
+        ("s/c-d.sh", "echo hi\n"),
+        ("s/c_d.sh", "echo hi\n"),
+        ("r.sh", "bash s/c-d.sh\nbash s/c_d.sh\n"),
+        ("bin/run.sh", "bash ./run_.sh\nbash ./_run.sh\n"),
+        ("bin/run_.sh", "echo hi\n"),
+        ("bin/_run.sh", "echo hi\n"),
+        (
+            ".github/workflows/w.yml",
+            "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          bash s/c-d.sh\n          bash s/c_d.sh\n",
+        ),
+        (
+            "m.cbl",
+            "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. M.\n       DATA DIVISION.\n       COPY \"k/l.cpy\".\n",
+        ),
+        ("k/l.cpy", "       01 A PIC X.\n"),
+        ("k_l.cpy", "       01 B PIC X.\n"),
+    ]);
+    let id = |f: &str| salt_id(&make_id(&[f]), f);
+    let has = |s: &str, t: &str| ext.edges.iter().any(|e| e.source == s && e.target == t);
+    for f in ["a-b/x.tf", "a_b/x.tf", "p/q.cls", "p_q.cls"] {
+        assert!(ext.nodes.iter().any(|n| n.id == id(f)), "{f}");
+    }
+    let w = make_id(&[".github/workflows/w.yml"]);
+    for from in [make_id(&["r.sh"]), w] {
+        assert!(has(&from, &id("s/c-d.sh")) && has(&from, &id("s/c_d.sh")));
+    }
+    let run = id("bin/run.sh");
+    assert!(run != id("bin/run_.sh"));
+    assert!(has(&run, &id("bin/run_.sh")) && has(&run, &id("bin/_run.sh")));
+    assert!(!has(&run, &run));
+    assert!(has("m_cbl_program_m", &id("k/l.cpy")), "{:?}", ext.edges);
 }

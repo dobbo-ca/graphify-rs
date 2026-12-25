@@ -27,6 +27,7 @@ use super::extract::{
     CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
     PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
+use super::idsalt::FileIds;
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_type_path, java_without_later, resolve_java_chains,
@@ -280,6 +281,7 @@ fn resolve_ejs_includes(
     nodes: &[Vec<Node>],
     out_nodes: &mut Vec<Node>,
     files: &[String],
+    fids: &FileIds<'_>,
 ) {
     let mut pending: Vec<&mut Edge> = edges
         .iter_mut()
@@ -308,7 +310,7 @@ fn resolve_ejs_includes(
             })
             .flatten();
         e.target = match found {
-            Some(f) => make_id(&[&f]).into(),
+            Some(f) => fids.of(&f).into(),
             None => {
                 let mut id = make_id(&[&raw]);
                 // another node's id (the page of `x.md` is `x`) is not the missing template
@@ -521,6 +523,7 @@ fn resolve_all(
         corpus.workspaces.add(line);
     }
     let rs_crates = RsCrates::new(results, &corpus);
+    let fids = FileIds::new(results);
 
     let mut quals = def_qualifiers(results);
     let owner = def_owners(results);
@@ -906,7 +909,7 @@ fn resolve_all(
                 };
                 edge(id.clone());
                 if tf.ends_with(".java") && files.insert(tf) {
-                    edge(make_id(&[tf]));
+                    edge(fids.of(tf));
                 }
             }
         }
@@ -943,7 +946,7 @@ fn resolve_all(
             // function import() runs late
             if !t.is_empty()
                 && (im.dynamic == 0
-                    || (im.dynamic == DYN_DEFERRED && im.file_id == make_id(&[&im.file])))
+                    || (im.dynamic == DYN_DEFERRED && im.file_id == fids.of(&im.file)))
             {
                 imp_targets
                     .entry(im.file.clone())
@@ -959,7 +962,7 @@ fn resolve_all(
                     found = workspace_target(im, &corpus);
                     // A file with no node of its id (JSON, YAML, Markdown) would lose the
                     // edge: the stub stays.
-                    let id = make_id(&[&found]);
+                    let id = fids.of(&found);
                     let known = || {
                         let nodes = results.iter().flat_map(|r| &r.nodes);
                         nodes.map(|n| n.id.as_str()).collect()
@@ -1926,6 +1929,11 @@ fn resolve_all(
                     t.name.to_string()
                 };
                 tgt = stub_id(t);
+                // A name that folds to nothing (Scala `?`, `<:<`) gives the file's plain id: the
+                // file node owns it, and a salted file (#707) must not leave a stub there.
+                if !c_fam && ext != ".java" && tgt == make_id(&[&t.file]) {
+                    continue;
+                }
                 // Upstream finds the referrer itself under that id: a reference to itself.
                 if c_fam && tgt == t.from_id {
                     continue;
@@ -2217,8 +2225,8 @@ fn resolve_all(
                             .is_empty();
                     if !f.is_empty() && f != r.file && !submodule && reexported.insert(f.clone()) {
                         py_syms.push(Edge {
-                            source: make_id(&[&r.file]).into(),
-                            target: make_id(&[&f]).into(),
+                            source: fids.of(&r.file).into(),
+                            target: fids.of(&f).into(),
                             relation: Relation::RE_EXPORTS,
                             confidence: Confidence::EXTRACTED,
                             source_file: file_of(&r.file),
@@ -2233,7 +2241,7 @@ fn resolve_all(
                 }
                 seen.insert(tgt.clone());
                 py_syms.push(Edge {
-                    source: make_id(&[&r.file]).into(),
+                    source: fids.of(&r.file).into(),
                     target: tgt.into(),
                     relation: Relation::IMPORTS,
                     confidence: Confidence::EXTRACTED,
@@ -2260,7 +2268,7 @@ fn resolve_all(
                 let leaf = name.rsplit("::").next().unwrap_or(name);
                 let decl = keep(ids2(&local, &f, leaf), |id| {
                     let o = text(&owner, id);
-                    (o.is_empty() || o == make_id(&[&f]))
+                    (o.is_empty() || o == fids.of(&f))
                         && !nested.contains(id)
                         && !rs_crates.mods.contains_key(id)
                 });
@@ -2268,7 +2276,7 @@ fn resolve_all(
                     continue;
                 }
                 rs_syms.push(Edge {
-                    source: make_id(&[&r.file]).into(),
+                    source: fids.of(&r.file).into(),
                     target: decl[0],
                     relation: Relation::IMPORTS_FROM,
                     confidence: Confidence::EXTRACTED,
@@ -2399,6 +2407,7 @@ fn resolve_all(
         }
     }
     let binder = Binder {
+        fids: &fids,
         namesakes: [&global_c, &global]
             .map(|index| many(index).map(|n| (n, OnceLock::new())).collect()),
         path_files,
@@ -2709,7 +2718,7 @@ fn resolve_all(
         for f in members {
             out_edges.push(Edge {
                 source: (&dir_id).into(),
-                target: make_id(&[f]).into(),
+                target: fids.of(f).into(),
                 relation: Relation::CONTAINS,
                 confidence: Confidence::EXTRACTED,
                 source_file: file_of(f),
@@ -2783,7 +2792,7 @@ fn resolve_all(
         }
     }
 
-    resolve_ejs_includes(&mut edges, &nodes, &mut out_nodes, files);
+    resolve_ejs_includes(&mut edges, &nodes, &mut out_nodes, files, &fids);
     nodes.push(out_nodes);
     edges.push(out_edges);
     edges.push(md_edges);
@@ -2939,19 +2948,14 @@ fn import_edges<'r>(
     let mut n = 0usize;
     // D-107: the ids of the corpus files, which an absolute bash `source` never takes.
     let file_ids: HashSet<String> = results.iter().map(|r| make_id(&[&r.file])).collect();
+    // #535, #707: the files `idsalt` gave another id than their path's.
+    let fids = FileIds::new(results);
     let dep_node = |spec: &str, id: &str| Node {
         id: id.into(),
         label: spec.into(),
         file_type: "concept".into(),
         ..Node::default()
     };
-    // #535: the C-family files `idsalt` gave another id than their path's.
-    let salted: HashMap<&str, &str> = results
-        .iter()
-        .filter(|r| langfamily::of(&r.file) == "native")
-        .filter_map(|r| r.nodes.first().map(|n| (r.file.as_str(), n.id.as_str())))
-        .filter(|(f, id)| *id != make_id(&[f]))
-        .collect();
     for (r, tg) in results.iter().zip(targets) {
         // a file-level import hides dynamic_import
         let mut file_has: Option<HashSet<String>> = None;
@@ -2959,13 +2963,13 @@ fn import_edges<'r>(
             let mut fh = HashSet::new();
             for (im, ts) in r.imps.iter().zip(tg) {
                 if im.dynamic == DYN_IMPORT
-                    || (im.dynamic == DYN_DEFERRED && im.file_id != make_id(&[&im.file]))
+                    || (im.dynamic == DYN_DEFERRED && im.file_id != fids.of(&im.file))
                     || (im.dynamic == 0 && js_self_fallback(im, ts))
                 {
                     continue;
                 }
                 for t in ts {
-                    fh.insert(make_id(&[t]));
+                    fh.insert(fids.of(t));
                 }
                 if ts.is_empty() && im.dynamic == DYN_DEFERRED {
                     fh.insert(make_id(&[&im.spec]));
@@ -2996,7 +3000,7 @@ fn import_edges<'r>(
                 } else {
                     Relation::DYNAMIC_IMPORT
                 };
-                let mut tgts: Vec<String> = targets.iter().map(|t| make_id(&[t])).collect();
+                let mut tgts: Vec<String> = targets.iter().map(|t| fids.of(t)).collect();
                 let external = tgts.is_empty();
                 if external {
                     // D-181: an external JS/TS specifier is `ref_<package>`, as upstream.
@@ -3082,9 +3086,7 @@ fn import_edges<'r>(
                 let (tid, tnum) = match tgt_ids.get(target.as_str()) {
                     Some(v) => v.clone(),
                     None => {
-                        let id = salted
-                            .get(target.as_str())
-                            .map_or_else(|| make_id(&[target]), |id| (*id).to_string());
+                        let id = fids.of(target);
                         let next = tgt_num.len() as u32;
                         let num = *tgt_num.entry(id.clone()).or_insert(next);
                         tgt_ids.insert(target, (id.clone(), num));
@@ -3137,7 +3139,7 @@ fn import_edges<'r>(
             // its language (`upstream_imports`).
             if targets.is_empty()
                 && !jvm_hit.contains(&k2(&im.file, &im.spec))
-                && let Some(ups) = upstream_imports(im, corpus)
+                && let Some(ups) = upstream_imports(im, corpus, &fids)
             {
                 // A Rust `use` group binding carries its own line after a tab. By id, read once:
                 // a group of n names else reads all n for each.
@@ -3277,7 +3279,11 @@ fn js_pkg_root(spec: &str) -> String {
 /// D-181: the (node id, relation) pairs upstream 0.9.126 makes for an import that names no corpus
 /// file. The id is `make_id` of the module name its language's `_import_*` reads; the node is a
 /// leaf stub labelled by its id (`build.py:353-377`). `None`: the language keeps the rule it had.
-fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>> {
+fn upstream_imports(
+    im: &Imp,
+    corpus: &Corpus,
+    fids: &FileIds<'_>,
+) -> Option<Vec<(String, Relation)>> {
     let one = |relation: Relation, name: &str| {
         let id = make_id(&[name]);
         if id.is_empty() {
@@ -3316,7 +3322,11 @@ fn upstream_imports(im: &Imp, corpus: &Corpus) -> Option<Vec<(String, Relation)>
             im.spec.rsplit('.').next().unwrap_or_default(),
         ),
         // `extractors/cobol.py`: the copybook file a `COPY` names.
-        ".cbl" | ".cob" | ".cobol" | ".cpy" => one(Relation::IMPORTS_FROM, &im.spec),
+        ".cbl" | ".cob" | ".cobol" | ".cpy" => Some(fids.of(&im.spec))
+            .filter(|id| !id.is_empty())
+            .map(|id| (id, Relation::IMPORTS_FROM))
+            .into_iter()
+            .collect(),
         // `extract.py:1408-1463`: the last segment, none for a wildcard (not recorded).
         ".kt" | ".kts" => one(
             Relation::IMPORTS,
@@ -5252,6 +5262,7 @@ fn lone<'p>(ids: &[Text], mut at: impl Iterator<Item = &'p u32>) -> Option<Strin
 }
 
 struct Binder<'a, 'j> {
+    fids: &'a FileIds<'a>,
     /// The [`Namesakes`] of the names of `global_c` and `global` with many definitions.
     namesakes: [HashMap<&'a str, OnceLock<Namesakes<'a>>>; 2],
     /// Each token of the path of a file with a definition, to those files.
@@ -6849,7 +6860,7 @@ impl<'a> Binder<'a, '_> {
                     if used_path && !used_files.is_empty() {
                         let named = |id: &str| {
                             let o = text(owner, id);
-                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
                                 && !self.rs_not_fn.contains(id)
                                 && used_files.iter().any(|f| f == text(id_file, id))
                         };
@@ -6868,7 +6879,7 @@ impl<'a> Binder<'a, '_> {
                         // type that shares its id with a function is not one.
                         let free = |id: &str| {
                             let o = text(owner, id);
-                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
                                 && !self.rs_not_fn.contains(id)
                                 && rs_visible(&r.file, text(id_file, id))
                         };
@@ -6949,7 +6960,7 @@ impl<'a> Binder<'a, '_> {
                         let mine = self.rs_crates.of(&r.file);
                         let free = |id: &str| {
                             let o = text(owner, id);
-                            (o.is_empty() || o == make_id(&[text(id_file, id)]))
+                            (o.is_empty() || o == self.fids.of(text(id_file, id)))
                                 && !self.rs_not_fn.contains(id)
                                 && !self.rs_trait_method.contains(id)
                                 && self.rs_crates.of(text(id_file, id)) == mine
@@ -7198,7 +7209,7 @@ impl<'a> Binder<'a, '_> {
                                 || self.refd.contains(&k2(&c.caller_id, &tgt))))
                         // A top-level `new` of an imported class draws no call. A target
                         // that only other evidence gave stays.
-                        || (c.caller_id == make_id(&[&r.file])
+                        || (c.caller_id == self.fids.of(&r.file)
                             && (sym_imp(&tgt)
                                 || (ws_call == Some(tgt.as_str())
                                     && !imported.has(&r.file, text(id_file, &tgt)))))
@@ -7841,8 +7852,11 @@ fn resolve_markdown(
     let page_ids: HashMap<&str, &str> = results
         .iter()
         .filter_map(|r| r.nodes.first())
-        // #535: a C-family file of a folded path has a salted id too.
-        .filter(|n| is_markdown(&n.source_file) || langfamily::of(&n.source_file) == "native")
+        // #535, #707: a file of a folded path has a salted id too.
+        .filter(|n| {
+            let f = &*n.source_file;
+            is_markdown(f) || *n.id == *salt_id(&make_id(&[f]), f)
+        })
         .map(|n| (n.source_file.as_str(), n.id.as_str()))
         .collect();
     let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();

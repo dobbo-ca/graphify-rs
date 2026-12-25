@@ -237,6 +237,7 @@ fn full() -> Result {
         py_props: Vec::new(),
         py_fixtures: Vec::new(),
         jl_base: vec!["length".to_string()],
+        path_refs: vec!["a.sh".to_string()],
         razor_injects: vec!["1 Svc App.Data".to_string()],
         pas: vec![s(25)],
         go_fields: vec![

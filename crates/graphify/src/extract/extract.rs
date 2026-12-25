@@ -543,6 +543,8 @@ pub struct Result {
     pub razor_injects: Vec<String>,
     /// #466: the names a Julia file imports from `Base`; a method of one extends `Base`.
     pub jl_base: Vec<String>,
+    /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
+    pub path_refs: Vec<String>,
 }
 
 gostd::json_fields!(decode Result, "extract.Result", {
@@ -591,6 +593,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     no_recursion => "NoRecursion" omitempty,
     razor_injects => "RazorInjects" omitempty,
     jl_base => "JlBase" omitempty,
+    path_refs => "PathRefs" omitempty,
 });
 
 impl Result {

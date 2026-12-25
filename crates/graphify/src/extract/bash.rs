@@ -326,6 +326,9 @@ fn bash_command(
     if !funcs.contains(&name) {
         let (tgt, invokes) = script_invocation_target(b, n, &name, src, vars);
         if !tgt.is_empty() {
+            let at = b.res.edges.len();
+            b.res.path_refs.push(format!("{at}\t{tgt}"));
+            let tgt = make_id(&[&tgt]);
             // At file scope, the script's own file node is the caller.
             let caller = if caller_id.is_empty() {
                 b.file_id.clone()
@@ -419,7 +422,7 @@ fn script_invocation_target(
         return none;
     }
     let dir = gostd::path::dir(&b.file);
-    (make_id(&[&gostd::path::join(&[&dir, &raw])]), invokes)
+    (gostd::path::join(&[&dir, &raw]), invokes)
 }
 
 /// D-107 (GHSA-g6c9-j4vm-mwq4): whether `spec`, taken relative to `file`'s directory, can name a
