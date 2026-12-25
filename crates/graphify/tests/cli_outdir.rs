@@ -783,6 +783,6 @@ fn test_project_path_normalises_graphify_out() {
     writeln!(stdin, "{call}").expect("write");
     drop(stdin);
     let out = child.wait_with_output().expect("wait");
-    let out = String::from_utf8_lossy(&out.stdout);
+    let out = String::from_utf8(out.stdout).unwrap();
     assert!(out.contains("Node: alpha"), "{out}");
 }

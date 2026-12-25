@@ -100,6 +100,13 @@ same() {
   *.stderr)
     c=$(awk -v n="${2##*/}" 'BEGIN { sub(/\.stderr$/, "", n) } $1 == n { print $3 }' /parity/graphify/commands.txt)
     case $c in
+    # D-046: an ambiguity list names each node id, and offers `file::Symbol` only where it works
+    explain | path)
+      t=$(mktemp); g=$(mktemp)
+      x='s/, id [^ ,)]+\)/)/g;s#with path/to/file::Symbol or the exact node ID#with the exact node ID#'
+      sed -E "$x" "$1" > "$g"
+      sed -E "$x" "$2" > "$t"
+      cmp -s "$g" "$t"; r=$?; rm -f "$t" "$g"; [ $r = 0 ] && return 0 ;;
     build | update)
       t=$(mktemp)
       grep -v -e '^\[graphify\] warning: [0-9]* of [0-9]* files seen (' \
@@ -160,9 +167,12 @@ rm -f "$t" "$u"
 
 # git config of `hook install`. D-320, D-321: the hook files and the `hook` transcripts differ from
 # Go's on purpose and are not compared (063, 064 in the skip list above)
-for f in gitattributes gitconfig.txt; do
-  diff "$go/hook/$f" "$rs/hook/$f" || bad "hook/$f"
-done
+diff "$go/hook/gitattributes" "$rs/hook/gitattributes" || bad hook/gitattributes
+# D-661: the merge driver falls back to PATH when the pinned binary is gone; compare what it runs
+t=$(mktemp)
+sed -E 's/^(merge\.graphify\.driver )g=("[^"]*"); .*; "\$g" (merge-driver .*)$/\1\2 \3/' "$rs/hook/gitconfig.txt" > "$t"
+diff "$go/hook/gitconfig.txt" "$t" || bad hook/gitconfig.txt
+rm -f "$t"
 
 # /work copies the Rust side made (the merge-driver result). D-179: all are made from the ggo
 # graph.json, whose colliding .md file labels differ from Go's, so none is compared byte for byte

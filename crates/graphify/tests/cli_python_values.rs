@@ -91,8 +91,8 @@ fn a_value_moves_no_ask_answer() {
         (&["ask", "qux_run"], "Start: ['J.qux_run()'] | 3 nodes"),
         (
             &["ask", "how does csrf exempt work"],
-            // D-381: `csrf_exempt` is the whole question
-            "Start: ['csrf_exempt()'] |",
+            // D-381: `csrf_exempt` leads; the word `csrf` names `csrf()`, as upstream (D-120)
+            "Start: ['csrf_exempt()', 'csrf()'] |",
         ),
         // two variables `checker` make no refusal of their own
         (&["ask", "checker layer"], "Start: ['Layer'"),

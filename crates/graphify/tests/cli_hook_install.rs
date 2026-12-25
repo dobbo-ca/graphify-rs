@@ -127,6 +127,9 @@ fn the_merge_line_reads_graphify_out_as_build_does() {
         let r = run_in(d.path(), &["hook", "install"], &[("GRAPHIFY_OUT", value)]);
         assert_eq!(r.code, Some(0), "{}", r.stderr);
         let attrs = common::read(&d.join(".gitattributes"));
-        assert_eq!(attrs.trim(), format!("{out}/graph.json merge=graphify"));
+        assert_eq!(
+            gostd::strings::trim_space(&attrs),
+            format!("{out}/graph.json merge=graphify")
+        );
     }
 }
