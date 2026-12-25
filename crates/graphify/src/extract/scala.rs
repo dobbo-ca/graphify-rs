@@ -106,6 +106,9 @@ impl Builder {
                     self.scala_type_refs(&id, n.child_by_field_name("type"), &skip, src);
                 }
                 "package_clause" => {
+                    // D-394: `p name` keeps it, for a Java class below a type of the file.
+                    let name = field_text(n, "name", src);
+                    self.res.java_ovl.push(format!("p {name}"));
                     // Braced `package foo { ... }` nests definitions in a template body.
                     if let Some(body) = n.child_by_field_name("body") {
                         for i in (0..body.child_count()).rev() {

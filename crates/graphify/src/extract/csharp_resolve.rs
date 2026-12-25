@@ -477,12 +477,13 @@ impl CsIndex<'_> {
             }
             // ponytail: one thread; fan out over `workers` if this scan shows in profiles.
             let mut counted: HashSet<&str> = HashSet::new();
-            // A Rust const is not a type; a nested Python class (D-235) is no rival of a C# one.
+            // A Rust const is not a type; a nested Python or Kotlin class (D-235, D-394) is no
+            // rival of a C# one.
             let consts: HashSet<&str> = self
                 .results
                 .iter()
                 .flat_map(|r| &r.defs)
-                .filter(|d| d.value && d.name.is_empty() || d.nested && d.file.ends_with(".py"))
+                .filter(|d| d.value && d.name.is_empty() || d.no_rival())
                 .map(|d| d.id.as_str())
                 .collect();
             for r in self.results {

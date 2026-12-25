@@ -31,7 +31,7 @@ pub struct Def {
     pub trait_method: bool,
     /// A Rust type declared inside an inline `mod`: a `crate::m::T` path does not name it. Python
     /// (D-235): a class nested in a class, its methods, and a method under a class-body `if`: no
-    /// name alone reaches it.
+    /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
     pub mods: Text,
@@ -40,6 +40,26 @@ pub struct Def {
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
     pub returns: Text,
+    /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
+    pub inner: bool,
+    /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
+    /// reached without an instance.
+    pub is_static: bool,
+    /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
+    pub extension: bool,
+}
+
+impl Def {
+    /// D-235, D-394: a nested Python or Kotlin definition is no rival of another language's type
+    /// of its name.
+    pub(crate) fn no_rival(&self) -> bool {
+        self.nested && (self.file.ends_with(".py") || is_kotlin(&self.file))
+    }
+}
+
+/// A Kotlin file.
+pub(crate) fn is_kotlin(file: &str) -> bool {
+    file.ends_with(".kt") || file.ends_with(".kts")
 }
 
 gostd::json_fields!(decode Def, "extract.Def", {
@@ -55,6 +75,9 @@ gostd::json_fields!(decode Def, "extract.Def", {
     mods => "Mods" omitempty,
     func => "Func" omitempty,
     returns => "Returns" omitempty,
+    inner => "Inner" omitempty,
+    is_static => "Static" omitempty,
+    extension => "Extension" omitempty,
 });
 
 /// D-152: the mark on the receiver of a call that is a function passed or listed as a value
@@ -116,7 +139,8 @@ pub struct TypeRef {
     pub loc: Loc,
     pub stub: bool,
     pub deco: bool,
-    /// C# (D-393): the qualifier as written, then `` `n`` for n type arguments.
+    /// C# (D-393): the qualifier as written, then `` `n`` for n type arguments. Kotlin (D-394): the
+    /// types before the name, read only in a nested type.
     pub qual: Text,
     pub arg: bool,
     /// A C# stub shared by every file under the bare name's id.
@@ -412,6 +436,7 @@ pub struct Result {
     pub exports: Vec<String>,
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
+    /// D-394: `p name` is a `package` clause of a Scala file.
     pub java_ovl: Vec<String>,
     // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
     // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).

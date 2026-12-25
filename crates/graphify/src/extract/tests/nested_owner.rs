@@ -687,3 +687,658 @@ fn test_csharp_scala_nested_member_calls_out() {
         ["Helper.assist()"]
     );
 }
+
+const KT: &str = "class OWNER {\n class Builder {\n fun setEnabled(v: Boolean) {}\n }\n}\n";
+
+#[test]
+fn test_kotlin_same_named_nested_types_preserve_both_owners() {
+    same_named_nested("Types.kt", KT, "Builder", "Builder.setEnabled()", true);
+}
+
+/// The `source relation target` of every edge of the given relations, by id, without the file
+/// prefix of an id in `A.kt`.
+fn kt_edges(srcs: &[(&str, &str)], rels: &[&str]) -> BTreeSet<String> {
+    let short = |id: &str| id.strip_prefix("a_kt_").unwrap_or(id).to_string();
+    let (_, edges) = run(srcs);
+    edges
+        .iter()
+        .filter(|e| rels.contains(&e.relation.as_str()))
+        .map(|e| {
+            format!(
+                "{} {} {}",
+                short(&e.source),
+                e.relation.as_str(),
+                short(&e.target)
+            )
+        })
+        .collect()
+}
+
+fn set(want: &[&str]) -> BTreeSet<String> {
+    want.iter().map(|w| (*w).to_string()).collect()
+}
+
+/// #433 (D-394): each kind of nested type, in a companion too, is a node its owner contains.
+#[test]
+fn test_kotlin_nested_kinds_have_nodes() {
+    let src = "class Box {\n class Item {\n  fun size() {}\n  class Deep\n }\n object Obj\n interface Shape\n enum class Mode {\n  ON;\n  fun flip() {}\n }\n companion object {\n  class Made\n }\n fun mode() {}\n}\n";
+    let got = kt_edges(&[("A.kt", src)], &["contains", "method", "case_of"]);
+    // `Box.mode()` keeps the id it had before `Mode` was a node.
+    let mode = got
+        .iter()
+        .find_map(|e| e.strip_prefix("box contains box_mode_"))
+        .expect("the salted Mode")
+        .to_string();
+    let mut want = set(&[
+        "a_kt contains box",
+        "box contains box_item",
+        "box_item method box_item_size",
+        "box_item contains box_item_deep",
+        "box contains box_obj",
+        "box contains box_shape",
+        "box contains box_made",
+        "box method box_mode",
+    ]);
+    want.insert(format!("box contains box_mode_{mode}"));
+    want.insert(format!("box_mode_{mode} case_of box_mode_{mode}_on"));
+    want.insert(format!("box_mode_{mode} method box_mode_{mode}_flip"));
+    assert_eq!(got, want);
+}
+
+/// #433 (D-394): the calls of and to nested members bind by scope, not to a namesake elsewhere.
+#[test]
+fn test_kotlin_nested_calls_bind_by_scope() {
+    let other = "object Obj {\n fun make() {}\n}\nclass Item {\n fun size() {}\n}\nclass Prefs {\n fun getString(i: Int) {}\n fun log() {}\n}\n";
+    for (src, want) in [
+        (
+            "class Box {\n object Obj {\n  fun make() {}\n }\n class Item {\n  fun size() {}\n }\n fun f(i: Item) {\n  Obj.make()\n  i.size()\n  Item()\n }\n}\n",
+            &[
+                "box_f calls box_obj_make",
+                "box_f calls box_item_size",
+                "box_f calls box_item",
+            ][..],
+        ),
+        // Through the outer type, from a function of its package.
+        (
+            "class Box {\n object Obj {\n  fun make() {}\n }\n class Item {\n  fun size() {}\n }\n}\nfun main(i: Box.Item) {\n Box.Obj.make()\n i.size()\n Box.Item()\n}\n",
+            &[
+                "main calls box_obj_make",
+                "main calls box_item_size",
+                "main calls box_item",
+            ],
+        ),
+        // A sibling, an inherited member, a member of the companion, one of an outer instance.
+        (
+            "open class Base {\n fun low() {}\n}\nclass Box {\n class Item : Base() {\n  fun size() {}\n  fun f() {\n   size()\n   low()\n   make()\n   top()\n  }\n }\n inner class In {\n  fun g() { own() }\n }\n fun own() {}\n companion object {\n  fun make() {}\n }\n}\nfun top() {}\n",
+            &[
+                "box_item_f calls box_item_size",
+                "box_item_f calls base_low",
+                "box_item_f calls box_make",
+                "box_item_f calls top",
+                "box_in_g calls box_own",
+            ],
+        ),
+        // Only an `inner class` sees the instance members of the type around it.
+        (
+            "class Box {\n fun own() {}\n class Item {\n  fun f() { own() }\n }\n object Obj {\n  fun f() { own() }\n }\n}\nfun own() {}\n",
+            &["box_item_f calls own", "box_obj_f calls own"],
+        ),
+        // `log` and `getString` may be members of the bases outside the corpus, or of a receiver
+        // Kotlin infers: no method of another class by name alone.
+        (
+            "class Main : Activity() {\n inner class H {\n  fun f() { getString(1) }\n }\n class S {\n  fun f() { log() }\n }\n}\n",
+            &[],
+        ),
+        // A default method of an interface goes before the outer type's.
+        (
+            "interface Shape {\n fun area() {}\n}\nclass Box {\n fun area() {}\n inner class Item : Shape {\n  fun f() { area() }\n }\n}\n",
+            &["box_item_f calls shape_area"],
+        ),
+        // In an initializer the caller is the type itself.
+        (
+            "class Box {\n fun size() {}\n inner class Item {\n  init { this.size() }\n  val n = size()\n  fun size() {}\n }\n}\n",
+            &["box_item calls box_item_size"],
+        ),
+        // A constant's body is in the scope of its enum.
+        (
+            "class Box {\n enum class Mode {\n  ON {\n   override fun f() { log() }\n  };\n  open fun f() {}\n  fun log() {}\n }\n}\n",
+            &["box_mode_on_f calls box_mode_log"],
+        ),
+        // A receiver named like a function of the type is no type.
+        (
+            "class Box {\n fun Prefs() {}\n inner class Item {\n  fun f() { Prefs.log() }\n }\n}\n",
+            &["box_item_f calls other_kt_prefs_log"],
+        ),
+    ] {
+        let got = kt_edges(&[("A.kt", src), ("Other.kt", other)], &["calls"]);
+        assert_eq!(got, set(want), "{src}");
+    }
+}
+
+/// #433 (D-394): a base nested in a type around the nested type is that one, a qualified base the
+/// one its path names, and neither a namesake elsewhere.
+#[test]
+fn test_kotlin_nested_bases_bind_by_scope() {
+    let other = "open class State {\n fun show() {}\n}\nopen class ViewHolder\nclass Left {\n open class Part\n}\n";
+    let src = "class Vm {\n sealed class State {\n  fun show() {}\n  object Loading : State() {\n   fun f() { show() }\n  }\n }\n class Row : RecyclerView.ViewHolder()\n class Bit : Left.Part()\n class Part\n}\nsealed class Res {\n object Ok : Res()\n}\n";
+    let got = kt_edges(
+        &[("A.kt", src), ("Other.kt", other)],
+        &["calls", "inherits"],
+    );
+    let want = [
+        "vm_state_loading inherits vm_state",
+        "vm_state_loading_f calls vm_state_show",
+        "vm_row inherits viewholder",
+        "vm_bit inherits other_kt_left_part",
+        "res_ok inherits res",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a nested type that is no `inner class` has no instance of the outer type: not for
+/// a method the outer type inherits, nor has a companion `fun`; the statics of a base stay in reach.
+#[test]
+fn test_kotlin_nested_calls_skip_an_inherited_instance_method() {
+    let base = "fun log() {}\nopen class Base {\n fun log() {}\n companion object {\n  fun make() {}\n }\n}\n";
+    let main = "class Main : Base() {\n class S {\n  fun f() {\n   log()\n   make()\n  }\n }\n object O {\n  fun g() { log() }\n }\n inner class I {\n  fun h() { log() }\n }\n class C : Base() {\n  companion object {\n   fun k() { log() }\n  }\n }\n}\n";
+    let obj = "object Reg : Base() {\n class T {\n  fun f() { log() }\n }\n}\n";
+    let got = kt_edges(&[("A.kt", &format!("{base}{main}{obj}"))], &["calls"]);
+    let want = [
+        "main_s_f calls log",
+        "main_s_f calls base_make",
+        "main_o_g calls log",
+        "main_i_h calls base_log",
+        "main_c_k calls log",
+        "reg_t_f calls base_log",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): an import of a nested type, or of a member of an object, names that one; when it is
+/// outside the corpus a nested caller gets no edge to a namesake.
+#[test]
+fn test_kotlin_import_of_a_nested_type() {
+    let lib = "package lib\nclass Box {\n open class Item {\n  fun size() {}\n }\n companion object {\n  fun make() {}\n }\n}\n";
+    let other = "package b\nopen class Item {\n fun size() {}\n}\nopen class Builder {\n fun url() {}\n}\nclass Request {\n fun make() {}\n}\n";
+    let src = "package a\nimport lib.Box.Item\nimport lib.Box.Companion.make\nimport okhttp3.Request\nimport okhttp3.Request.Builder\nclass Client {\n class Call {\n  fun build(i: Item, q: Builder) {\n   Item()\n   i.size()\n   make()\n   Builder()\n   q.url()\n   Request.Builder()\n   Request.make()\n   val b: Request.Builder = x()\n   b.url()\n  }\n }\n class Sub : Item()\n class Own : Builder()\n}\nfun top() { Item() }\n";
+    let got = kt_edges(
+        &[("A.kt", src), ("B.kt", other), ("Lib.kt", lib)],
+        &["calls", "references", "inherits"],
+    );
+    let want = [
+        "client_call_build calls lib_kt_box_item",
+        "client_call_build calls lib_kt_box_item_size",
+        "client_call_build calls lib_kt_box_make",
+        "client_call_build references lib_kt_box_item",
+        "client_call_build references builder",
+        "client_sub inherits lib_kt_box_item",
+        "client_own inherits builder",
+        "top calls lib_kt_box_item",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a qualified type in a nested type is the one its path names, not a namesake.
+#[test]
+fn test_kotlin_nested_qualified_references() {
+    let src = "package a\nclass ListScreen {\n @Row.Mark(Row.Holder::class)\n class Adapter {\n  val all: List<Row.Holder> = x()\n  fun bind(h: Row.Holder, e: Map.Entry<String, Int>) {\n   h.show()\n   e.show()\n  }\n }\n}\nclass Row {\n class Holder {\n  fun show() {}\n }\n annotation class Mark\n}\n";
+    let other = "package z\nclass Holder {\n fun show() {}\n}\nclass Entry {\n fun show() {}\n}\nclass Mark\n";
+    let got = kt_edges(&[("A.kt", src), ("B.kt", other)], &["calls", "references"]);
+    let want = [
+        "listscreen_adapter references row_mark",
+        "listscreen_adapter references row_holder",
+        "listscreen_adapter_bind references row_holder",
+        "listscreen_adapter_bind references entry",
+        "listscreen_adapter_bind calls row_holder_show",
+    ];
+    assert_eq!(got, set(&want));
+}
+
+/// #433 (D-394): a nested implementer (a test double) counts only when no other type implements the
+/// interface, so an edge of the type outside stays.
+#[test]
+fn test_kotlin_nested_implementer_dispatch() {
+    let api = "interface Api {\n fun load()\n}\n";
+    let real = "class Real : Api {\n override fun load() {}\n}\n";
+    let fake = "class ATest {\n class Fake : Api {\n  override fun load() {}\n }\n}\n";
+    let two = "class BTest {\n class Fake : Api {\n  override fun load() {}\n }\n}\n";
+    for (srcs, want) in [
+        (
+            vec![api, real, fake, two],
+            &["api_load dispatches_to real_load"][..],
+        ),
+        (vec![api, fake], &["api_load dispatches_to atest_fake_load"]),
+        (vec![api, fake, two], &[]),
+    ] {
+        let src = srcs.concat();
+        assert_eq!(
+            kt_edges(&[("A.kt", &src)], &["dispatches_to"]),
+            set(want),
+            "{src}"
+        );
+    }
+}
+
+/// #433 (D-394): an extension function on a nested type, in a file or directory of the type's name,
+/// answers to a receiver of that type; a method of a namesake does not.
+#[test]
+fn test_kotlin_extension_function_on_a_nested_type() {
+    let kind = "class Token {\n enum class Kind {\n  A, B\n }\n val kind: Kind = Kind.A\n fun check() {\n  kind.isOp()\n }\n}\n";
+    let vm = "class Vm {\n class State\n class Use {\n  fun f(s: State) { s.render() }\n }\n}\nfun show(s: Vm.State) { s.render() }\n";
+    let calls = |srcs: &[(&str, &str)]| kt_edges(srcs, &["calls"]);
+    assert_eq!(
+        calls(&[("Kind.kt", &format!("{kind}fun Token.Kind.isOp() {{}}\n"))]),
+        set(&["kind_kt_token_check calls kind_kt_isop"])
+    );
+    assert_eq!(
+        calls(&[("State.kt", "fun Vm.State.render() {}\n"), ("Vm.kt", vm),]),
+        set(&[
+            "vm_kt_show calls state_kt_render",
+            "vm_kt_vm_use_f calls state_kt_render"
+        ])
+    );
+    let none = calls(&[
+        ("Kind.kt", kind),
+        ("z/Kind.kt", "package z\nclass Kind {\n fun isOp() {}\n}\n"),
+    ]);
+    assert_eq!(none, set(&[]));
+}
+
+/// #433 (D-394): so does an extension that the type around, its companion or its interface declares;
+/// an ordinary method of the name does not.
+#[test]
+fn test_kotlin_member_extension_function_on_a_nested_type() {
+    let calls = |file: &str, src: &str| kt_edges(&[(file, src)], &["calls"]);
+    let kind = "class KindHolder {\n enum class Kind { X, Y }\n fun Kind.isOp() {}\n fun check(k: Kind) {\n  k.isOp()\n }\n}\n";
+    let want = ["kind_kt_kindholder_check calls kind_kt_kindholder_isop"];
+    assert_eq!(calls("Kind.kt", kind), set(&want));
+    let nullable = kind.replace("fun Kind.", "private fun <T> KindHolder.Kind?.");
+    assert_eq!(calls("Kind.kt", &nullable), set(&want));
+    let state = "class StateBox {\n class State\n companion object {\n  fun State.render() {}\n }\n fun check(k: State) {\n  k.render()\n }\n}\n";
+    assert_eq!(
+        calls("State.kt", state),
+        set(&["state_kt_statebox_check calls state_kt_statebox_render"])
+    );
+    let vm = "interface Labels {\n fun Vm.State.label() {}\n}\nclass Vm : Labels {\n class State {\n  fun x() {}\n }\n fun show(s: State) {\n  s.label()\n }\n}\n";
+    assert_eq!(
+        calls("State.kt", vm),
+        set(&["state_kt_vm_show calls state_kt_labels_label"])
+    );
+    // `close` is one of a base outside the corpus.
+    let plain = "class Holder {\n class State : Ext()\n fun close(s: State) {\n  s.close()\n }\n fun end(s: State) {\n  s.close()\n }\n}\n";
+    assert_eq!(calls("State.kt", plain), set(&[]));
+}
+
+/// #433 (D-394): a nested type calls through a type nested in a Java type of the corpus, by path, by
+/// import or as a declared type, and not through a namesake of it.
+#[test]
+fn test_kotlin_nested_calls_through_a_nested_java_type() {
+    let java = |pkg: &str, name: &str| {
+        format!(
+            "package {pkg};\npublic class {name} {{\n public static class Item {{\n  public void size() {{}}\n  public static void make() {{}}\n }}\n}}\n"
+        )
+    };
+    let (lib, other) = (java("lib", "Box"), java("other", "Crate"));
+    let calls = |src: &str| {
+        let srcs = [("Box.java", &*lib), ("o/Crate.java", &other), ("A.kt", src)];
+        let mut got = kt_edges(&srcs, &["calls"]);
+        got.retain(|e| e.starts_with("top_in"));
+        got
+    };
+    let path = "class Top {\n class In {\n  val a = Box.Item.make()\n  fun f(b: Box.Item) { b.size() }\n }\n}\n";
+    let want = set(&[
+        "top_in calls box_java_box_item_make",
+        "top_in_f calls box_java_box_item_size",
+    ]);
+    assert_eq!(calls(&format!("package app\nimport lib.Box\n{path}")), want);
+    // A wildcard import tells no name: the path alone does.
+    assert_eq!(calls(&format!("package app\nimport lib.*\n{path}")), want);
+    let item = path.replace("Box.Item", "Item");
+    assert_eq!(
+        calls(&format!("package app\nimport lib.Box.Item\n{item}")),
+        want
+    );
+    // Outside the corpus.
+    assert_eq!(
+        calls(&format!("package app\nimport ext.Box\n{path}")),
+        set(&[])
+    );
+}
+
+/// #433 (D-394): a type that the type around inherits goes before a top-level namesake, in a
+/// reference and as a base.
+#[test]
+fn test_kotlin_nested_reference_to_an_inherited_type() {
+    let base = "open class Base {\n open class Item {\n  fun size() {}\n }\n}\n";
+    let sub = "class Sub : Base() {\n class In {\n  fun g(i: Item) { i.size() }\n }\n class Own : Item()\n}\n";
+    let top = "open class Item {\n fun size() {}\n}\n";
+    let rels = ["calls", "references", "inherits"];
+    let want = set(&[
+        "sub inherits base",
+        "sub_in_g calls base_item_size",
+        "sub_in_g references base_item",
+        "sub_own inherits base_item",
+    ]);
+    let one = format!("{base}{sub}");
+    assert_eq!(kt_edges(&[("A.kt", &one), ("B.kt", top)], &rels), want);
+    // From another package, by a wildcard import; a type outside the types around stays.
+    let base = format!("package lib\n{base}");
+    let sub = format!(
+        "package app\nimport lib.*\n{sub}class Two {{\n class In {{\n  fun h(i: Item) {{}}\n }}\n}}\n"
+    );
+    let top = format!("package app\n{top}");
+    let got = kt_edges(&[("A.kt", &sub), ("B.kt", &top), ("Base.kt", &base)], &rels);
+    let want = [
+        "sub inherits base_kt_base",
+        "sub_in_g calls base_kt_base_item_size",
+        "sub_in_g references base_kt_base_item",
+        "sub_own inherits base_kt_base_item",
+        "two_in_h references b_kt_item",
+    ];
+    assert_eq!(got, set(&want));
+    // A Java type's: it has no definition to bind, so the reference stays a stub.
+    let java = "package lib;\npublic class Base {\n public static class Item {}\n}\n";
+    let got = kt_edges(
+        &[("A.kt", &sub), ("B.kt", &top), ("Base.java", java)],
+        &rels,
+    );
+    assert!(
+        !got.iter()
+            .any(|e| e.starts_with("sub") && e.contains("b_kt_item")),
+        "{got:?}"
+    );
+}
+
+/// #433 (D-394): a type inherited from a Java superclass of a Java superclass goes before a
+/// top-level namesake too: a reference to it is a stub.
+#[test]
+fn test_kotlin_nested_reference_to_a_type_of_a_farther_java_base() {
+    let base = "package p;\npublic class JBase {\n public static class Item {\n  public void size() {}\n }\n}\n";
+    let sub = "package p;\npublic class JSub extends JBase { }\n";
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let user = "package p\nclass K : JSub() {\n class In {\n  fun f(i: Item) {\n   i.size()\n  }\n }\n class Own : Item() {\n  fun go() {\n   size()\n  }\n }\n}\n";
+    let edges = |base: &str, sub: &str, user: &str| {
+        let srcs = [
+            ("JBase.java", base),
+            ("JSub.java", sub),
+            ("Item.kt", item),
+            ("Use.kt", user),
+        ];
+        let mut got = kt_edges(&srcs, &["calls", "references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_") && !e.contains(" use_kt"));
+        got
+    };
+    let want = set(&["use_kt_k_in_f calls jbase_java_jbase_item_size"]);
+    assert_eq!(edges(base, sub, user), want);
+    // Java types nested in Java types, a qualified base.
+    let base = base.replace("JBase {", "Box {\n public static class JBase {") + "}\n";
+    let sub =
+        "package p;\npublic class Out {\n public static class JSub extends Box.JBase { }\n}\n";
+    let got = edges(&base, sub, &user.replace("JSub()", "Out.JSub()"));
+    assert!(!got.iter().any(|e| e.contains(" item_kt")), "{got:?}");
+    // The nearest type around that has the name.
+    let near = "package p\nclass Top {\n open class Item\n class K : JBase() {\n  class In : Item()\n }\n}\n";
+    let base = "package p;\npublic class JBase {\n public static class Item {}\n}\n";
+    let got = kt_edges(&[("JBase.java", base), ("Use.kt", near)], &["inherits"]);
+    assert!(!got.iter().any(|e| e.ends_with("top_item")), "{got:?}");
+}
+
+/// #433 (D-394): a Java base outside the corpus is no lone type of its name: a base written with a
+/// qualifier or imported is the one it names, or none.
+#[test]
+fn test_kotlin_a_java_base_outside_the_corpus_is_no_namesake() {
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let user = "package p\nclass K : JSub() {\n class In {\n  fun f(i: Item) {\n   i.size()\n  }\n }\n class Own : Item()\n}\n";
+    let edges = |adapter: &str, sub: &str| {
+        let srcs = [
+            ("Adapter.java", adapter),
+            ("JSub.java", sub),
+            ("Item.kt", item),
+            ("Use.kt", user),
+        ];
+        let mut got = kt_edges(&srcs, &["calls", "references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_"));
+        got
+    };
+    let top = "package x;\npublic class Adapter {\n public static class Item {\n  public void size() {}\n }\n}\n";
+    let inner = "package x;\npublic class Box {\n public static class Adapter {\n  public static class Item {\n   public void size() {}\n  }\n }\n}\n";
+    // Two `Item.size`: the call to a top-level type binds by name, so to none.
+    let right = set(&[
+        "use_kt_k_in_f references item_kt_item",
+        "use_kt_k_own inherits item_kt_item",
+    ]);
+    for (adapter, sub) in [
+        (
+            top,
+            "import w.RecyclerView; class JSub extends RecyclerView.Adapter<X> {}",
+        ),
+        (top, "class JSub extends w.RecyclerView<X>.Adapter {}"),
+        (top, "import w.Adapter; class JSub extends Adapter {}"),
+        (top, "import w.*; class JSub extends Adapter {}"),
+        (
+            inner,
+            "import w.RecyclerView; class JSub extends RecyclerView.Adapter {}",
+        ),
+        (inner, "import w.*; class JSub extends Adapter {}"),
+    ] {
+        assert_eq!(
+            edges(adapter, &format!("package p;\n{sub}\n")),
+            right,
+            "{sub}"
+        );
+    }
+    // The one it names is followed.
+    for (adapter, sub) in [
+        (top, "class JSub extends x.Adapter<X> {}"),
+        (top, "import x.*; class JSub extends Adapter {}"),
+        (inner, "import x.Box; class JSub extends Box.Adapter {}"),
+        (inner, "import x.*; class JSub extends Box.Adapter {}"),
+        (inner, "class JSub extends x.Box.Adapter {}"),
+        (inner, "import x.Box.*; class JSub extends Adapter {}"),
+    ] {
+        let got = edges(adapter, &format!("package p;\n{sub}\n"));
+        assert!(!got.iter().any(|e| e.contains(" item_kt")), "{sub} {got:?}");
+    }
+}
+
+/// #433 (D-394): a Java base whose full name several types of the corpus have, or a Groovy or Scala
+/// one, is the type that its `inherits` edge names.
+#[test]
+fn test_kotlin_a_java_base_of_several_modules_or_another_language() {
+    let java = "package p;\npublic class Base {\n public void go() {}\n public void hop() {}\n}\n";
+    let groovy = java.replace("package p;", "package p");
+    let scala =
+        "package p\nclass Base {\n def go(): Unit = {}\n def hop(): Unit = {}\n}\nobject Base\n";
+    let braced = "package o {\n class Other\n}\npackage p {\n class Base {\n  def go(): Unit = {}\n  def hop(): Unit = {}\n }\n}\n";
+    let sub = "package p;\npublic class JSub extends Base {}\n";
+    let user = "package p\nclass K : JSub() {\n inner class Inn {\n  val v = go()\n  init {\n   hop()\n  }\n  fun g() {\n   go()\n  }\n }\n}\n";
+    let want = |base: &str| {
+        BTreeSet::from([
+            format!("m1_use_kt_k_inn calls {base}_go"),
+            format!("m1_use_kt_k_inn calls {base}_hop"),
+            format!("m1_use_kt_k_inn_g calls {base}_go"),
+        ])
+    };
+    let calls = |srcs: &[(&str, &str)]| {
+        let mut srcs = srcs.to_vec();
+        srcs.extend([("m1/JSub.java", sub), ("m1/Use.kt", user)]);
+        kt_edges(&srcs, &["calls"])
+    };
+    let twice = [("m1/Base.java", java), ("m2/Base.java", java)];
+    assert_eq!(calls(&twice), want("m1_base_java_base"));
+    assert_eq!(
+        calls(&[("m1/Base.groovy", &groovy)]),
+        want("m1_base_groovy_base")
+    );
+    for src in [scala, braced] {
+        assert_eq!(calls(&[("m1/Base.scala", src)]), want("m1_base_scala_base"));
+    }
+    // One of another package is no base.
+    let far = groovy.replace("package p", "package x");
+    assert_eq!(calls(&[("m1/Base.groovy", &far)]), BTreeSet::new());
+}
+
+/// #433 (D-394): a Java base that is a member type its owner, or a type around, inherits.
+#[test]
+fn test_kotlin_a_java_base_that_is_an_inherited_member_type() {
+    let adapter =
+        "public static class Adapter {\n  public void go() {}\n  public static class Item {}\n }";
+    let base = format!("package p;\npublic class Base {{\n {adapter}\n}}\n");
+    let far = format!("package x;\npublic class Base {{\n {adapter}\n}}\n");
+    let iface = format!("package p;\npublic interface Base {{\n {adapter}\n}}\n");
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let sub = "package p;\npublic class Sub extends Base {}\n";
+    for (base, sub, outer, k) in [
+        (
+            &base,
+            sub,
+            "public class JSub extends Sub.Adapter {}",
+            "JSub",
+        ),
+        (
+            &far,
+            "package x;\npublic class Sub extends Base {}\n",
+            "import x.Sub;\npublic class JSub extends Sub.Adapter {}",
+            "JSub",
+        ),
+        (
+            &base,
+            sub,
+            "import java.util.*;\npublic class JOut extends Sub {\n public static class JSub extends Adapter {}\n}",
+            "JOut.JSub",
+        ),
+        (
+            &iface,
+            "package p;\npublic class Sub implements p.Base {}\n",
+            "import java.util.*;\npublic class JOut extends Sub {\n public static class JSub extends Adapter {}\n}",
+            "JOut.JSub",
+        ),
+    ] {
+        let outer = format!("package p;\n{outer}\n");
+        let user = format!(
+            "package p\nclass K : {k}() {{\n class In {{\n  fun f(i: Item) {{}}\n }}\n class Own : Item()\n}}\n"
+        );
+        let srcs = [
+            ("Base.java", base.as_str()),
+            ("Sub.java", sub),
+            ("J.java", &outer),
+            ("Item.kt", item),
+            ("Use.kt", &user),
+        ];
+        let mut got = kt_edges(&srcs, &["references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_"));
+        // The `Item` of `Adapter` has no definition: a stub.
+        let want = [
+            "use_kt_k_in_f references use_kt_item",
+            "use_kt_k_own inherits use_kt_item",
+        ];
+        assert_eq!(got, set(&want), "{outer}");
+    }
+}
+
+/// #433 (D-394): a `static` method of a Java or Groovy superclass is in scope in every nested type.
+#[test]
+fn test_kotlin_nested_call_of_an_inherited_java_static() {
+    let base = "package p;\npublic class Base {\n public int stat(int n) { return n; }\n public static int stat() { return 1; }\n public void inst() {}\n}\n";
+    let user = "package p\nclass K : Base() {\n object O {\n  val s = stat()\n  val i = inst()\n }\n class N {\n  val s = stat()\n  fun f() {\n   stat()\n   inst()\n  }\n }\n}\n";
+    for (file, id) in [("Base.java", "base_java"), ("Base.groovy", "base_groovy")] {
+        let got = kt_edges(&[(file, base), ("Use.kt", user)], &["calls"]);
+        let want: BTreeSet<_> = ["o", "n", "n_f"]
+            .map(|k| format!("use_kt_k_{k} calls {id}_base_stat"))
+            .into();
+        let first: BTreeSet<_> = (got.iter())
+            .map(|e| e.trim_end_matches("_int").to_string())
+            .collect();
+        assert_eq!(first, want, "{file}: {got:?}");
+    }
+}
+
+/// #433 (D-394): below 64 levels a nested type has a node only for the calls of its initializers,
+/// as before, so the ids do not grow with the depth (38 s at 10,000 levels).
+#[test]
+fn test_kotlin_types_nested_past_64_levels_have_no_node() {
+    let nest = |n: usize, last: &str| {
+        let open: String = (0..n)
+            .map(|i| format!("class N{i} {{\n fun f{i}() {{ g{i}() }}\n"))
+            .collect();
+        let src = format!("{open}{last}{}", "}\n".repeat(n));
+        let run = move || crate::extract::file_from_bytes("A.kt", src.as_bytes());
+        let thread = std::thread::Builder::new().stack_size(256 << 20);
+        thread
+            .spawn(run)
+            .expect("a thread")
+            .join()
+            .expect("a result")
+    };
+    let start = std::time::Instant::now();
+    let r = nest(3000, "");
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let types = r
+        .nodes
+        .iter()
+        .filter(|n| n.label.starts_with('N') && !n.label.contains('.'));
+    assert_eq!(types.count(), 65);
+    let r = nest(70, "val x = go()\n");
+    assert!(r.nodes.iter().any(|n| n.label == "N69"));
+    assert!(!r.nodes.iter().any(|n| n.label == "N69.f69()"));
+}
+
+/// #433 (D-394): the scopes around a call are not read once per call: large and deep types stay
+/// fast (a debug build took 12 s for 1000 methods).
+#[test]
+fn test_kotlin_large_and_deep_types_stay_fast() {
+    let calls = " a()\n b()\n c()\n d()\n e()\n".repeat(2);
+    let wide: String = (0..1000)
+        .map(|i| format!(" fun m{i}() {{\n{calls} }}\n"))
+        .collect();
+    let deep = 60;
+    let nest = |i| format!("class N{i} {{\n fun f{i}() {{ g{i}() }}\n");
+    let mut src = format!("class Wide {{\n{wide}}}\n");
+    src.extend((0..deep).map(nest));
+    src.push_str(&"}\n".repeat(deep));
+    let start = std::time::Instant::now();
+    let r = crate::extract::file_from_bytes("A.kt", src.as_bytes());
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    assert_eq!(r.calls.len(), 10_000 + deep);
+}
+
+/// #433 (D-394): a nested Kotlin type is no rival of a Java, C++ or C# type of its name, nor of
+/// the one Java implementer of an interface.
+#[test]
+fn test_kotlin_nested_types_take_no_namesake_edge() {
+    let srcs = [
+        (
+            "Builder.java",
+            "class Builder {\n Builder size(int n) { return this; }\n void setEnabled(boolean b) {}\n}\n",
+        ),
+        (
+            "Loader.java",
+            "class Loader {\n void run() { new Builder().size(1).setEnabled(true); }\n}\n",
+        ),
+        (
+            "Repo.java",
+            "interface Repo {\n void save();\n}\nclass Real implements Repo {\n public void save() {}\n}\n",
+        ),
+        ("b.hpp", "struct Shape { int x; };\n"),
+        ("u.cpp", "struct Use { Shape b; };\nvoid g(Shape b) {}\n"),
+        (
+            "a/Unit.cs",
+            "namespace A { public class Unit { public void Go() {} } }\n",
+        ),
+        (
+            "b/Use.cs",
+            "namespace B { public class Use { public Unit F; public void M(Unit q) {} } }\n",
+        ),
+    ];
+    let kt = "fun go() {}\nclass Box {\n class Builder {\n  val x = go()\n  fun setEnabled() {}\n }\n class Shape {\n  val x = go()\n }\n class Unit {\n  val x = go()\n }\n class Fake : Repo {\n  override fun save() {}\n }\n}\n";
+    let rels = ["calls", "references", "implements", "dispatches_to"];
+    let without = kt_edges(&srcs, &rels);
+    assert!(without.contains("loader_java_loader_run calls builder_java_builder_setenabled"));
+    assert!(without.contains("u_cpp_use references b_hpp_shape"));
+    assert!(without.contains("repo_java_repo_save dispatches_to repo_java_real_save"));
+    let mut all = srcs.to_vec();
+    all.push(("A.kt", kt));
+    let with = kt_edges(&all, &rels);
+    let lost: Vec<_> = without.difference(&with).collect();
+    assert!(lost.is_empty(), "{lost:?}");
+}

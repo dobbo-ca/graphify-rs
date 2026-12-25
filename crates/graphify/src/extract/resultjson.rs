@@ -39,6 +39,15 @@ impl Result {
             if !d.returns.is_empty() {
                 fields(b, &[(r#","Returns":"#, &d.returns)]);
             }
+            if d.inner {
+                boolean(b, r#","Inner":"#, true);
+            }
+            if d.is_static {
+                boolean(b, r#","Static":"#, true);
+            }
+            if d.extension {
+                boolean(b, r#","Extension":"#, true);
+            }
             b.push(b'}');
             Ok(())
         })?;

@@ -374,6 +374,18 @@ fn lombok_getter(decl: Node<'_>, src: &[u8]) -> Option<bool> {
     None
 }
 
+/// Whether the member `m` has the modifier `static`.
+fn java_static(m: Node<'_>) -> bool {
+    (0..m.named_child_count())
+        .filter_map(|i| m.named_child(i))
+        .filter(|m| m.kind() == "modifiers")
+        .any(|m| {
+            (0..m.child_count())
+                .filter_map(|i| m.child(i))
+                .any(|c| c.kind() == "static")
+        })
+}
+
 /// Upstream #5148 (D-135): Lombok `@Getter` writes `getX()` / `isX()` at compile time, so the
 /// field gets the getter node a hand-written one would have, typed by the field. A field
 /// annotation covers a static field, a class annotation instance fields only; a zero-argument
@@ -389,17 +401,7 @@ fn java_lombok_getters(
 ) {
     let on = match lombok_getter(f, src) {
         Some(none) => !none,
-        None => {
-            let is_static = (0..f.named_child_count())
-                .filter_map(|i| f.named_child(i))
-                .filter(|m| m.kind() == "modifiers")
-                .any(|m| {
-                    (0..m.child_count())
-                        .filter_map(|i| m.child(i))
-                        .any(|c| c.kind() == "static")
-                });
-            !is_static && lombok_getter(owner, src) == Some(false)
-        }
+        None => !java_static(f) && lombok_getter(owner, src) == Some(false),
     };
     let Some(body) = f.parent().filter(|_| on) else {
         return;
@@ -497,9 +499,13 @@ fn java_member(
     // D-128: the first overload keeps the plain id; a later one is keyed by arity and erased
     // signature. `java_ovl` lists each overloaded name's group (`m first id arity`).
     let (arity, sig) = java_signature(m, src);
+    let is_static = java_static(m);
     let mut first_id = None;
     // ponytail: a scan of the file's defs per method; an index if a file with thousands of methods shows up
-    if let Some(first) = b.res.defs.iter().find(|d| d.id == mid).map(|d| d.id) {
+    if let Some(d) = b.res.defs.iter_mut().find(|d| d.id == mid) {
+        let first = d.id;
+        // D-394: the first overload stands for the group.
+        d.is_static |= is_static;
         let key = format!("m {first} {first} ");
         if !b.res.java_ovl.iter().any(|s| s.starts_with(&key)) {
             let a = rets.get(&format!("{first}\0")).cloned().unwrap_or_default();
@@ -526,6 +532,7 @@ fn java_member(
         id: (&mid).into(),
         name: mname.into(),
         file: (&b.file).into(),
+        is_static,
         ..Def::default()
     });
     let anon = java_anon_classes(m.child_by_field_name("body"));
@@ -1251,7 +1258,21 @@ fn java_base(
     skip: &HashSet<String>,
     src: &[u8],
 ) {
-    let name = base_type_name(&node_text(t, src));
+    let text = node_text(t, src);
+    let name = base_type_name(&text);
+    // D-394: `q index path` keeps a base written `Outer<T>.Inner` or `pkg.Type`, without its type
+    // arguments, for the nested Kotlin types below it.
+    let mut depth = 0;
+    let path: String = (text.chars())
+        .filter(|c| {
+            depth += i32::from(*c == '<') - i32::from(*c == '>');
+            depth == 0 && *c != '>' && !gostd::unicode::is_space(*c)
+        })
+        .collect();
+    if path.contains('.') {
+        let at = b.res.type_refs.len();
+        b.res.java_ovl.push(format!("q {at} {path}"));
+    }
     if java_builtin().contains(name.as_str()) {
         b.type_ref(type_id, &name, relation, line(t));
     } else {
@@ -1758,8 +1779,8 @@ pub(crate) fn resolve_java_chains(
     }
     let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
     let mut label: HashMap<String, String> = HashMap::new();
-    // A Rust const is not a type; a nested Python class (D-235) is no rival of a Java one; nor is
-    // an anonymous class (D-242), labelled with its base.
+    // A Rust const is not a type; a nested Python or Kotlin class (D-235, D-394) is no rival
+    // of a Java one; nor is an anonymous class (D-242), labelled with its base.
     let anon = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1768,7 +1789,7 @@ pub(crate) fn resolve_java_chains(
     let consts: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.defs)
-        .filter(|d| d.value && d.name.is_empty() || d.nested && d.file.ends_with(".py"))
+        .filter(|d| d.value && d.name.is_empty() || d.no_rival())
         .map(|d| d.id.as_str())
         .chain(anon)
         .collect();
