@@ -84,6 +84,7 @@ mod references;
 mod resolve;
 mod resultjson;
 mod robot;
+mod rust_made_recv;
 mod self_recursion;
 mod sourceless_stubs;
 mod swift;

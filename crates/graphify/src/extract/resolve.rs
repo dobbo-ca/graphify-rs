@@ -47,9 +47,9 @@ use super::python::{
 };
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
-    RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
-    RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV, RS_USED_RECV, rs_root_path,
-    rs_unmark, rust_builtin,
+    RS_DEREF_TYPES, RS_FREE, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV,
+    RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV,
+    RS_USED_RECV, rs_root_path, rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily;
@@ -2425,6 +2425,22 @@ fn resolve_all(
         .iter()
         .flat_map(|r| r.py_props.iter().map(String::as_str))
         .collect();
+    // D-373, D-419: what a function returns; empty for two Rust ones of one id (under `cfg`)
+    // that return different types.
+    let mut returns: HashMap<&str, &str> = HashMap::new();
+    for d in results.iter().flat_map(|r| &r.defs) {
+        match returns.entry(&d.id) {
+            std::collections::hash_map::Entry::Occupied(mut e) if d.file.ends_with(".rs") => {
+                if **e.get() != *d.returns {
+                    e.insert("");
+                }
+            }
+            e if !d.returns.is_empty() => {
+                e.insert_entry(&d.returns);
+            }
+            _ => {}
+        }
+    }
     // D-236: (module file or class id, fixture name) -> the fixture's id and the class it gives,
     // or "". Built from every file, as above. The last definition of a name wins. A `name=`
     // fixture is also under (scope, "\t" + its def) -> its id and fixture name.
@@ -2498,12 +2514,7 @@ fn resolve_all(
         global_c: &global_c,
         local_c: &local_c,
         id_file: &id_file,
-        returns: &results
-            .iter()
-            .flat_map(|r| &r.defs)
-            .filter(|d| !d.returns.is_empty())
-            .map(|d| (d.id.as_str(), d.returns.as_str()))
-            .collect(),
+        returns: &returns,
         nested: &nested,
         kt_inner: &kt_inner,
         kt_static: &kt_static,
@@ -6045,6 +6056,39 @@ impl<'a> Binder<'a, '_> {
         String::new()
     }
 
+    /// The type key of what the Rust function that `made` names returns, after its [`RS_MADE`],
+    /// and the file that writes it; `None` when there is not exactly one such function.
+    fn rs_made(&self, from: &str, made: &str, corpus: &Corpus) -> Option<(&str, &str)> {
+        let (name, of) = made.split_once(RS_MADE)?;
+        let fns = if let Some(path) = of.strip_prefix(RS_FREE) {
+            let files = match path {
+                "" => vec![from.to_string()],
+                _ => rs_module_files(from, path, corpus),
+            };
+            let all = files.iter().flat_map(|f| ids2(self.local, f, name));
+            all.filter(|id| text(self.owner, id).is_empty())
+                .copied()
+                .collect()
+        } else {
+            let (hint, ty) = of.split_once('\x01').unwrap_or(("", of));
+            let cls = if hint.is_empty() {
+                ids2(self.local, from, ty).to_vec()
+            } else {
+                let found = self.rs_crates.find_type(from, hint, ty, corpus)?;
+                let at = found.iter().filter(|_| found.len() == 1);
+                at.flat_map(|(f, name)| ids2(self.local, f, name))
+                    .filter(|id| !self.nested.contains(*id))
+                    .copied()
+                    .collect()
+            };
+            let [cls] = cls[..] else { return None };
+            ids2(self.typed_methods, &cls, name).to_vec()
+        };
+        let [id] = fns[..] else { return None };
+        let ty = self.returns.get(id.as_str()).filter(|t| !t.is_empty())?;
+        Some((ty, text(self.id_file, &id)))
+    }
+
     /// Go `bind`: the call edges of a run of files, in parts of at most [`IMP_PART`].
     fn bind(&self, results: &[Cow<'_, Result>]) -> Vec<Vec<Edge>> {
         fn add(edges: &mut Vec<Vec<Edge>>, e: Edge) {
@@ -6343,7 +6387,7 @@ impl<'a> Binder<'a, '_> {
                 }
                 // Rust `self.field.m()` and `x.m()` carry their type the same way
                 // ([`RS_TYPED_RECV`] is the TypeScript prefix), then each `use` around the call.
-                let rs_typed = !typed.is_empty() && langfamily::of(&r.file) == "rust";
+                let mut rs_typed = !typed.is_empty() && langfamily::of(&r.file) == "rust";
                 let near = match typed.find('\x05') {
                     Some(at) if rs_typed => typed.split_off(at),
                     _ => String::new(),
@@ -6352,6 +6396,16 @@ impl<'a> Binder<'a, '_> {
                     .split('\x05')
                     .filter_map(|u| u.split_once('\x06'))
                     .collect();
+                // Rust: `Foo::new().m()`: the receiver is what `Foo::new` returns.
+                let mut made_here = false;
+                if rs_typed && let Some(rest) = typed.strip_prefix(RS_MADE) {
+                    let made = self.rs_made(&r.file, rest, corpus);
+                    rs_typed = made.is_some();
+                    let (ty, file) = made.unwrap_or(("", &r.file));
+                    typed = ty.to_string();
+                    typed_file = file;
+                    made_here = rs_typed && file == r.file;
+                }
                 // Rust: `\x08` marks a receiver written `&mut T`.
                 let by_mut = rs_typed && typed.starts_with('\x08');
                 if by_mut {
@@ -6718,6 +6772,13 @@ impl<'a> Binder<'a, '_> {
                 // type, a method the type lacks, or a layout that does not bind makes no edge.
                 if (destructured || strict || rs_typed) && tgt.is_empty() {
                     continue;
+                }
+                // As upstream: a struct literal states its type, and a file that has the caller,
+                // the factory and the method resolves the call itself.
+                if rs_typed
+                    && (c.recv == RS_LITERAL_RECV || made_here && text(id_file, &tgt) == r.file)
+                {
+                    conf = Confidence::EXTRACTED;
                 }
                 // graphify-rs-0gc.2: a receiver that is a whole module binds to a callable
                 // definition the module exports; failing that, only to a non-value of its file.

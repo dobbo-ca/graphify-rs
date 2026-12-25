@@ -1246,7 +1246,7 @@ impl Builder {
             let var = if known {
                 None
             } else if let Some((t, written)) = c.made {
-                Some(t).filter(|_| !decls.hides(written, src))
+                (!decls.hides(written, src)).then_some(t)
             } else {
                 decls.receiver(&recv, c.at, src, &self.go_imps)
             };
