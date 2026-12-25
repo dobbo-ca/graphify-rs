@@ -28,10 +28,10 @@ static MD_REF_USE: LazyLock<Regexp> =
 static MD_WIKILINK: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"\[\[([^\]|#\\]+)\\?(?:[#|][^\]]*)?\]\]"));
 
-/// Upstream `_MD_PREDICATE_RE` (#872): `predicate:: [[target]]` at the start of a line, up to its
-/// first wikilink.
+/// Upstream `_MD_PREDICATE_RE` (#872): all the text of a line before a wikilink that has a
+/// predicate, `predicate:: [[target]]`.
 static MD_PREDICATE: LazyLock<Regexp> = LazyLock::new(|| {
-    Regexp::must_compile(r"^\s*(?:[-*+]\s+)?([\p{L}\p{N}_][\p{L}\p{N}_.-]*)::\s*\[\[")
+    Regexp::must_compile(r"^\s*(?:[-*+]\s+)?([\p{L}\p{N}_][\p{L}\p{N}_.-]*)::\s*$")
 });
 
 /// CommonMark ATX heading (D-115): up to 3 spaces of indent, 1-6 `#`, then a space or the end.
@@ -152,8 +152,9 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
             let target = format!("{}{}", m[2].unwrap_or(""), m[3].unwrap_or(""));
             add_ref(refs, &concept_id, rel, &target, loc, false);
         }
-        let mut predicate = MD_PREDICATE
-            .find_string_submatch(line_text)
+        let mut predicate = MD_WIKILINK
+            .find_string_index(line_text)
+            .and_then(|(at, _)| MD_PREDICATE.find_string_submatch(&line_text[..at]))
             .and_then(|m| m[1]);
         for m in MD_WIKILINK.find_all_string_submatch(line_text, -1) {
             let had = refs.len();

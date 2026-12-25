@@ -7457,24 +7457,46 @@ struct PathSymbols<'a> {
 impl<'a> PathSymbols<'a> {
     fn new(results: &'a [Cow<'_, Result>], value: &HashSet<Text>) -> Self {
         let mut s = Self::default();
+        let mut labels: HashMap<&str, &str> = HashMap::new();
         for r in results {
+            labels.extend(r.nodes.iter().map(|n| (n.id.as_str(), n.label.as_str())));
+            for e in &r.edges {
+                if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
+                    s.parents.entry(&e.target).or_default().insert(&e.source);
+                }
+            }
+        }
+        for r in results {
+            // A node upstream has no kind for (a Rust field) is no rival of a definition.
+            let rust_only: HashSet<&str> = r.rust_only.iter().map(String::as_str).collect();
             for n in &r.nodes {
                 if n.file_type != "code"
                     || value.contains(n.id.as_str())
+                    || rust_only.contains(n.id.as_str())
                     || crate::model::is_value(&n.attributes)
                     || path::base(&n.source_file) == n.label
                 {
                     continue;
                 }
                 let label = n.label.trim_end_matches("()");
-                let name = label.rsplit(['.', ':']).next().unwrap_or(label);
+                // The owner is dropped from a function (`Owner.name()`, not the route
+                // `GET /a.xml()`) and from a type its owner contains (`Mod::Type`). A field
+                // `Type.name` and a namespace `A.B` keep the whole label, which no name matches.
+                let owned = |owner: &str| {
+                    let mut up = s.parents.get(n.id.as_str()).into_iter().flatten();
+                    up.any(|p| labels.get(p) == Some(&owner))
+                };
+                let name = match label.rfind(['.', ':']) {
+                    Some(at)
+                        if (label.len() < n.label.len() && !label.contains(['/', ' ']))
+                            || owned(label[..at].trim_end_matches(':')) =>
+                    {
+                        &label[at + 1..]
+                    }
+                    _ => label,
+                };
                 let ids = s.ids.entry((&n.source_file, name)).or_default();
                 ids.insert(&n.id);
-            }
-            for e in &r.edges {
-                if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
-                    s.parents.entry(&e.target).or_default().insert(&e.source);
-                }
             }
         }
         s
@@ -7641,10 +7663,18 @@ fn resolve_markdown(
                 continue;
             }
             // #872: `file::Name` names its file and binds only there, with no more evidence.
-            if let Some(c) = MD_PATH_MENTION.find_string_submatch(&m.target) {
+            // `com.acme.Widget::render` names no file: a type is capitalised, an extension not.
+            let path_span = MD_PATH_MENTION.find_string_submatch(&m.target).map(|c| {
+                let cited = c[1].unwrap_or("");
+                let file = match_cited_file(&m.file, cited, corpus, &by_base);
+                (cited, file, c[2].unwrap_or(""))
+            });
+            if let Some((_, file, names)) = path_span.filter(|(cited, file, _)| {
+                file.is_some() || !path::ext(cited)[1..].starts_with(gostd::unicode::is_upper)
+            }) {
                 let mut id = "";
-                if let Some(f) = match_cited_file(&m.file, c[1].unwrap_or(""), corpus, &by_base) {
-                    id = symbols.resolve(&f, c[2].unwrap_or(""));
+                if let Some(f) = file {
+                    id = symbols.resolve(&f, names);
                     cited_files.entry(sec).or_default().insert(f);
                 }
                 if !id.is_empty() {
