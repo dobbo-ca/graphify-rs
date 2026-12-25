@@ -8678,9 +8678,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                             .any(|n| self.jm().def(&f, n, true) == tgt)
                         || !private && imports()
                 };
-                if (returned || private)
+                // A Ruby call can be `returned` too (#928).
+                if (returned || private && langfamily::of(&r.file) == "jsts")
                     && c.recv.is_empty()
-                    && langfamily::of(&r.file) == "jsts"
                     && text(id_file, &tgt) != r.file
                     && !sym_bound(&tgt)
                     && !given.is_some_and(|specs| specs.split('\0').any(gives))
