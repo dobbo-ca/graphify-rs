@@ -12,6 +12,7 @@ macro_rules! w {
 }
 
 mod claude;
+mod clone;
 mod githead;
 mod gitref;
 mod hook_guard;
@@ -131,6 +132,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"hook-guard" => hook_guard::cmd_hook_guard(rest, stdout),
         b"install" => install::cmd_install(rest, stdout, stderr),
         b"claude" => claude::cmd_claude(rest, stdout),
+        b"clone" => clone::cmd_clone(rest, stdout, stderr),
         // D-112: a lone --help/-h prints usage (Go reads it as the pattern/question/node).
         b"query" | b"ask" | b"explain" if matches!(rest, [a] if a == "--help" || a == "-h") => {
             usage(stdout)
@@ -226,6 +228,7 @@ usage:
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, or Cypher (neo4j, falkordb) [--graph path]
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
+  graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
   graphify version             print version"#
     )
 }
