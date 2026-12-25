@@ -23,7 +23,7 @@ fn log_path() -> Option<PathBuf> {
     if flag("GRAPHIFY_QUERY_LOG_DISABLE") {
         return None;
     }
-    // D-467: with no HOME these paths would be relative, so inside the scanned repository.
+    // D-472: with no HOME these paths would be relative, so inside the scanned repository.
     let home = || {
         let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
         home.map(PathBuf::from)

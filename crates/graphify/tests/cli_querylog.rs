@@ -34,7 +34,7 @@ fn query_log_is_opt_in_and_records_each_command() {
     ];
     run(&t, &["ask", "alpha"], &off);
     assert!(!log.exists());
-    // D-467: with no HOME there is no default path, not one under the current directory.
+    // D-472: with no HOME there is no default path, not one under the current directory.
     let no_home = [("GRAPHIFY_QUERY_LOG_ENABLE", "1"), ("HOME", "")];
     run(&t, &["ask", "alpha"], &no_home);
     assert!(!t.join(".cache").exists());
