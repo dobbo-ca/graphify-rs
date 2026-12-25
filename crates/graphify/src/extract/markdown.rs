@@ -315,7 +315,7 @@ pub(crate) fn split_frontmatter(src: &str) -> (BTreeMap<String, String>, &str) {
     let mut fm = BTreeMap::new();
     let mut lines = src.split('\n');
     let first = lines.next().unwrap_or("");
-    if first.trim_end() != "---" {
+    if first.trim_end_matches([' ', '\t', '\r']) != "---" {
         return (fm, src);
     }
     // `end` is the offset of the '\n' after the current line (Go joins lines[i+1:] with "\n",
@@ -324,7 +324,7 @@ pub(crate) fn split_frontmatter(src: &str) -> (BTreeMap<String, String>, &str) {
     for l in lines {
         let start = end + 1;
         end = start + l.len();
-        let l = l.trim_end();
+        let l = l.trim_end_matches([' ', '\t', '\r']);
         if matches!(l, "---" | "...") {
             return (fm, src.get(end + 1..).unwrap_or(""));
         }
