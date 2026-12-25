@@ -53,6 +53,8 @@ pub(crate) struct Builder {
     claims: RefCell<HashMap<String, String>>,
     /// Every id [`Builder::claim`] gave out -> its spelling (the key of its children).
     raws: RefCell<HashMap<String, String>>,
+    /// The stub ids of the first `.0` entries of `res.type_refs`, for [`Builder::member_id`].
+    pub(crate) stub_ids: RefCell<(usize, HashSet<String>)>,
     /// D-168: the nested types and method calls of a C# or Scala file.
     pub(crate) nested: super::nested_calls::Nested,
 }
@@ -80,6 +82,7 @@ impl Builder {
             go_late: false,
             claims: RefCell::default(),
             raws: RefCell::default(),
+            stub_ids: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
@@ -108,17 +111,18 @@ impl Builder {
         // The resolver makes the stub of a referenced type that no node of the file defines as
         // `make_id(file, name)` (`make_id(file, "pkg.name")` when qualified); a node with that
         // id would take the stub's place and drop the references to it.
-        let taken = |i: &str| {
-            self.seen.contains(i)
-                || self.res.type_refs.iter().any(|t| {
-                    let label = if t.qual.is_empty() {
-                        t.name.clone()
-                    } else {
-                        format!("{}.{}", t.qual, t.name)
-                    };
-                    make_id(&[&t.file, &label]) == i
-                })
-        };
+        // The set takes only the references that came since the last call: a file can have
+        // thousands of both (#371).
+        let (done, stubs) = &mut *self.stub_ids.borrow_mut();
+        for t in &self.res.type_refs[*done..] {
+            stubs.insert(if t.qual.is_empty() {
+                make_id(&[&t.file, &t.name])
+            } else {
+                make_id(&[&t.file, &format!("{}.{}", t.qual, t.name)])
+            });
+        }
+        *done = self.res.type_refs.len();
+        let taken = |i: &str| self.seen.contains(i) || stubs.contains(i);
         if !taken(&id) {
             return Some(id);
         }
