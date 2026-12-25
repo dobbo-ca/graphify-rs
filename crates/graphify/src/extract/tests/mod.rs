@@ -64,6 +64,7 @@ mod python_alias_reexport;
 mod python_bare_samefile;
 mod python_block_imports;
 mod python_builtins_aliases;
+mod python_ctor_recv;
 mod python_family_conf;
 mod python_import_guided;
 mod python_imports;

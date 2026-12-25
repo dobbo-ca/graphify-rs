@@ -41,7 +41,9 @@ use super::jsworkspace::Workspaces;
 use super::kotlin::kt_upper;
 use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_own, kt_pick, kt_sigs};
 use super::nulllabel_resolve::resolve_null_labels;
-use super::python::{PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem};
+use super::python::{
+    PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem,
+};
 use super::ruby::{RbConsts, ruby_new_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV, RS_MODULE_RECV,
@@ -2261,6 +2263,30 @@ fn resolve_all(
                     }
                 }
                 let tgt = py.symbol(&r.file, &a.spec, &a.imported, &mut py_mod);
+                // #861 (upstream #6197): `from pkg import sub` in a function names a file, as at the
+                // module level. No import of the file has it, unless `imp_targets` does.
+                if tgt.is_empty() && a.in_func {
+                    let stem = a.spec.strip_suffix('.').unwrap_or(&a.spec);
+                    let sub = format!("{stem}.{}", a.imported);
+                    let f = resolve_py_module(&r.file, &sub, &corpus);
+                    let known = ids(&imp_targets, &r.file);
+                    if !f.is_empty()
+                        && f != r.file
+                        && !known.iter().any(|t| contains(t, &f))
+                        && seen.insert(f.clone())
+                    {
+                        py_syms.push(Edge {
+                            source: make_id(&[&r.file]).into(),
+                            target: make_id(&[&f]).into(),
+                            relation: Relation::IMPORTS_FROM,
+                            context: "submodule_import",
+                            confidence: Confidence::EXTRACTED,
+                            source_file: file_of(&r.file),
+                            source_location: a.loc,
+                            ..Edge::default()
+                        });
+                    }
+                }
                 if tgt.is_empty() || text(&id_file, &tgt) == r.file || seen.contains(&tgt) {
                     continue;
                 }
@@ -6012,12 +6038,17 @@ impl<'a> Binder<'a, '_> {
                 if local_recv {
                     c.recv.drain(..PY_LOCAL_RECV.len());
                 }
-                // D-236: a parameter a fixture may fill.
+                // D-236: a parameter a fixture may fill. #861: or a fresh instance.
                 let mut fixture = String::new();
-                if c.recv.starts_with(PY_FIXTURE_RECV) {
+                let made = c.recv.starts_with(PY_CTOR_RECV);
+                if made || c.recv.starts_with(PY_FIXTURE_RECV) {
                     c.recv.drain(..PY_FIXTURE_RECV.len());
                     local_recv = true;
-                    let class = self.py_fixture(r, &c.caller_id, &c.recv);
+                    let class = if made {
+                        self.py.class_of(r, &c.recv)
+                    } else {
+                        self.py_fixture(r, &c.caller_id, &c.recv)
+                    };
                     fixture = self_target(
                         &class,
                         &c.callee,
