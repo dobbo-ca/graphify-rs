@@ -1027,6 +1027,21 @@ pub fn is_document(name: &str) -> bool {
 /// (D-485).
 const TEXT_DOC_EXTS: &[&str] = &[".txt", ".rst", ".html", ".j2", ".jinja", ".jinja2", ".tpl"];
 
+/// Upstream `IMAGE_EXTENSIONS`, `OFFICE_EXTENSIONS` and `PAPER_EXTENSIONS`: also read only under
+/// `--semantic` (D-486).
+const MEDIA_DOC_EXTS: &[&str] = &[
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".docx", ".xlsx", ".pdf",
+];
+
+/// Upstream `_ASSET_DIR_MARKERS`: a PDF in an Xcode asset catalog is a vector icon, not a paper.
+const ASSET_DIR_MARKERS: &[&str] = &[
+    ".imageset",
+    ".xcassets",
+    ".appiconset",
+    ".colorset",
+    ".launchimage",
+];
+
 /// Upstream `_GENERIC_KEYWORD_PATTERNS` without their lookarounds (D-222: Go has only the
 /// first).
 static GENERIC_KEYWORD_PATTERNS: LazyLock<[Regexp; 3]> = LazyLock::new(|| {
@@ -1099,7 +1114,7 @@ pub struct WalkReport {
     /// Corpus Check; the `skipped` note stays Go's.
     pub unclassified: BTreeMap<String, i64>,
     pub theme: std::collections::BTreeSet<(String, String)>,
-    /// The [`TEXT_DOC_EXTS`] files among `unclassified`, outside `graphify-out/`: the notes
+    /// The [`TEXT_DOC_EXTS`] and [`MEDIA_DOC_EXTS`] files among `unclassified`, outside `graphify-out/`: the notes
     /// `--semantic` adds to the graph.
     pub docs: Vec<String>,
 }
@@ -1256,7 +1271,9 @@ pub(super) fn collect_files_report_in(
         }
         let ext = gostd::strings::to_lower(gostd::filepath::ext(&go_lossy(name)));
         if d.file_type.is_symlink()
-            && (DOCUMENT_EXTS.contains(&ext.as_str()) || TEXT_DOC_EXTS.contains(&ext.as_str()))
+            && [DOCUMENT_EXTS, TEXT_DOC_EXTS, MEDIA_DOC_EXTS]
+                .iter()
+                .any(|l| l.contains(&ext.as_str()))
             && link_target_refused(rel_b, &real_root, &ign)
         {
             // Pruned, so the shrink guard (D-122) lets its old nodes go.
@@ -1270,7 +1287,13 @@ pub(super) fn collect_files_report_in(
             // naming an interpreter that has an extractor.
             if !ext.is_empty() || shebang_ext_of_file(&env.io(path)).is_empty() {
                 rep.skipped += 1;
-                let text_doc = TEXT_DOC_EXTS.contains(&ext.as_str())
+                let asset_pdf = ext == ".pdf"
+                    && slash_rel
+                        .split('/')
+                        .any(|p| ASSET_DIR_MARKERS.iter().any(|m| p.ends_with(m)));
+                let semantic_doc = (TEXT_DOC_EXTS.contains(&ext.as_str())
+                    || MEDIA_DOC_EXTS.contains(&ext.as_str()))
+                    && !asset_pdf
                     && !slash_rel.starts_with("graphify-out/");
                 let key = if ext.is_empty() {
                     "(no extension)".to_string()
@@ -1285,7 +1308,7 @@ pub(super) fn collect_files_report_in(
                     *rep.unclassified
                         .entry(unclassified_suffix(&go_lossy(name)))
                         .or_insert(0) += 1;
-                    if text_doc {
+                    if semantic_doc {
                         if std::str::from_utf8(rel_b).is_err() {
                             rep.raw
                                 .insert(rel.clone(), PathBuf::from(OsStr::from_bytes(rel_b)));

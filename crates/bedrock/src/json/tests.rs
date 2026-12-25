@@ -268,3 +268,16 @@ fn parse_first_ignores_trailing() {
     );
     assert!(parse("{\"a\":1} trailing").is_err(), "parse stays strict");
 }
+
+// graphify-rs D-486: an image or a PDF goes as a base64 block before the note text.
+#[test]
+fn media_request_body_blocks() {
+    for (media_type, kind) in [("image/png", "image"), ("application/pdf", "document")] {
+        let got = crate::client::media_request_body("a \"b\"", media_type, b"hi!?");
+        parse(&got).expect("JSON");
+        let want = format!(
+            r#""content":[{{"source":{{"data":"aGkhPw==","media_type":"{media_type}","type":"base64"}},"type":"{kind}"}},{{"text":"Note path: a \"b\"\n\n","type":"text"}}]"#
+        );
+        assert!(got.contains(&want), "{got}");
+    }
+}

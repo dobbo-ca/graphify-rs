@@ -5,7 +5,10 @@ use std::collections::BTreeSet;
 
 use super::{FakeBackend, base_extraction, edge, node, notes};
 use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line, rel};
-use crate::semantic::{Backend, Cache, Config, MAX_NOTE_BYTES, Note, complete, enrich, replay};
+use crate::semantic::{
+    Backend, Cache, Config, Error, Fragments, MAX_NOTE_BYTES, Media, Note, complete, enrich, replay,
+};
+use crate::testutil::TempDir;
 
 #[test]
 fn test_enrich_is_additive() {
@@ -197,16 +200,19 @@ fn test_enrich_skips_sensitive_and_oversized_notes() {
             id: "secret".to_string(),
             file: "secrets/creds.md".to_string(),
             content: "token=abc".to_string(),
+            media: None,
         },
         Note {
             id: "huge".to_string(),
             file: "learnings/huge.md".to_string(),
             content: "x".repeat(MAX_NOTE_BYTES + 1),
+            media: None,
         },
         Note {
             id: "ok".to_string(),
             file: "learnings/ok.md".to_string(),
             content: "fine".to_string(),
+            media: None,
         },
     ];
     let cfg = Config { backend: Some(&be) };
@@ -337,6 +343,7 @@ fn test_enrich_continues_after_note_failure() {
             id: format!("f{i}"),
             file: format!("learnings/f{i}.md"),
             content: "x".to_string(),
+            media: None,
         })
         .collect();
     let base = base_extraction();
@@ -364,6 +371,7 @@ fn test_enrich_failed_note_is_retried_not_cached() {
             id: format!("f{i}"),
             file: format!("learnings/f{i}.md"),
             content: "x".to_string(),
+            media: None,
         })
         .collect();
     let (_, cache) = enrich(
@@ -519,6 +527,7 @@ fn test_salted_page_takes_the_cache_entry_of_its_plain_id() {
         id: id.to_string(),
         file: file.to_string(),
         content: "# py\n".to_string(),
+        media: None,
     };
     let base = base_extraction();
     let (_, cache) =
@@ -560,6 +569,7 @@ fn test_cache_entry_follows_its_file_when_an_id_changes_owner() {
         id: id.to_string(),
         file: file.to_string(),
         content: content.to_string(),
+        media: None,
     };
     let base = base_extraction();
     let (_, cache) = enrich(
@@ -604,6 +614,7 @@ fn test_cache_entry_follows_a_rename_that_keeps_the_id() {
         id: "foo".to_string(),
         file: file.to_string(),
         content: content.to_string(),
+        media: None,
     };
     let base = base_extraction();
     let (_, cache) =
@@ -612,4 +623,117 @@ fn test_cache_entry_follows_a_rename_that_keeps_the_id() {
     assert_eq!(used["foo"].file, "foo.md");
     let (_, used) = replay(base, &[note("foo.md", "other text")], &cache);
     assert!(used.is_empty());
+}
+
+// D-486: a media note is cached by the file's bytes, its `content` being empty.
+#[test]
+fn test_enrich_cache_follows_media_bytes() {
+    let root = TempDir::new();
+    let path = root.join("a.png");
+    std::fs::write(&path, b"one").expect("write");
+    let notes = [Note {
+        id: "a".to_string(),
+        file: "a.png".to_string(),
+        media: Some(Media {
+            media_type: "image/png",
+            path: path.clone(),
+        }),
+        ..Note::default()
+    }];
+    let be = FakeBackend::default();
+    let cfg = Config { backend: Some(&be) };
+    let (_, first) = enrich(&cfg, base_extraction(), &notes, Cache::new()).expect("Enrich");
+    let (_, second) = enrich(&cfg, base_extraction(), &notes, first).expect("Enrich");
+    assert_eq!(be.call_cnt(), 1);
+    std::fs::write(&path, b"two").expect("write");
+    enrich(&cfg, base_extraction(), &notes, second).expect("Enrich");
+    assert_eq!(be.call_cnt(), 2);
+}
+
+// #826 for media: the `content` is empty, so a rename is known by the file's bytes.
+#[test]
+fn test_renamed_media_is_known_by_its_bytes() {
+    let root = TempDir::new();
+    let note = |file: &str, bytes: &[u8]| {
+        let path = root.join(file);
+        std::fs::write(&path, bytes).expect("write");
+        [Note {
+            id: "a".to_string(),
+            file: file.to_string(),
+            media: Some(Media {
+                media_type: "image/png",
+                path,
+            }),
+            ..Note::default()
+        }]
+    };
+    let be = FakeBackend::with(|_n: &Note| (vec![node("concept_a", "A", "concept")], Vec::new()));
+    let cfg = Config { backend: Some(&be) };
+    let first = note("a.png", b"one");
+    let (_, cache) = enrich(&cfg, base_extraction(), &first, Cache::new()).expect("Enrich");
+    let (_, used) = replay(base_extraction(), &note("a.jpg", b"one"), &cache);
+    assert_eq!(used["a"].file, "a.jpg");
+    let (_, used) = replay(base_extraction(), &note("a.gif", b"two"), &cache);
+    assert!(used.is_empty());
+}
+
+// D-486: a media file the backend refuses is cached as empty, so it is not sent on every build.
+#[test]
+fn test_enrich_refused_media_is_not_sent_again() {
+    struct Refuse(std::cell::Cell<usize>);
+    impl Backend for Refuse {
+        fn name(&self) -> &str {
+            "refuse"
+        }
+        fn extract(&self, _: &Note) -> Result<Fragments, Error> {
+            self.0.set(self.0.get() + 1);
+            Err(Error::Refused("400".to_string()))
+        }
+    }
+    let t = TempDir::new();
+    let path = t.join("t.png");
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n").expect("write");
+    let ns = [Note {
+        id: "t".to_string(),
+        file: "t.png".to_string(),
+        media: Some(Media {
+            media_type: "image/png",
+            path,
+        }),
+        ..Note::default()
+    }];
+    let be = Refuse(std::cell::Cell::new(0));
+    let cfg = Config { backend: Some(&be) };
+    let (_, cache) = enrich(&cfg, base_extraction(), &ns, Cache::new()).expect("Enrich");
+    let (_, mut cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
+    assert_eq!(be.0.get(), 1);
+
+    // New bytes, refused again: once more, then not until they change.
+    std::fs::write(
+        &ns[0].media.as_ref().expect("media").path,
+        b"\x89PNG\r\n\x1a\n2",
+    )
+    .expect("write");
+    cache
+        .get_mut("t")
+        .expect("entry")
+        .nodes
+        .push(node("concept_old", "Old", "concept"));
+    for _ in 0..2 {
+        let out;
+        (out, cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
+        assert!(out.nodes.iter().any(|n| n.id == "concept_old"));
+        assert_eq!(be.0.get(), 2);
+    }
+    // And with no earlier extraction.
+    cache.get_mut("t").expect("entry").nodes.clear();
+    std::fs::write(
+        &ns[0].media.as_ref().expect("media").path,
+        b"\x89PNG\r\n\x1a\n3",
+    )
+    .expect("write");
+    for _ in 0..2 {
+        (_, cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
+        assert_eq!(be.0.get(), 3);
+    }
 }

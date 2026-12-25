@@ -4,7 +4,7 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::http::{Response, SendError, Transport, Url};
+use crate::http::{Response, SendError, Transport, Url, base64};
 use crate::json::{Kind, Value, parse_first, write_string};
 use crate::sha::{hex, sha256};
 use crate::time::{Utc, parse_rfc1123};
@@ -103,7 +103,24 @@ impl Client {
     ) -> Result<Option<String>, Error> {
         // bedrock.go:128-134: cut by bytes, possibly mid-rune; write_string encodes each bad byte.
         let content = note_content.as_bytes();
-        let body = request_body(note_file, &content[..content.len().min(MAX_NOTE_BYTES)]);
+        self.tool_input(&request_body(
+            note_file,
+            &content[..content.len().min(MAX_NOTE_BYTES)],
+        ))
+    }
+
+    /// As [`Client::record_concepts`], for an image or a PDF sent as a base64 content block.
+    /// graphify-go has no counterpart (graphify-rs D-486).
+    pub fn record_media_concepts(
+        &self,
+        note_file: &str,
+        media_type: &str,
+        data: &[u8],
+    ) -> Result<Option<String>, Error> {
+        self.tool_input(&media_request_body(note_file, media_type, data))
+    }
+
+    fn tool_input(&self, body: &str) -> Result<Option<String>, Error> {
         let (text, root) = self.post(body.as_bytes())?;
         let Some(Kind::Array(blocks)) = root.get("content").map(|v| &v.kind) else {
             return Ok(None);
@@ -290,8 +307,30 @@ impl Client {
 pub fn request_body(note_file: &str, note_content: &[u8]) -> String {
     let mut note = format!("Note path: {note_file}\n\n").into_bytes();
     note.extend_from_slice(note_content);
-    let mut out = String::from(r#"{"max_tokens":1024,"messages":[{"content":[{"text":"#);
-    write_string(&mut out, &note);
+    body("", &note)
+}
+
+/// [`request_body`] with the file before the note text: a `document` block for a PDF, else an
+/// `image` block.
+pub(crate) fn media_request_body(note_file: &str, media_type: &str, data: &[u8]) -> String {
+    let kind = if media_type == "application/pdf" {
+        "document"
+    } else {
+        "image"
+    };
+    let block = format!(
+        r#"{{"source":{{"data":"{}","media_type":"{media_type}","type":"base64"}},"type":"{kind}"}},"#,
+        base64(data)
+    );
+    body(&block, format!("Note path: {note_file}\n\n").as_bytes())
+}
+
+/// The request with `block` (empty, or one content block and its comma) before the note.
+fn body(block: &str, note: &[u8]) -> String {
+    let mut out = String::from(r#"{"max_tokens":1024,"messages":[{"content":["#);
+    out.push_str(block);
+    out.push_str(r#"{"text":"#);
+    write_string(&mut out, note);
     out.push_str(
         r#","type":"text"}],"role":"user"}],"model":"anthropic.claude-opus-4-8","system":[{"text":"#,
     );

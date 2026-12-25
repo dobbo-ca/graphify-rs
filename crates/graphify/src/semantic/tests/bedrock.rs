@@ -2,7 +2,7 @@
 //! output into graph fragments. `parse_concepts` is the pure core of that translation and is
 //! tested here without any network call.
 
-use crate::semantic::{CONCEPT_TYPE, Fragments, Note};
+use crate::semantic::{CONCEPT_TYPE, Error, Fragments, Note};
 
 use crate::semantic::bedrock::parse_concepts;
 
@@ -104,4 +104,44 @@ fn test_parse_concepts_builds_hyperedges_over_concept_ids() {
         String::from_utf8(got).expect("UTF-8"),
         r#"[{"confidence":"AMBIGUOUS","confidence_score":0.2,"id":"deploy_flow","label":"Deploy Flow","nodes":["concept_appconfig","concept_flux"],"relation":"form"}]"#
     );
+}
+
+#[test]
+fn test_only_a_media_400_or_413_that_names_the_file_is_a_refusal() {
+    let bad = r#"{"error":{"message":"messages.0.content.0.image.source.base64.data: invalid"}}"#;
+    let model = r#"{"error":{"message":"the model is not enabled in this region"}}"#;
+    for (media, status, body, refused) in [
+        (true, 400, bad, true),
+        (true, 400, "Could not process image", true),
+        (true, 413, "image exceeds 5 MB maximum", true),
+        (
+            true,
+            400,
+            "prompt is too long: 250000 tokens > 200000 maximum",
+            true,
+        ),
+        (true, 400, model, false),
+        (true, 400, "ServiceQuotaExceededException", false),
+        (
+            true,
+            413,
+            "<html>413 Request Entity Too Large</html>",
+            false,
+        ),
+        (true, 429, bad, false),
+        (false, 400, bad, false),
+    ] {
+        let e = ::bedrock::Error::Api(::bedrock::ApiError {
+            status,
+            url: String::new(),
+            request_id: None,
+            body: body.to_string(),
+        });
+        let got = crate::semantic::bedrock::invoke_error(media, &e);
+        assert_eq!(
+            matches!(got, Error::Refused(_)),
+            refused,
+            "{media} {status} {body}"
+        );
+    }
 }
