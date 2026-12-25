@@ -10422,6 +10422,9 @@ type CsKind<'a> = (&'a str, &'a str);
 /// The [`CsKind`] of each top-level C# type id, `None` when its declarations differ.
 type CsKinds<'a> = HashMap<&'a str, Option<CsKind<'a>>>;
 
+/// The id, arity and file of a top-level C# type.
+type CsDecl<'a> = (&'a str, &'a str, &'a str);
+
 /// What the C# files of the corpus declare.
 struct CsDecls<'a> {
     kinds: CsKinds<'a>,
@@ -10430,7 +10433,7 @@ struct CsDecls<'a> {
     /// #674: the files whose namespaces, types or aliases may not be those built (`E`)
     unsure: HashSet<&'a str>,
     /// #871: namespace, name -> the id, arity and file of each top-level type of a `.cs` file
-    types: HashMap<(&'a str, &'a str), Vec<(&'a str, &'a str, &'a str)>>,
+    types: HashMap<(&'a str, &'a str), Vec<CsDecl<'a>>>,
     /// #871: each namespace and each parent of one -> its node; a mere parent has none
     spaces: HashMap<&'a str, Option<&'a str>>,
 }
@@ -10505,7 +10508,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
             let arity = f.find_map(|f| f.strip_prefix(['`', '<'])).unwrap_or("");
             let at = types.entry((ns, *name)).or_default();
             // Two types of one file with one id are one node.
-            if at.last().is_none_or(|l: &(&str, &str, &str)| l.0 != id) {
+            if at.last().is_none_or(|l: &CsDecl| l.0 != id) {
                 at.push((id, arity, r.file.as_str()));
             }
         }
