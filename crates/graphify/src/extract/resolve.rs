@@ -3594,7 +3594,7 @@ struct RsCrates {
     glob_lists: HashMap<String, String>,
     /// [`RsCrates::listed`] by asker and list, and [`RsCrates::globbed`] by file: distinct names
     /// ask the same globs.
-    listed: Mutex<HashMap<(String, String), Arc<Vec<String>>>>,
+    listed: Mutex<HashMap<(String, String), RsFiles>>,
     globbed: Mutex<HashMap<String, Arc<RsGlobbed>>>,
     /// The files with a macro call among their items.
     macros: HashSet<String>,
@@ -3627,6 +3627,9 @@ struct RsUse {
     /// The module path of a name out of the crate.
     root: String,
 }
+
+/// The files that a list of globs brings names from.
+type RsFiles = Arc<Vec<String>>;
 
 /// What the globs at the top of a file bring names from.
 #[derive(Default)]
@@ -4934,7 +4937,7 @@ impl RsCrates {
 
     /// The files of the modules that `from` globs by the paths `list`, `|` between them; each file
     /// once. A glob of no file (an enum, an inline module) brings nothing from one.
-    fn listed(&self, from: &str, list: &str, corpus: &Corpus) -> Arc<Vec<String>> {
+    fn listed(&self, from: &str, list: &str, corpus: &Corpus) -> RsFiles {
         let key = (from.to_string(), list.to_string());
         let known = || self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(files) = known().get(&key) {

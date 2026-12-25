@@ -790,22 +790,18 @@ fn use_tree_names(
             let ups = segs.iter().filter(|s| **s == "super").count();
             !(segs.iter().all(|s| matches!(*s, "self" | "super")) && ups == depth)
         }
-        "scoped_use_list" => {
-            let pre = n
-                .child_by_field_name("path")
-                .map(|p| rs_head(join(prefix, &node_text(p, src))))
-                .unwrap_or_else(|| prefix.to_string());
-            (0..n.child_count())
-                .filter_map(|i| n.child(i))
-                .fold(false, |any, c| {
-                    use_tree_names(c, &pre, depth, src, out) || any
-                })
+        kind => {
+            let pre = (kind == "scoped_use_list")
+                .then(|| n.child_by_field_name("path"))
+                .flatten()
+                .map(|p| rs_head(join(prefix, &node_text(p, src))));
+            let prefix = pre.as_deref().unwrap_or(prefix);
+            let mut glob = false;
+            for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+                glob |= use_tree_names(c, prefix, depth, src, out);
+            }
+            glob
         }
-        _ => (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .fold(false, |any, c| {
-                use_tree_names(c, prefix, depth, src, out) || any
-            }),
     }
 }
 
