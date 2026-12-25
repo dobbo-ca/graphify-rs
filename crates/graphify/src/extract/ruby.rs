@@ -740,7 +740,8 @@ impl RbConsts {
 /// D-266: `Repo.new` in a method or function is a call of the class `Repo` (upstream
 /// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
 /// one (`::Repo` is it). None or several bind nothing, nor does one in a namespace that does not
-/// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`.
+/// enclose the caller: a bare `File` is Ruby's own, not `Rack::File`, but inside `Rack`. In
+/// `class Rack::Request` only that class encloses it, not `Rack` (`Module.nesting`, #928).
 /// #928: `App::Utils.clean` is likewise a call of the class or module method `clean` of the one
 /// path found; a method that only an instance has gives no edge.
 pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
@@ -780,17 +781,26 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             .iter()
             .map(|n| (n.id.as_str(), n.label.as_str()))
             .collect();
+        // class or module, method -> the one around it; "" when bodies of it are in two.
+        let mut outer: HashMap<&str, &str> = HashMap::new();
+        for e in
+            (r.edges.iter()).filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
+        {
+            let at = outer.entry(&e.target).or_insert(&e.source);
+            if *at != e.source.as_str() {
+                *at = "";
+            }
+        }
         for c in &r.calls {
             let c = r.call(c);
             let name = c.recv.strip_prefix("::").unwrap_or(&c.recv);
             // A call in a class body has no function to come from.
-            let Some(caller) = labels
+            let in_def = labels
                 .get(c.caller_id.as_str())
-                .and_then(|l| l.strip_suffix("()"))
-                .filter(|_| is_const(name))
-            else {
+                .is_some_and(|l| l.ends_with("()"));
+            if !in_def || !is_const(name) {
                 continue;
-            };
+            }
             let last = name.rsplit("::").next().unwrap_or_default();
             let hits = classes.get(last).into_iter().flatten().filter(|(p, _)| {
                 p.strip_suffix(name)
@@ -817,8 +827,10 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
                 continue;
             }
             let ns = path.strip_suffix(name).unwrap_or_default();
-            let scope = caller.rsplit_once('.').map_or("", |(s, _)| s);
-            if !format!("{scope}::").starts_with(ns) {
+            let mut nesting = std::iter::successors(outer.get(c.caller_id.as_str()), |t| {
+                outer.get(**t).filter(|o| *o != *t)
+            });
+            if !ns.is_empty() && !nesting.any(|t| labels.get(t).copied() == ns.strip_suffix("::")) {
                 continue;
             }
             out.push(Edge {

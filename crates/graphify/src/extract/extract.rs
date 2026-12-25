@@ -35,14 +35,15 @@ pub struct Def {
     /// name alone reaches it. Kotlin (D-394): a type nested in a type, and its methods.
     pub nested: bool,
     /// A Rust free function inside inline `mod`s: their names joined by `::` (`b::c`).
-    /// A PHP type (#869): its namespace.
+    /// A PHP type (#869) or function (#927): its namespace.
     pub mods: Text,
     /// D-200: a SystemVerilog method or task whose label has no `()`; a bare markdown span
-    /// still needs evidence to bind it.
+    /// still needs evidence to bind it. Or a PHP function, whose node a type can share (#927).
     pub func: bool,
     /// D-373 (#321): the class every `return` of a JS/TS function makes with `new`.
     pub returns: Text,
     /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
+    /// Or a PHP function or type declared under a condition or in a function (#927).
     pub inner: bool,
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
     /// reached without an instance. Or a `static` member of a JS or TS class (#862).

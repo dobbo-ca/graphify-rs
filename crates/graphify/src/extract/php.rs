@@ -114,12 +114,12 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
         match c.kind() {
             // D-198: upstream's generic walk reaches what tree-sitter left in an `ERROR` node (a
             // truncated or mutated file). A method there has no type, so it is a function.
-            "function_definition" | "method_declaration" => php_func(b, cx, c, src),
+            "function_definition" | "method_declaration" => php_func(b, cx, c, false, src),
             "ERROR" => stack.push((c, 0)),
             "class_declaration"
             | "interface_declaration"
             | "trait_declaration"
-            | "enum_declaration" => php_type(b, cx, c, src),
+            | "enum_declaration" => php_type(b, cx, c, false, src),
             "namespace_use_declaration" => {
                 cx.import(&node_text(c, src));
                 php_use(b, c, src);
@@ -136,14 +136,18 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     }
 }
 
-/// Go `phpFunc`.
-fn php_func(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
+/// Go `phpFunc`. `cond`: see `Def::inner`.
+fn php_func(b: &mut Builder, cx: &mut Cx, n: Node<'_>, cond: bool, src: &[u8]) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
     }
     let id = b.id(&[&name]);
     b.def(&id, &name, &format!("{name}()"), line(n));
+    if let Some(d) = b.res.defs.last_mut() {
+        d.mods = cx.ns.as_str().into();
+        (d.func, d.inner) = (true, cond);
+    }
     php_signature(b, cx, &id, "", n, src);
     let body = n.child_by_field_name("body");
     php_calls(b, cx, body, &id, None, src);
@@ -151,8 +155,8 @@ fn php_func(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
 }
 
 /// Go `phpType`: records a class/interface/trait/enum and the methods in its body, scoping each
-/// method under the type's name.
-fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
+/// method under the type's name. `cond`: see `Def::inner`.
+fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, cond: bool, src: &[u8]) {
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
@@ -161,6 +165,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
     b.def(&type_id, &name, &name, line(n));
     if let Some(d) = b.res.defs.last_mut() {
         d.mods = cx.ns.as_str().into();
+        d.inner = cond;
     }
     php_bases(b, cx, &type_id, n, src);
 
@@ -277,11 +282,11 @@ fn php_closures(
     walk_kinds(n, mask, |c| {
         match c.kind() {
             "function_definition" => {
-                php_func(b, cx, c, src);
+                php_func(b, cx, c, true, src);
                 return false;
             }
             k if PHP_TYPES.contains(&k) => {
-                php_type(b, cx, c, src);
+                php_type(b, cx, c, true, src);
                 return false;
             }
             _ => {}

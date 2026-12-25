@@ -558,6 +558,9 @@ fn resolve_all(
     if let Some(fixed) = java_without_later(results, &jlater) {
         return resolve_all(&fixed, files, workers);
     }
+    if let Some(fixed) = php_without_stubs(results) {
+        return resolve_all(&fixed, files, workers);
+    }
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
@@ -617,6 +620,14 @@ fn resolve_all(
                 let ms = ms.entry(name.into()).or_default();
                 if !contains(ms, &e.target) && !jlater.contains(e.target.as_str()) {
                     ms.push(e.target);
+                }
+                // #927: a class that `php_without_stubs` left without defs keeps its `$this->m()`.
+                if langfamily::of(&r.file) == "php" {
+                    let ms = methods.entry(e.source).or_default();
+                    let ms = ms.entry(name.into()).or_default();
+                    if !contains(ms, &e.target) {
+                        ms.push(e.target);
+                    }
                 }
             }
         }
@@ -9436,19 +9447,70 @@ type PhpTypes = HashMap<String, Vec<(Text, Text)>>;
 fn php_types(results: &[Cow<'_, Result>]) -> PhpTypes {
     let mut out = PhpTypes::new();
     for r in (results.iter()).filter(|r| langfamily::of(&r.file) == "php") {
-        // The label of a function is `f()`, of a method `T.m()`.
+        // The label of a method is `T.m()`. A function declared above a type of its name gives
+        // the node of both its label, `f()`.
         let types: HashSet<(&str, &str)> = (r.nodes.iter())
-            .map(|n| (n.id.as_str(), n.label.as_str()))
+            .map(|n| (n.id.as_str(), n.label.trim_end_matches("()")))
             .collect();
-        for d in (r.defs.iter()).filter(|d| types.contains(&(d.id.as_str(), d.name.as_str()))) {
-            let full = to_lower(&format!("{}\\{}", d.mods, d.name));
-            let at = out.entry(full.trim_start_matches('\\').into()).or_default();
+        let is_type = |d: &&Def| !d.func && types.contains(&(d.id.as_str(), d.name.as_str()));
+        for d in r.defs.iter().filter(is_type) {
+            let at = out.entry(php_full_name(d)).or_default();
             if !at.contains(&(d.id, d.file)) {
                 at.push((d.id, d.file));
             }
         }
     }
     out
+}
+
+/// The lower-case full name of a PHP type or function.
+fn php_full_name(d: &Def) -> String {
+    let full = to_lower(&format!("{}\\{}", d.mods, d.name));
+    full.trim_start_matches('\\').to_string()
+}
+
+/// #927: `results` without the defs of each PHP type (its methods too) and function that is
+/// declared only under a condition (`if (!class_exists('A')) { class A {} }`) while another file
+/// declares one of that full name outright: that one is meant. `None` when there is none.
+fn php_without_stubs<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<Cow<'a, Result>>> {
+    let php = || results.iter().filter(|r| langfamily::of(&r.file) == "php");
+    if !php().any(|r| r.defs.iter().any(|d| d.inner)) {
+        return None;
+    }
+    // A method has no namespace: `T.m()` is no type or function `m`.
+    let (mut real, mut real_ids) = (HashSet::new(), HashSet::new());
+    for r in php() {
+        let members: HashSet<Text> = (r.edges.iter())
+            .filter(|e| e.relation == Relation::METHOD)
+            .map(|e| e.target)
+            .collect();
+        for d in (r.defs.iter()).filter(|d| !d.inner && !members.contains(&d.id)) {
+            real.insert((d.func, php_full_name(d)));
+            real_ids.insert(d.id);
+        }
+    }
+    let mut stubs: HashSet<Text> = php()
+        .flat_map(|r| &r.defs)
+        .filter(|d| d.inner && !real_ids.contains(&d.id))
+        .filter(|d| real.contains(&(d.func, php_full_name(d))))
+        .map(|d| d.id)
+        .collect();
+    if stubs.is_empty() {
+        return None;
+    }
+    let methods: Vec<Text> = php()
+        .flat_map(|r| &r.edges)
+        .filter(|e| e.relation == Relation::METHOD && stubs.contains(&e.source))
+        .map(|e| e.target)
+        .collect();
+    stubs.extend(methods);
+    let mut out = results.to_vec();
+    for r in &mut out {
+        if r.defs.iter().any(|d| stubs.contains(&d.id)) {
+            r.to_mut().defs.retain(|d| !stubs.contains(&d.id));
+        }
+    }
+    Some(out)
 }
 
 /// #927: the types of the full name `name`, a leading `\\` aside; those of `file` when it has one.

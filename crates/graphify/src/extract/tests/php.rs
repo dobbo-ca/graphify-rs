@@ -2921,3 +2921,113 @@ fn test_trait_and_static_methods_are_looked_up_the_chain_927() {
     }
     assert!(edges_from(&ext, "S.b()", "calls").is_empty());
 }
+
+/// The edges of one relation, each end as
+/// `file:label`.
+fn bound(ext: &Extraction, relation: &str) -> BTreeSet<(String, String)> {
+    let at = |id: &str| {
+        let n = node_by_id(ext, id).unwrap();
+        format!("{}:{}", n.source_file, n.label)
+    };
+    let edges = ext.edges.iter().filter(|e| e.relation.as_str() == relation);
+    edges.map(|e| (at(&e.source), at(&e.target))).collect()
+}
+
+fn named<const N: usize>(want: [(&str, &str); N]) -> BTreeSet<(String, String)> {
+    want.map(|(a, b)| (a.to_string(), b.to_string())).into()
+}
+
+// #927: a class or function declared outright is meant, not its guarded stand-in elsewhere.
+#[test]
+fn test_a_guarded_declaration_is_no_rival_927() {
+    let ext = run(&[
+        (
+            "real.php",
+            "<?php\nclass Money { public function add($x) {} public static function of() {} }\n",
+        ),
+        (
+            "stub.php",
+            "<?php\nif (!class_exists('Money')) { class Money { public function add($x) { $this->low(); } public static function of() {} private function low() {} } }\nif (!function_exists('dd')) { function dd($x) {} }\n",
+        ),
+        ("d2.php", "<?php\nfunction dd($x) {}\n"),
+        (
+            "user.php",
+            "<?php\nclass S { function t(Money $m) { $m->add(1); Money::of(); dd(1); } }\nclass S2 extends Money {}\n",
+        ),
+    ]);
+    let want = named([
+        ("stub.php:Money.add()", "stub.php:Money.low()"),
+        ("user.php:S.t()", "d2.php:dd()"),
+        ("user.php:S.t()", "real.php:Money.add()"),
+        ("user.php:S.t()", "real.php:Money.of()"),
+    ]);
+    assert_eq!(bound(&ext, "calls"), want);
+    let want = named([("user.php:S.t()", "real.php:Money")]);
+    assert_eq!(bound(&ext, "references"), want);
+    let want = named([("user.php:S2", "real.php:Money")]);
+    assert_eq!(bound(&ext, "inherits"), want);
+
+    let ext = run(&[
+        (
+            "src/Session.php",
+            "<?php\nnamespace App;\nclass Session { public function get($k) {} public static function open() {} }\n",
+        ),
+        (
+            "src/Kernel.php",
+            "<?php\nnamespace App;\nclass Kernel extends Session { public function run(Session $s) { $s->get(1); } }\n",
+        ),
+        (
+            "tests/bootstrap.php",
+            "<?php\nnamespace App;\nif (!class_exists(Session::class)) { class Session { public function get($k) {} } }\n",
+        ),
+    ]);
+    let want = named([(
+        "src/Kernel.php:Kernel.run()",
+        "src/Session.php:Session.get()",
+    )]);
+    assert_eq!(bound(&ext, "calls"), want);
+}
+
+// #927: a guarded declaration still answers when no other file has one of its full name.
+#[test]
+fn test_a_lone_guarded_declaration_binds_927() {
+    let ext = run(&[
+        (
+            "a.php",
+            "<?php\nnamespace A;\nif (!class_exists('A\\M')) { class M { public function go() {} } }\n",
+        ),
+        (
+            "b.php",
+            "<?php\nnamespace B;\nclass M { public function go() {} }\n",
+        ),
+        (
+            "u.php",
+            "<?php\nuse A\\M;\nfunction f(M $m) { $m->go(); }\n",
+        ),
+    ]);
+    let want = named([("u.php:f()", "a.php:M.go()")]);
+    assert_eq!(bound(&ext, "calls"), want);
+}
+
+// #927: a function above a class of its name shares its node and does not hide the class.
+#[test]
+fn test_a_function_does_not_hide_the_class_of_its_name_927() {
+    let ext = run(&[
+        (
+            "lib.php",
+            "<?php\nnamespace App;\nfunction Money($x) { return new Money($x); }\nclass Money { public static function of($x) {} public function add($y) {} }\n",
+        ),
+        (
+            "use.php",
+            "<?php\nnamespace App\\Http;\nuse App\\Money;\nclass C extends Money { private Money $m; public function a(Money $p) { $p->add(2); $this->m->add(1); } }\n",
+        ),
+    ]);
+    let calls = bound(&ext, "calls");
+    let want = (
+        "use.php:C.a()".to_string(),
+        "lib.php:Money.add()".to_string(),
+    );
+    assert!(calls.contains(&want), "{calls:?}");
+    let want = named([("use.php:C", "lib.php:Money()")]);
+    assert_eq!(bound(&ext, "inherits"), want);
+}

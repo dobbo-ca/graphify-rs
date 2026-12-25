@@ -1188,3 +1188,23 @@ fn test_a_namespaced_constant_call_binds_its_method_928() {
             .all(|e| e.confidence == Confidence::EXTRACTED)
     );
 }
+
+// #928: `class Shop::Cart` is not inside `Shop`: a bare constant there is no `Shop::X`.
+#[test]
+fn test_a_compact_class_is_not_in_its_namespace_928() {
+    let lib = (
+        "json.rb",
+        "module Shop\n  module JSON\n    def self.parse(s); s; end\n  end\n  class File\n    def self.read(p); p; end\n  end\nend\n",
+    );
+    let body = "def load(s); JSON.parse(s); end\n  def body(p); File.read(p); File.new(p); end\n";
+    let ext = run(&[
+        lib,
+        ("user.rb", &format!("class Shop::Cart\n  {body}end\n")),
+    ]);
+    let calls = pairs(&ext, "calls");
+    assert!(calls.is_empty(), "{calls:?}");
+    let nested = format!("module Shop\n  class Cart\n  {body}  end\nend\n");
+    let ext = run(&[lib, ("user.rb", &nested)]);
+    let calls = pairs(&ext, "calls");
+    assert_eq!(calls.len(), 3, "{calls:?}");
+}
