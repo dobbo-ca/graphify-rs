@@ -85,18 +85,41 @@ pub struct Edge {
     pub source_location: Loc,
     pub weight: f64,
     pub confidence_score: f64,
-    /// D-424: upstream's `context` of a `references` edge; see [`context_of`].
+    /// D-424: upstream's `context`, where the extraction knows it; see [`context_of`].
     pub context: &'static str,
 }
 
 /// The `context` values [`Edge`] holds; any other text is no context.
 pub fn context_of(s: &str) -> &'static str {
     [
+        "argument",
+        "attribute",
+        "binding_command",
+        "binding_converter",
+        "binding_path",
+        "collection",
+        "command",
+        "communitytoolkit_observable_property",
+        "communitytoolkit_relay_command",
         "decorator",
+        "dependency",
+        "event",
+        "event impl",
+        "export",
         "field",
+        "form class",
         "generic_arg",
+        "macro_argument_call",
+        "package",
         "parameter_type",
+        "property_read",
+        "re-export",
         "return_type",
+        "script_invocation",
+        "type",
+        "type_constraint",
+        "view_model",
+        "x_class",
     ]
     .into_iter()
     .find(|c| *c == s)

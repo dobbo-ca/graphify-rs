@@ -481,7 +481,11 @@ impl Builder {
                         if e.named_child_count() > 1
                             || e.named_child(0).is_some_and(|c| c.kind() == "negated_type")
                         {
+                            let before = self.res.type_refs.len();
                             self.go_refs(&id, Some(e), &skip, src, line(e), pkgs);
+                            for r in &mut self.res.type_refs[before..] {
+                                r.context = "type_constraint".into();
+                            }
                         } else {
                             self.go_embed(&id, e.named_child(0), &skip, src, line(e), pkgs);
                             self.go_type_args(&id, e, &skip, src, pkgs);

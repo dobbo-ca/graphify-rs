@@ -164,6 +164,11 @@ pub(crate) fn extract_form(rel: &str, src: &[u8], binary: bool, lfm: bool) -> Re
                 confidence: Confidence::EXTRACTED,
                 source_file: src_file,
                 source_location: loc,
+                context: if relation == Relation::REFERENCES {
+                    "event"
+                } else {
+                    ""
+                },
                 ..Edge::default()
             });
         }

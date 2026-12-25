@@ -349,6 +349,7 @@ fn bash_command(
                 weight: 1.0,
                 source_file: b.src,
                 source_location: line(n),
+                context: "script_invocation",
                 ..Edge::default()
             });
         }

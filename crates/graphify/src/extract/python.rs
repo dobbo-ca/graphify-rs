@@ -1310,6 +1310,9 @@ impl<'t> Py<'t> {
                 let before = self.b.res.type_refs.len();
                 self.b.ref_(id, &name, "references", true, line(d));
                 self.py_qual(before, attr, src);
+                if let Some(t) = self.b.res.type_refs.get_mut(before) {
+                    t.context = "decorator".into();
+                }
             }
         }
     }

@@ -362,6 +362,9 @@ fn append_edge(b: &mut Vec<u8>, e: &Edge) -> std::result::Result<(), JsonError> 
         b.extend_from_slice(br#","confidence_score":"#);
         append_json_float(b, e.confidence_score)?;
     }
+    if !e.context.is_empty() {
+        fields(b, &[(r#","context":"#, e.context)]);
+    }
     b.push(b'}');
     Ok(())
 }

@@ -275,6 +275,9 @@ impl<'t> Julia<'_, 't> {
                         let t = self.text(ids[ids.len() - 1]);
                         if !params.contains(&t) {
                             self.type_ref(&id, &t, "references", line(c));
+                            if let Some(r) = self.b.res.type_refs.last_mut() {
+                                r.context = "field".into();
+                            }
                         }
                     }
                 }

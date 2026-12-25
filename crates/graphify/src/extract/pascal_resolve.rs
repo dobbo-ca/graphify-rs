@@ -511,11 +511,12 @@ pub(crate) fn resolve_pascal(
                     }
                 }
             }
-            let mut emit = |src: &str, tgt: &str, n: &Node| {
+            let mut emit = |src: &str, tgt: &str, n: &Node, context: &'static str| {
                 if src != tgt && pairs.insert((src.to_string(), tgt.to_string())) {
                     forms.push(Edge {
                         confidence: Confidence::INFERRED,
                         confidence_score: 0.85,
+                        context,
                         ..edge(
                             src,
                             tgt,
@@ -533,7 +534,7 @@ pub(crate) fn resolve_pascal(
                 };
                 if c.len() == 1 {
                     matched.push(c[0]);
-                    emit(&n.id, c[0], n);
+                    emit(&n.id, c[0], n, "form class");
                 }
             }
             if matched.is_empty() {
@@ -555,7 +556,7 @@ pub(crate) fn resolve_pascal(
                     }
                 }
                 if let [t] = targets[..] {
-                    emit(&n.id, t, n);
+                    emit(&n.id, t, n, "event impl");
                 }
             }
         }

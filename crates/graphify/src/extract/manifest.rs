@@ -132,6 +132,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                 weight: 1.0,
                 source_file: file_of(&m.rel),
                 source_location: line(1),
+                context: "dependency",
                 ..Edge::default()
             });
         }

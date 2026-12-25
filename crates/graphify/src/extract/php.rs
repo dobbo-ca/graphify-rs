@@ -613,8 +613,13 @@ fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node
             };
             match p.kind() {
                 "simple_parameter" | "variadic_parameter" => {}
+                // a promoted parameter is a field of the class (upstream `context`)
                 "property_promotion_parameter" => {
-                    php_type_refs(b, owner_id, p.child_by_field_name("type"), src)
+                    let before = b.res.type_refs.len();
+                    php_type_refs(b, owner_id, p.child_by_field_name("type"), src);
+                    for r in &mut b.res.type_refs[before..] {
+                        r.context = "field".into();
+                    }
                 }
                 _ => continue,
             }

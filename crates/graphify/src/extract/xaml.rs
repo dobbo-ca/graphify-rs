@@ -14,7 +14,9 @@ use gostd::strings::trim_space;
 use super::extract::Result;
 use super::xmlproj::{El, parse_xml, py_splitlines};
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line, rel as model_rel};
+use crate::model::{
+    Confidence, Edge, Loc, Node, Relation, context_of, file_of, line, rel as model_rel,
+};
 
 /// Upstream `_XAML_NON_EVENT_ATTRS`.
 const NON_EVENT_ATTRS: &[&str] = &[
@@ -463,6 +465,7 @@ impl Xaml<'_> {
             source_file: file_of(self.rel),
             source_location: at,
             weight: 1.0,
+            context: context_of(ctx),
             ..Edge::default()
         });
     }
@@ -471,7 +474,11 @@ impl Xaml<'_> {
     fn existing_edge(&mut self, e: &Edge, ctx: &'static str) {
         let key = (e.source.to_string(), e.target.to_string(), e.relation, ctx);
         if self.seen_edges.insert(key) {
-            self.res.edges.push(e.clone());
+            let mut e = e.clone();
+            if !ctx.is_empty() {
+                e.context = context_of(ctx);
+            }
+            self.res.edges.push(e);
         }
     }
 }

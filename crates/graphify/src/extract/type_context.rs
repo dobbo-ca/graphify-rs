@@ -20,25 +20,30 @@ thread_local! {
 
 /// What `note` asks of the name of a node kind, one bit for each question.
 mod is {
-    pub const SEEN: u16 = 1;
+    pub const SEEN: u32 = 1;
     /// A body: the outer position ends here.
-    pub const BODY: u16 = 1 << 1;
-    pub const TYPE_ARGUMENTS: u16 = 1 << 2;
-    pub const TYPE_PARAMETER: u16 = 1 << 3;
-    pub const GENERIC_TYPE: u16 = 1 << 4;
-    pub const COMPONENTS: u16 = 1 << 5;
-    pub const PARAMETER_LIST: u16 = 1 << 6;
-    pub const TYPE_DECLARATION: u16 = 1 << 7;
-    pub const PARAMETER: u16 = 1 << 8;
-    pub const FIELD: u16 = 1 << 9;
-    pub const FUNCTION_TYPE: u16 = 1 << 10;
-    pub const FUNCTION: u16 = 1 << 11;
-    pub const CONSTRUCTOR: u16 = 1 << 12;
-    pub const FUNCTION_DECLARATION: u16 = 1 << 13;
-    pub const NAME: u16 = 1 << 14;
+    pub const BODY: u32 = 1 << 1;
+    pub const TYPE_ARGUMENTS: u32 = 1 << 2;
+    pub const TYPE_PARAMETER: u32 = 1 << 3;
+    pub const GENERIC_TYPE: u32 = 1 << 4;
+    pub const COMPONENTS: u32 = 1 << 5;
+    pub const PARAMETER_LIST: u32 = 1 << 6;
+    pub const TYPE_DECLARATION: u32 = 1 << 7;
+    pub const PARAMETER: u32 = 1 << 8;
+    pub const FIELD: u32 = 1 << 9;
+    pub const FUNCTION_TYPE: u32 = 1 << 10;
+    pub const FUNCTION: u32 = 1 << 11;
+    pub const CONSTRUCTOR: u32 = 1 << 12;
+    pub const FUNCTION_DECLARATION: u32 = 1 << 13;
+    pub const NAME: u32 = 1 << 14;
+    pub const ANNOTATION: u32 = 1 << 15;
+    pub const ATTRIBUTE: u32 = 1 << 16;
+    pub const ATTRIBUTE_LIST: u32 = 1 << 17;
+    pub const ENUM_ENTRY: u32 = 1 << 18;
+    pub const TYPE_ALIAS: u32 = 1 << 19;
 }
 
-fn classify(kind: &str) -> u16 {
+fn classify(kind: &str) -> u32 {
     let has = |s: &str| kind.contains(s);
     [
         (
@@ -46,7 +51,7 @@ fn classify(kind: &str) -> u16 {
             matches!(
                 kind,
                 "block" | "body" | "compound_statement" | "statement_block" | "class_body"
-            ) || kind.ends_with("declaration_list"),
+            ) || kind.ends_with("declaration_list") && kind != "ordered_field_declaration_list",
         ),
         (
             is::TYPE_ARGUMENTS,
@@ -72,8 +77,25 @@ fn classify(kind: &str) -> u16 {
         (is::PARAMETER, has("parameter") && !has("type_parameter")),
         (
             is::FIELD,
-            has("field_declaration") || has("field_definition") || has("property"),
+            has("field_declaration")
+                || has("field_definition")
+                || has("property")
+                // Rust `const` and `static`, Scala `val` and `var`
+                || matches!(
+                    kind,
+                    "const_item" | "static_item" | "val_definition" | "var_definition"
+                ),
         ),
+        // Java and Kotlin; `attribute` is C#'s, under an `attribute_list`
+        (
+            is::ANNOTATION,
+            matches!(kind, "annotation" | "marker_annotation"),
+        ),
+        (is::ATTRIBUTE, kind == "attribute"),
+        (is::ATTRIBUTE_LIST, kind == "attribute_list"),
+        // Swift: the types of an enum case
+        (is::ENUM_ENTRY, kind == "enum_entry"),
+        (is::TYPE_ALIAS, kind == "type_definition"),
         (is::FUNCTION_TYPE, kind.ends_with("function_type")),
         (is::FUNCTION, has("function") || has("method")),
         (is::CONSTRUCTOR, has("constructor")),
@@ -89,7 +111,7 @@ fn classify(kind: &str) -> u16 {
 struct Open {
     end: u32,
     ctx: &'static str,
-    kind: u16,
+    kind: u32,
     /// Inside a function type of a typed position: the outer position names every type.
     frozen: bool,
     /// The line of the function whose signature this is in: the line its references carry.
@@ -106,7 +128,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     // The byte ranges that hold a function's return type.
     let mut returns: Vec<(u32, u32)> = Vec::new();
     // `classify` by symbol: a tree has many nodes of few kinds.
-    let mut kinds = [0u16; 1024];
+    let mut kinds = [0u32; 1024];
     root.preorder(|n| {
         while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
             stack.pop();
@@ -132,6 +154,10 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             || (kind & is::TYPE_PARAMETER != 0 && parent & is::GENERIC_TYPE != 0)
         {
             ctx = "generic_arg";
+        } else if kind & is::ANNOTATION != 0
+            || kind & is::ATTRIBUTE != 0 && parent & is::ATTRIBUTE_LIST != 0
+        {
+            ctx = "attribute";
         } else if frozen {
         } else if kind & is::COMPONENTS != 0
             || kind & is::PARAMETER_LIST != 0 && parent & is::TYPE_DECLARATION != 0
@@ -142,6 +168,14 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         } else if matches!(ctx, "" | "field") && kind & is::PARAMETER != 0 {
             ctx = "parameter_type";
         } else if ctx.is_empty() && kind & is::FIELD != 0 {
+            ctx = "field";
+        } else if ctx.is_empty() && kind & is::ENUM_ENTRY != 0 {
+            ctx = "type";
+        } else if ctx.is_empty()
+            && kind & is::TYPE_ALIAS != 0
+            // Scala's `type A = B` is a `field`; a C typedef has a `declarator`
+            && n.child_by_field_name("declarator").is_none()
+        {
             ctx = "field";
         }
         if !ctx.is_empty() && kind & is::FUNCTION_TYPE != 0 {
