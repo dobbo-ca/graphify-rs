@@ -496,14 +496,20 @@ fn a_class_inherits_no_interface_method() {
     assert_eq!(cs_call_edges(&[("A.cs", explicit), ("P.cs", page)]), NONE);
 }
 
-/// The climb through the enclosing types, and the walk of the bases, stop at 64 (they
-/// took 23 s and 14 s in a debug build).
+/// The climb through the enclosing types, and the walk of the bases, stop at 64 (they took 23 s
+/// and 14 s in a debug build), and a call from a deeper type makes no climb (64 steps of ids that
+/// grow with the depth).
 #[test]
 fn a_bare_call_in_deep_types_stays_fast() {
     kinds::register_kinds();
     let calls = |n: usize| (0..n).map(|i| format!("g{i}(); ")).collect::<String>();
     let nest: String = (0..1000).map(|i| format!("class N{i} {{ ")).collect();
-    let deep = format!("{nest}void F() {{ {} }}{}\n", calls(500), " }".repeat(1000));
+    let deep = |calls: &str| format!("{nest}void F() {{ {calls} }}{}\n", " }".repeat(1000));
+    // No type declares the `g`s of the first call, `Z` those of the others.
+    let names = |n: usize| {
+        let decls: String = (0..n).map(|i| format!("void g{i}() {{ }} ")).collect();
+        format!("class Z {{ {decls}}}\n")
+    };
     let bases: String = (1..1500)
         .map(|i| format!("class C{i} : C{} {{ }}\n", i - 1))
         .collect();
@@ -519,6 +525,10 @@ fn a_bare_call_in_deep_types_stays_fast() {
         let thread = std::thread::Builder::new().stack_size(256 << 20);
         thread.spawn(run).expect("a thread").join().expect("a time")
     };
-    let times = [time(deep), time(format!("class C0 {{ }}\n{bases}{last}"))];
+    let times = [
+        time(deep(&calls(5000))),
+        time(format!("{}{}", names(5000), deep(&calls(5000)))),
+        time(format!("class C0 {{ }}\n{bases}{}{last}", names(5000))),
+    ];
     assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
 }

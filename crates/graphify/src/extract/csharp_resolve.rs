@@ -109,6 +109,10 @@ pub(crate) struct CsIndex<'a> {
     interfaces: HashSet<String>,
     /// D-392: the ids two types of one file share (two namespaces, `Inner` and `Inner<T>`)
     shared: HashSet<String>,
+    /// D-392: cs_key of every member name some type declares
+    members: HashSet<String>,
+    /// D-392: the types with 64 or more types around them
+    deep: HashSet<String>,
     /// #364: type id\0method name -> (type parameters, return type) of each declaration
     returns: HashMap<String, Vec<(usize, String)>>,
     /// D-127: type id -> its instance constructors, as (id, fewest, most)
@@ -178,6 +182,8 @@ pub(crate) fn new_cs_index<'a>(
         unsure,
         interfaces: HashSet::new(),
         shared: HashSet::new(),
+        members: HashSet::new(),
+        deep: HashSet::new(),
         ctors: HashMap::new(),
         returns: HashMap::new(),
         foreign: OnceLock::new(),
@@ -340,6 +346,8 @@ pub(crate) fn new_cs_index<'a>(
                 *decls.entry(id.to_string()).or_default() += 1;
             }
         }
+        // Nested type id -> how many types are around it; an outer type comes first.
+        let mut depth: HashMap<&str, usize> = HashMap::new();
         // #493: nested types and their methods, for a path that walks into them.
         for e in &r.cs_nested {
             match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
@@ -347,6 +355,11 @@ pub(crate) fn new_cs_index<'a>(
                     x.nested_id.insert(format!("{o}\0{n}"), id.to_string());
                     if !x.nested_ids.insert(id.to_string()) {
                         x.shared.insert(id.to_string());
+                    }
+                    let around = depth.get(o).copied().unwrap_or(0) + 1;
+                    depth.insert(id, around);
+                    if around >= 64 {
+                        x.deep.insert(id.to_string());
                     }
                 }
                 ["D", id] => {
@@ -408,6 +421,9 @@ pub(crate) fn new_cs_index<'a>(
             }
         }
     }
+    x.members = (x.mkey.keys().chain(x.fields.keys()).chain(x.values.keys()))
+        .filter_map(|k| Some(k.split_once('\0')?.1.to_string()))
+        .collect();
     for (name, ids) in &mut x.by_name {
         // Go `slices.SortStableFunc` by file.
         ids.sort_by_key(|a| text(id_file, a));
@@ -997,8 +1013,9 @@ impl CsIndex<'_> {
     /// declares the name decides: `(ids, fit)`, where one id that fits is the target, and any
     /// other set is the only candidates (none when a delegate has the name; those that do not fit
     /// as the count may be misread, `[Optional]`). `None`: undecided, for no type declares it or
-    /// one of them is not fully known. Past 64 enclosing types or 64 bases of one it is undecided
-    /// too: a climb per call of a deeper (generated) nesting takes minutes.
+    /// one of them is not fully known. In a type with 64 or more types around it, or past 64 bases
+    /// of one, it is undecided too: the ids grow with the depth, so a climb per call of a deeper
+    /// (generated) nesting takes minutes.
     pub(crate) fn bare(
         &self,
         file: &str,
@@ -1008,6 +1025,9 @@ impl CsIndex<'_> {
     ) -> Option<(Vec<String>, bool)> {
         let (key, dir) = (cs_key(name), path::dir(file));
         let mut enc = text(self.owner, caller);
+        if !self.members.contains(&key) || self.deep.contains(enc) {
+            return None;
+        }
         let mut around: HashSet<&str> = HashSet::new();
         while around.len() < 64
             && around.insert(enc)
