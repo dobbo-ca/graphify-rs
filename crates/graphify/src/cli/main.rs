@@ -29,7 +29,7 @@ use super::maintenance::needs_update_path;
 use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
-use super::semantic::{Hyper, SemanticOpts, enrich, keep as semantic_keep};
+use super::semantic::{Hyper, SemanticOpts, enrich, has_layer, keep as semantic_keep};
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
@@ -800,17 +800,21 @@ pub(crate) fn write_outputs(
     let force = force || env_force();
     let graph_path = join(&[&out_dir, "graph.json"]);
     // The graph.json on disk, for the shrink guard and for the ids `update` (`sem.keep`) keeps.
-    let old = (!force || sem.keep)
+    let mut old = (!force || sem.keep)
         .then(|| export::read_shrink_guard(Path::new(&graph_path)))
         .flatten();
     // Upstream carries the hyperedges of files this run does not re-read semantically.
     let mut carried = export::read_hyperedges(Path::new(&graph_path));
     let mut hyper = Hyper::default();
+    if let Some(guard) = &mut old {
+        guard.docs = walk.docs.iter().cloned().collect();
+    }
     if sem.enabled {
         let ext;
         (ext, hyper) = match enrich(
             root,
             &walk.raw,
+            &walk.docs,
             extract::join(nodes, edges),
             sem,
             stdout,
@@ -825,7 +829,8 @@ pub(crate) fn write_outputs(
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     } else if sem.keep {
         let ext;
-        (ext, hyper) = semantic_keep(root, &walk.raw, extract::join(nodes, edges), &graph_path);
+        let joined = extract::join(nodes, edges);
+        (ext, hyper) = semantic_keep(root, &walk.raw, &walk.docs, joined, &graph_path);
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
     // Only the semantic layer makes nodes that dedup may fold (D-471). `update` replays it from
@@ -996,10 +1001,14 @@ pub(crate) fn write_outputs(
     // An unread document has no node, or no note, so `hyper.failed` cannot see it.
     let unread = || {
         !walk.walk_errors.is_empty()
-            || files.iter().filter(|f| detect::is_document(f)).any(|f| {
-                let rel = walk.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
-                fs::File::open(Path::new(root).join(rel)).is_err()
-            })
+            || files
+                .iter()
+                .filter(|f| detect::is_document(f))
+                .chain(&walk.docs)
+                .any(|f| {
+                    let rel = walk.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
+                    fs::File::open(Path::new(root).join(rel)).is_err()
+                })
     };
     if sem.enabled && !hyper.failed && !unread() {
         // A link is removed, not followed; with no flag there is nothing to do.
@@ -1086,10 +1095,13 @@ pub(crate) fn cmd_build_with(
     let opts = parse_build_opts(args)?;
     let root = &opts.root;
     let held = lock_out(&out_dir_for(root), stderr)?;
-    let rep = detect::collect_files_report(Path::new(root), workers).map_err(msg)?;
+    let mut rep = detect::collect_files_report(Path::new(root), workers).map_err(msg)?;
+    if opts.semantic {
+        rep.count_docs_as_read();
+    }
     let files = &rep.files;
     warn_walk_report(&rep, stderr)?;
-    if files.is_empty() {
+    if files.is_empty() && !(opts.semantic && !rep.docs.is_empty()) {
         return Err(no_files(root));
     }
     let mut manifests = start_manifests(root, opts.no_manifests);
@@ -1519,7 +1531,8 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         let mut manifests = start_manifests(&root, no_manifests);
         let rep = detect::collect_files_report(Path::new(&root), workers).map_err(msg)?;
         let files = &rep.files;
-        if files.is_empty() {
+        // A tree of documents only is updated when there is a layer to keep.
+        if files.is_empty() && !(!rep.docs.is_empty() && has_layer(&out_dir)) {
             warn_walk_report(&rep, stderr)?;
             return Err(no_files(&root));
         }

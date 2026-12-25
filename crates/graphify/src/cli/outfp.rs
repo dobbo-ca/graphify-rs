@@ -128,6 +128,10 @@ pub(crate) fn out_fp_with(
     for f in &walk.files {
         let _ = writeln!(h, "{}", q(f.as_str()));
     }
+    // `update` replays the layer of these, so a rename among them rewrites the graph.
+    for f in &walk.docs {
+        let _ = writeln!(h, "doc {}", q(f.as_str()));
+    }
     for (e, n) in &walk.skipped_exts {
         let _ = writeln!(h, "{}={n}", q(e.as_str()));
     }

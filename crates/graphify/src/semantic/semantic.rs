@@ -1,6 +1,6 @@
 //! Port of `semantic.go`: the opt-in enrichment stage (`Enrich`, `sanitize`, `collect`).
 
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
@@ -116,6 +116,17 @@ pub fn enrich(
     notes: &[Note],
     prev: Cache,
 ) -> Result<(Extraction, Cache), Error> {
+    enrich_each(cfg, base, &names(notes), notes, prev)
+}
+
+/// [`enrich`] over notes that are read one at a time; `names` is the id and file of them all.
+pub(crate) fn enrich_each(
+    cfg: &Config,
+    base: Extraction,
+    names: &[(String, String)],
+    notes: impl IntoIterator<Item = impl Borrow<Note>>,
+    prev: Cache,
+) -> Result<(Extraction, Cache), Error> {
     let Some(backend) = cfg.backend else {
         return Err(Error::NoBackend);
     };
@@ -123,9 +134,13 @@ pub fn enrich(
     let mut new_cache = Cache::new();
     let mut entries = Vec::new();
     let prompt = backend.prompt();
-    let lookup = Lookup::new(&prev, notes);
+    let lookup = Lookup::new(
+        &prev,
+        names.iter().map(|(id, file)| (id.as_str(), file.as_str())),
+    );
 
     for note in notes {
+        let note = note.borrow();
         if is_sensitive(&note.file) {
             continue;
         }
@@ -183,25 +198,43 @@ fn note_hash(prompt: &str, note: &Note) -> String {
 
 /// Whether `cache`, as [`enrich`] returned it, holds every note it reads as that note is now. A
 /// note the backend or the validation refused is missing, or under its old hash (D-465).
-pub fn complete(prompt: &str, notes: &[Note], cache: &Cache) -> bool {
-    notes
-        .iter()
-        .filter(|n| !is_sensitive(&n.file) && n.content.len() <= MAX_NOTE_BYTES)
-        .all(|n| {
-            cache
+pub fn complete(
+    prompt: &str,
+    notes: impl IntoIterator<Item = impl Borrow<Note>>,
+    cache: &Cache,
+) -> bool {
+    notes.into_iter().all(|n| {
+        let n = n.borrow();
+        is_sensitive(&n.file)
+            || n.content.len() > MAX_NOTE_BYTES
+            || cache
                 .get(&n.id)
                 .is_some_and(|e| e.hash == note_hash(prompt, n))
-        })
+    })
 }
 
 /// Upstream keeps the semantic layer on an AST-only update (#444): the cached fragments of every
 /// note that is still there, changed or not, with no backend. Returns the enriched extraction and
 /// the entries used.
 pub fn replay(base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction, Cache) {
+    replay_each(base, &names(notes), notes, prev)
+}
+
+/// [`replay`] over notes that are read one at a time; `names` is the id and file of them all.
+pub(crate) fn replay_each(
+    base: Extraction,
+    names: &[(String, String)],
+    notes: impl IntoIterator<Item = impl Borrow<Note>>,
+    prev: &Cache,
+) -> (Extraction, Cache) {
     let mut used = Cache::new();
-    let lookup = Lookup::new(prev, notes);
+    let lookup = Lookup::new(
+        prev,
+        names.iter().map(|(id, file)| (id.as_str(), file.as_str())),
+    );
     let mut entries = Vec::new();
     for note in notes {
+        let note = note.borrow();
         let Some(e) = lookup.get(note) else {
             continue;
         };
@@ -221,6 +254,13 @@ pub fn replay(base: Extraction, notes: &[Note], prev: &Cache) -> (Extraction, Ca
     (merge(base, entries), used)
 }
 
+fn names(notes: &[Note]) -> Vec<(String, String)> {
+    notes
+        .iter()
+        .map(|n| (n.id.clone(), n.file.clone()))
+        .collect()
+}
+
 /// Finds the cache entry of each note.
 pub(crate) struct Lookup<'a> {
     prev: &'a Cache,
@@ -233,7 +273,12 @@ pub(crate) struct Lookup<'a> {
 }
 
 impl<'a> Lookup<'a> {
-    pub(crate) fn new(prev: &'a Cache, notes: &'a [Note]) -> Self {
+    /// `names` is the id and file of every note.
+    pub(crate) fn new(
+        prev: &'a Cache,
+        names: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Self {
+        let (ids, notes) = names.into_iter().unzip();
         Lookup {
             prev,
             files: prev
@@ -241,8 +286,8 @@ impl<'a> Lookup<'a> {
                 .filter(|(_, e)| !e.file.is_empty())
                 .map(|(k, e)| (e.file.as_str(), k.as_str()))
                 .collect(),
-            ids: notes.iter().map(|n| n.id.as_str()).collect(),
-            notes: notes.iter().map(|n| n.file.as_str()).collect(),
+            ids,
+            notes,
         }
     }
 

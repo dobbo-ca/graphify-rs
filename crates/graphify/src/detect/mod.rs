@@ -4,6 +4,7 @@
 mod detect;
 mod gitignore;
 
+pub(crate) use detect::doc_node_ids;
 pub use detect::{
     Error, SUPPORTED_EXTENSIONS, WalkReport, collect_files, collect_files_report,
     collect_manifests, go_lossy, is_document, is_lock_file, is_sensitive, shebang_ext,

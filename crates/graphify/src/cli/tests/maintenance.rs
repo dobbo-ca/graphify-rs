@@ -184,6 +184,13 @@ fn test_watch_tick() {
     // As a commit hook does: the cache has the new document before the tick.
     must("update", cmd_update(&root_arg, &mut out, &mut err));
     assert_eq!(tick(), Some(true), "edited document, then update");
+    write("t.txt", "one\n");
+    assert_eq!(tick(), Some(true), "added text document");
+    assert_eq!(tick(), None, "no edit to the text document");
+    write("t.txt", "one two\n");
+    assert_eq!(tick(), Some(true), "edited text document");
+    std::fs::remove_file(root.path().join("t.txt")).expect("remove");
+    assert_eq!(tick(), Some(false), "removed text document");
 }
 
 #[test]

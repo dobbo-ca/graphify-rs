@@ -15,6 +15,7 @@ use gostd::xtext::norm::nfkd;
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::detect;
+use crate::detect::doc_node_ids;
 use crate::fsutil::{write_atomic, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, Text, append_json_float, append_json_string};
@@ -723,6 +724,9 @@ pub struct ShrinkGuard {
     path: PathBuf,
     nodes: Vec<OldNode>,
     err: Option<JsonError>,
+    /// The walk's text documents. The `document` node `--semantic` adds for one may go
+    /// without `--force`; any other node from it may not (D-485).
+    pub(crate) docs: BTreeSet<String>,
 }
 
 impl ShrinkGuard {
@@ -807,7 +811,10 @@ impl ShrinkGuard {
             // source, so a still-present directory must not block the shrink: mirrors upstream
             // skipping nodes with no file extractor.
             let on_disk = gostd::filepath::join(&[root, n.source_file.as_str()]);
-            if fs::metadata(on_disk).is_ok_and(|m| m.is_file())
+            let doc_node =
+                self.docs.contains(&n.source_file) && doc_node_ids(&n.source_file).contains(&n.id);
+            if !doc_node
+                && fs::metadata(on_disk).is_ok_and(|m| m.is_file())
                 && !walk_excluded(excluded, &n.source_file)
             {
                 // Source still on disk but absent from the corpus: excluded by a new ignore
@@ -879,6 +886,7 @@ fn read_guard(path: &Path) -> ShrinkGuard {
         path: path.to_path_buf(),
         nodes,
         err,
+        docs: BTreeSet::new(),
     }
 }
 

@@ -408,6 +408,33 @@ fn test_enrich_failed_note_keeps_the_last_extraction() {
     assert!(out.nodes.iter().any(|n| n.id == "concept_x"));
 }
 
+// The cache is keyed by node id, which another file can take over.
+#[test]
+fn test_cached_entry_of_another_file_is_not_reused() {
+    let be = FakeBackend::with(|_n: &Note| (vec![node("concept_x", "X", "concept")], Vec::new()));
+    let cfg = Config { backend: Some(&be) };
+    let (_, c1) = enrich(&cfg, base_extraction(), &notes(), Cache::new()).expect("Enrich");
+    let mut other = notes();
+    other[0].file = "learnings/appconfig-bake.txt".to_string();
+    // The same text would be a rename, which keeps its entry (#826).
+    other[0].content = "another file".to_string();
+    let (out, used) = replay(base_extraction(), &other, &c1);
+    assert!(used.is_empty());
+    assert!(!out.nodes.iter().any(|n| n.id == "concept_x"));
+
+    let fail = FakeBackend {
+        fail_on: BTreeSet::from(["notes_appconfig_bake".to_string()]),
+        ..FakeBackend::default()
+    };
+    let cfg = Config {
+        backend: Some(&fail),
+    };
+    let (out, c2) = enrich(&cfg, base_extraction(), &other, c1).expect("Enrich");
+    assert_eq!(fail.call_cnt(), 1);
+    assert!(c2.is_empty());
+    assert!(!out.nodes.iter().any(|n| n.id == "concept_x"));
+}
+
 /// Added (R6): Go `Enrich` with a nil backend returns `semantic: no backend configured`
 /// (`semantic.go:101`); no Go test pins the text.
 #[test]
@@ -439,7 +466,7 @@ fn test_enrich_rejects_a_fragment_with_a_crafted_id() {
         assert_eq!(out.nodes, base.nodes);
         assert!(cache.is_empty());
         // D-493: a refused fragment is a note not read, so `needs_update` stays.
-        assert!(!complete(&be.prompt(), &notes(), &cache));
+        assert!(!complete(&be.prompt(), notes(), &cache));
     }
 }
 
@@ -450,7 +477,7 @@ fn test_enrich_sanitizes_a_cached_fragment() {
     let cfg = Config { backend: Some(&be) };
     let base = base_extraction();
     let (_, mut cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
-    assert!(complete(&be.prompt(), &notes(), &cache));
+    assert!(complete(&be.prompt(), notes(), &cache));
     let core = base.nodes[0].id;
     let mut forged = node("forged", "Forged", "code");
     forged.source_file = "src/main.rs".into();

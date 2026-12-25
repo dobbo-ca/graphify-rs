@@ -15,6 +15,7 @@ use gostd::strconv::quote;
 use gostd::strings::{fields, trim_space};
 
 use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
+use super::outfp::sig_of;
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy, hardened_git, output_within};
@@ -933,7 +934,8 @@ fn merge_driver_status(root: &Path) -> String {
 }
 
 /// Go `watchTick`: `Some` when a collected file differs from the cache on disk, or a document
-/// from `docs`; the value says whether a document did. `docs` holds the document hashes of the
+/// from `docs`; the value says whether a document did. `docs` holds the document hashes (size
+/// and time for one the walk only reads under `--semantic`) of the
 /// last tick: any other `update` rewrites the cache, which would hide the change.
 fn watch_tick(
     root: &Path,
@@ -974,6 +976,14 @@ fn watch_tick(
             now.insert(f.clone(), hash);
         }
     }
+    // Not in the cache, and some are large: a stat tells an edit.
+    for f in &rep.docs {
+        let raw = rep.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
+        let sig = Some(sig_of(&root.join(raw)));
+        non_code |= docs.get(f) != Some(&sig);
+        now.insert(f.clone(), sig);
+    }
+    changed |= docs.keys().any(|f| !now.contains_key(f));
     *docs = now;
     // A previously-graphed file was removed: no flag, the rebuild drops its nodes.
     changed |= prev.keys().any(|f| !seen.contains(f.as_str()));

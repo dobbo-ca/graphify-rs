@@ -147,3 +147,267 @@ fn test_stored_layer_gives_each_concept_once() {
     let count = |id: &str| (out[id].nodes.len(), out[id].edges.len());
     assert_eq!((count("a"), count("b")), ((1, 2), (0, 2)));
 }
+
+// #447 / D-485: the text documents no extractor reads are notes of --semantic only; `.qmd` is
+// Markdown in every build (upstream `DOC_EXTENSIONS`, `_DISPATCH`).
+#[test]
+fn test_text_documents_are_semantic_notes() {
+    use crate::cli::semantic::{add_doc_nodes, collect_notes};
+    use crate::model::Extraction;
+
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            ("a.py", "def f():\n    pass\n"),
+            ("a.txt", "plain\n"),
+            ("t.html", "<h1>hi</h1>\n"),
+            ("q.qmd", "# Quarto\n"),
+            ("password.txt", "x\n"),
+            ("graphify-out/graph.html", "<p>\n"),
+        ],
+    );
+    let rep = crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    assert_eq!(rep.files, ["a.py", "q.qmd"]);
+    assert_eq!(rep.docs, ["a.txt", "t.html"]);
+
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    cmd_build(&args(&[r]), &mut out, &mut err).expect("build");
+    let graph = read_graph(&root.join("graphify-out/graph.json"));
+    let graph = crate::detect::go_lossy(graph.as_ref());
+    assert!(graph.contains("Quarto"), "{graph}");
+    assert!(
+        !graph.contains("a.txt") && !graph.contains("t.html"),
+        "{graph}"
+    );
+
+    let mut ext = Extraction::default();
+    ext.nodes.push(crate::model::Node {
+        id: "a".into(),
+        ..Default::default()
+    });
+    add_doc_nodes(&mut ext, &rep.docs);
+    let got: Vec<(String, String)> = collect_notes(r, &rep.raw, &ext)
+        .map(|n| (n.id, n.file))
+        .collect();
+    let want = |id: &str, f: &str| (id.to_string(), f.to_string());
+    assert_eq!(got, [want("a_txt", "a.txt"), want("t", "t.html")]);
+}
+
+// D-485: a folder of text documents only is built under --semantic; the shrink guard lets only
+// the added `document` node go; a large or colliding document is not lost silently.
+#[test]
+fn test_text_document_edges_of_the_walk() {
+    use crate::cli::semantic::{add_doc_nodes, collect_notes};
+    use crate::model::Extraction;
+
+    let docs = TempDir::new();
+    write_tree(
+        docs.path(),
+        &[
+            ("release-notes.txt", "a\n"),
+            ("release_notes.txt", "b\n"),
+            ("release notes.txt", "c\n"),
+            ("big.txt", &"x".repeat(200 * 1024 + 1)),
+        ],
+    );
+    let r = docs.path().to_str().expect("UTF-8 temp path");
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    // The unknown backend is reported after the walk, so the walk found something to build.
+    let a = args(&[r, "--semantic", "--backend", "none"]);
+    let e = cmd_build(&a, &mut out, &mut err).expect_err("unknown backend");
+    assert!(e.to_string().contains("unknown semantic backend"), "{e}");
+
+    let mut rep = crate::detect::collect_files_report(docs.path(), 1).expect("walk");
+    let mut ext = Extraction::default();
+    add_doc_nodes(&mut ext, &rep.docs);
+    assert_eq!(ext.nodes.len(), 4);
+    assert_eq!(collect_notes(r, &rep.raw, &ext).count(), 3);
+    rep.count_docs_as_read();
+    assert_eq!((rep.skipped, rep.unclassified.len()), (0, 0));
+    assert!(rep.skipped_exts.is_empty());
+
+    // `notes` is the added document node's id; `notes_c4` is some other producer's.
+    for (ids, refused) in [(&["notes"][..], false), (&["notes", "notes_c4"], true)] {
+        let root = TempDir::new();
+        let old: Vec<String> = ids
+            .iter()
+            .map(|id| format!(r#"{{"id":"{id}","source_file":"notes.txt"}}"#))
+            .chain((0..3).map(|i| format!(r#"{{"id":"g{i}","source_file":"gone.py"}}"#)))
+            .collect();
+        let old = format!(r#"{{"nodes":[{}]}}"#, old.join(","));
+        write_tree(
+            root.path(),
+            &[
+                ("m.py", ""),
+                ("notes.txt", "n\n"),
+                ("graphify-out/graph.json", &old),
+            ],
+        );
+        let r = root.path().to_str().expect("UTF-8 temp path");
+        let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+        cmd_build(&args(&[r]), &mut out, &mut err).expect("build");
+        let err = crate::detect::go_lossy(&err);
+        assert_eq!(err.contains("refusing to overwrite"), refused, "{err}");
+    }
+}
+
+// #444, #790: `update` keeps the layer of a text document, from the cache or from graph.json.
+#[test]
+fn test_update_keeps_the_layer_of_text_documents() {
+    let cache = r#"{"a":{"hash":"h","file":"a.txt","nodes":[{"id":"concept_flux","label":"Flux","file_type":"semantic_concept"}],"edges":[{"source":"a","target":"concept_flux","relation":"cites","confidence":"INFERRED"}]}}"#;
+    let graph = r#"{"nodes":[{"id":"a","file_type":"document","source_file":"a.txt"},{"id":"concept_flux","label":"Flux","file_type":"semantic_concept"}],"links":[{"source":"a","target":"concept_flux","relation":"cites","confidence":"INFERRED"}]}"#;
+    for (name, stored) in [(".graphify_semantic.json", cache), ("graph.json", graph)] {
+        let root = TempDir::new();
+        write_tree(
+            root.path(),
+            &[
+                ("m.py", "def f():\n    pass\n"),
+                ("a.txt", "plain\n"),
+                ("bare.txt", "no layer\n"),
+                (&format!("graphify-out/{name}"), stored),
+            ],
+        );
+        let r = root.path().to_str().expect("UTF-8 temp path");
+        for i in 0..2 {
+            write_tree(root.path(), &[(&format!("n{i}.py"), "")]);
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            crate::cli::main::cmd_update(&args(&[r]), &mut out, &mut err).expect("update");
+            let graph = read_graph(&root.join("graphify-out/graph.json"));
+            let graph = crate::detect::go_lossy(graph.as_ref());
+            assert!(graph.contains("concept_flux"), "{name}: {graph}");
+            assert!(graph.contains("a.txt"), "{name}: {graph}");
+            assert!(!graph.contains("bare.txt"), "{name}: {graph}");
+        }
+    }
+}
+
+// #444: a renamed document is not a no-change `update`, and a tree of documents only updates.
+#[test]
+fn test_update_drops_a_renamed_document() {
+    let cache = r#"{"a":{"hash":"h","file":"a.txt","nodes":[{"id":"concept_flux","label":"Flux","file_type":"semantic_concept"}],"edges":[{"source":"a","target":"concept_flux","relation":"cites","confidence":"INFERRED"}]},"k":{"hash":"h","file":"k.txt","nodes":[{"id":"concept_kept","label":"Kept","file_type":"semantic_concept"}],"edges":[{"source":"k","target":"concept_kept","relation":"cites","confidence":"INFERRED"}]}}"#;
+    for code in [Some(("m.py", "def f():\n    pass\n")), None] {
+        let root = TempDir::new();
+        let mut tree = vec![
+            ("a.txt", "plain\n"),
+            ("k.txt", "kept\n"),
+            ("graphify-out/.graphify_semantic.json", cache),
+        ];
+        tree.extend(code);
+        write_tree(root.path(), &tree);
+        let r = root.path().to_str().expect("UTF-8 temp path");
+        let update = || {
+            let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+            crate::cli::main::cmd_update(&args(&[r]), &mut out, &mut err).expect("update");
+            let graph = read_graph(&root.join("graphify-out/graph.json"));
+            crate::detect::go_lossy(graph.as_ref())
+        };
+        update();
+        assert!(update().contains("a.txt"));
+        std::fs::rename(root.join("a.txt"), root.join("b.txt")).expect("rename");
+        let graph = update();
+        assert!(!graph.contains("a.txt"), "{code:?}: {graph}");
+        assert!(graph.contains("concept_kept"), "{code:?}: {graph}");
+    }
+}
+
+// #447: a symlink's own name says nothing about its target, so the target is checked too.
+#[test]
+fn test_links_to_refused_targets_are_not_notes() {
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            (".gitignore", "private.log\nbuild_notes/\n"),
+            (".env", "KEY=1\n"),
+            ("private.log", "p\n"),
+            ("build_notes/n", "n\n"),
+            ("ok", "o\n"),
+        ],
+    );
+    for (link, target) in [
+        ("env.txt", ".env"),
+        ("env.md", ".env"),
+        ("log.txt", "private.log"),
+        ("dir.md", "build_notes/n"),
+        ("ok.txt", "ok"),
+        ("ok.md", "ok"),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+    }
+    let rep = crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    assert_eq!(rep.docs, ["ok.txt"]);
+    assert_eq!(rep.files, ["ok.md"]);
+}
+
+// #447: the note limit holds for the decoded text, and a note dropped for it is named.
+#[test]
+fn test_decoded_text_over_the_limit_is_not_a_note() {
+    use crate::cli::semantic::{add_doc_nodes, collect_notes};
+    use crate::model::Extraction;
+
+    let root = TempDir::new();
+    std::fs::write(root.join("cp1251.txt"), vec![0xC0; 100 * 1024]).expect("write");
+    let rep = crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    let mut ext = Extraction::default();
+    add_doc_nodes(&mut ext, &rep.docs);
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    assert_eq!(collect_notes(r, &rep.raw, &ext).count(), 0);
+}
+
+// A wrong-case target names the same file on a case-insensitive filesystem. `.GIT` is a real
+// directory here, so the case-sensitive ones check the `.git` rule too.
+#[test]
+fn test_links_with_wrong_case_targets_are_not_notes() {
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            (".gitignore", "private/\n*.local\n"),
+            (".GIT/config", "c\n"),
+            ("private/creds", "p\n"),
+            ("cfg.local", "l\n"),
+            ("ok", "o\n"),
+        ],
+    );
+    for (link, target) in [
+        ("priv.txt", "PRIVATE/creds"),
+        ("priv.md", "PRIVATE/creds"),
+        ("local.txt", "CFG.LOCAL"),
+        ("git.txt", ".GIT/config"),
+        ("ok.txt", "ok"),
+    ] {
+        std::os::unix::fs::symlink(target, root.join(link)).expect("symlink");
+    }
+    let rep = crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    assert_eq!(rep.docs, ["ok.txt"]);
+    assert!(rep.files.is_empty(), "{:?}", rep.files);
+}
+
+// #444: `update` keeps the cached layer of a note that has grown past the size limit.
+#[test]
+fn test_keep_replays_a_note_over_the_size_limit() {
+    use crate::cli::semantic::keep;
+    use crate::model::{Extraction, Node};
+
+    let root = TempDir::new();
+    let cache = r#"{"big":{"hash":"h","nodes":[{"id":"concept_flux","label":"Flux","file_type":"concept"}],"edges":[]}}"#;
+    write_tree(
+        root.path(),
+        &[("graphify-out/.graphify_semantic.json", cache)],
+    );
+    std::fs::write(root.join("big.md"), vec![b'a'; 250 * 1024]).expect("write");
+    let ext = Extraction {
+        nodes: vec![Node {
+            id: "big".into(),
+            file_type: "document".into(),
+            source_file: "big.md".into(),
+            ..Node::default()
+        }],
+        ..Extraction::default()
+    };
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    let (out, _) = keep(r, &Default::default(), &[], ext, "");
+    assert!(out.nodes.iter().any(|n| n.id == "concept_flux"));
+}
