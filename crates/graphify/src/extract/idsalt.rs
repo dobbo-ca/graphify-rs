@@ -230,6 +230,28 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
     Some(out)
 }
 
+/// The directories of the file `f`, the nearest first; "" is the root.
+fn dirs(f: &str) -> impl Iterator<Item = &str> {
+    let ends = f.rmatch_indices('/').map(|(i, _)| i);
+    ends.map(|i| &f[..i]).chain([""])
+}
+
+/// D-233: the directories of the .NET project files of `files`.
+pub(crate) fn cs_projects(files: &[String]) -> HashSet<&str> {
+    (files.iter())
+        .filter(|f| {
+            let ext = to_lower(path::ext(f));
+            matches!(ext.as_str(), ".csproj" | ".fsproj" | ".vbproj")
+        })
+        .filter_map(|f| dirs(f).next())
+        .collect()
+}
+
+/// D-233: the project of the file `f`: the nearest directory of `projects` above it, or "".
+pub(crate) fn cs_project<'f>(f: &'f str, projects: &HashSet<&str>) -> &'f str {
+    dirs(f).find(|d| projects.contains(d)).unwrap_or("")
+}
+
 /// #349, D-233: each half of a C# `partial` type nested in `partial` types to the half whose node
 /// the type keeps: the first by (file, location, id). Halves meet by namespace and path, with
 /// arities, in one project: the nearest directory above the file with a project file of `files`, or
@@ -270,25 +292,13 @@ pub(crate) fn cs_nested_halves(
             }
         }
     }
-    // The directories of a file, the nearest first; "" is the root.
-    fn dirs(f: &str) -> impl Iterator<Item = &str> {
-        let ends = f.rmatch_indices('/').map(|(i, _)| i);
-        ends.map(|i| &f[..i]).chain([""])
-    }
-    let projects: HashSet<&str> = (files.iter())
-        .filter(|f| {
-            let ext = to_lower(path::ext(f));
-            matches!(ext.as_str(), ".csproj" | ".fsproj" | ".vbproj")
-        })
-        .filter_map(|f| dirs(f).next())
-        .collect();
+    let projects = cs_projects(files);
     // project, namespace and path -> (file, location, id) of each half
     let mut groups: HashMap<(&str, &str), Vec<[&str; 3]>> = HashMap::new();
     for n in results.iter().flat_map(|r| &r.nodes) {
         if let Some(&Some(path)) = types.get(n.id.as_str()) {
             let half = [&*n.source_file, &*n.source_location, &*n.id];
-            let project = dirs(&n.source_file).find(|d| projects.contains(d));
-            let key = (project.unwrap_or(""), path);
+            let key = (cs_project(&n.source_file, &projects), path);
             groups.entry(key).or_default().push(half);
         }
     }

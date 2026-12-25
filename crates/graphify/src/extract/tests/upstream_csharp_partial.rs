@@ -507,3 +507,78 @@ fn nested_halves_of_two_projects_stay_apart() {
     assert_eq!(of(&["All.csproj"]), [all]);
     assert_eq!(of(&[]), [all]);
 }
+
+/// D-233: a type path or a bare name means the nested type of the caller's own project, though
+/// another project has one of the same path; one that only another project has still binds.
+#[test]
+fn a_nested_type_of_two_projects_binds_in_the_callers_own() {
+    let proj = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n";
+    for part in ["partial ", ""] {
+        let program = |m: &str, more: &str| {
+            format!(
+                "namespace N; public partial class Program {{ public {part}class Options {{ public void {m}() {{}} }} public static Options Make{m}() {{ return null; }} void Own() {{ var o = new Options(); o.{m}(); }} {more} }}\n"
+            )
+        };
+        let user = |m: &str| {
+            format!(
+                "namespace N; class U {{ void Go(Program.Options o) {{ o.{m}(); }} void Mk() {{ var o = new Program.Options(); o.{m}(); }} void St() {{ var o = Program.Make{m}(); o.{m}(); }} }}\n"
+            )
+        };
+        let (a, c) = (
+            program("A", ""),
+            program(
+                "C",
+                "public partial class Only { public static void Run() {} }",
+            ),
+        );
+        let (ua, uc) = (user("A"), user("C"));
+        let only = "namespace N; class V { void Far() { Program.Only.Run(); } }\n";
+        let mut srcs = [
+            ("P1/P1.csproj", proj),
+            ("P1/Program.cs", &a),
+            ("P1/U.cs", &ua),
+            ("P1/V.cs", only),
+            ("P2/P2.csproj", proj),
+            ("P2/Program.cs", &c),
+            ("P2/U.cs", &uc),
+        ];
+        for _ in 0..2 {
+            let ext = run(&srcs);
+            for (p, m) in [("P1", "A"), ("P2", "C")] {
+                let at = |label: &str| format!("{label} {p}/Program.cs");
+                let mut got: Vec<_> = (ext.edges.iter())
+                    .filter(|e| {
+                        e.relation.as_str() == "calls" && e.source_file.as_str().starts_with(p)
+                    })
+                    .filter_map(|e| {
+                        let [from, to] =
+                            [&e.source, &e.target].map(|id| ext.nodes.iter().find(|n| n.id == *id));
+                        let (from, to) = (from?, to?);
+                        (from.label != "V.Far()").then(|| {
+                            (
+                                from.label.to_string(),
+                                format!("{} {}", to.label, to.source_file),
+                            )
+                        })
+                    })
+                    .collect();
+                got.sort();
+                let call = at(&format!("Options.{m}()"));
+                let make = at(&format!("Program.Make{m}()"));
+                let want = [
+                    ("Program.Own()", at("Options")),
+                    ("Program.Own()", call.clone()),
+                    ("U.Go()", call.clone()),
+                    ("U.Mk()", at("Options")),
+                    ("U.Mk()", call.clone()),
+                    ("U.St()", call),
+                    ("U.St()", make),
+                ]
+                .map(|(from, to)| (from.to_string(), to));
+                assert_eq!(got, want, "{p} {part}");
+            }
+            assert_eq!(called(&ext, "V.Far()"), ["Only.Run() P2/Program.cs"]);
+            srcs.reverse();
+        }
+    }
+}

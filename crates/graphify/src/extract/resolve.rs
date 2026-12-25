@@ -2055,6 +2055,7 @@ fn resolve_all(
         &open_super,
         &cs_unsure,
         &cs_halves,
+        files,
     );
 
     // #466: the Julia methods that extend `Base` (`Base.length(x::Mine) = 1`).

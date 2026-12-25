@@ -127,6 +127,13 @@ pub(crate) struct CsIndex<'a> {
     /// #349: the nested types whose path is also one with other arities (`O.Cfg`, `O.Cfg<T>` and
     /// `O<T>.Cfg`): a receiver names each of them
     generic_twins: HashSet<&'a str>,
+    /// D-233: the directories of the project files
+    projects: HashSet<&'a str>,
+    /// D-233: nested type id -> its project, and its namespace and path with arities; `None` when
+    /// two types share the id. Empty without a project file.
+    places: HashMap<&'a str, Option<(&'a str, &'a str)>>,
+    /// D-233: that project and path -> the last type of it, as in `nested_id`
+    in_project: HashMap<(&'a str, &'a str), &'a str>,
     results: &'a [Cow<'a, Result>],
     /// test files, by upstream's rule
     test: HashMap<String, bool>,
@@ -152,6 +159,7 @@ pub(crate) fn new_cs_index<'a>(
     open_super: &'a HashSet<String>,
     unsure: &'a HashSet<String>,
     halves: &'a HashMap<String, String>,
+    files: &'a [String],
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
         ns: HashMap::new(),
@@ -199,6 +207,9 @@ pub(crate) fn new_cs_index<'a>(
         halves,
         half_methods: HashMap::new(),
         generic_twins: HashSet::new(),
+        projects: super::idsalt::cs_projects(files),
+        places: HashMap::new(),
+        in_project: HashMap::new(),
         results,
         test: HashMap::new(),
     };
@@ -358,6 +369,19 @@ pub(crate) fn new_cs_index<'a>(
             }
             if seen.insert(format!("{id} {ns}{arity}")) {
                 *decls.entry(id.to_string()).or_default() += 1;
+            }
+        }
+        if !x.projects.is_empty() {
+            let project = super::idsalt::cs_project(&r.file, &x.projects);
+            for e in &r.cs_nested {
+                if let ["N" | "A", id, path] = e.splitn(3, ' ').collect::<Vec<_>>()[..] {
+                    let place = Some((project, path));
+                    let at = x.places.entry(id).or_insert(place);
+                    if *at != place {
+                        *at = None;
+                    }
+                    x.in_project.insert((project, path), id);
+                }
             }
         }
         // Nested type id -> how many types are around it; an outer type comes first.
@@ -565,11 +589,25 @@ impl CsIndex<'_> {
         self.by_ns.get(&format!("{name}\0{ns}")).map(String::as_str)
     }
 
+    /// The type `name` nested in the type `of`, as the file `file` sees it: of the types of one
+    /// path in several projects, the one of its own (D-233).
+    fn nested_type(&self, of: &str, name: &str, file: &str) -> Option<&str> {
+        let id = self.nested_id.get(&format!("{of}\0{name}"))?;
+        let Some(&Some((project, path))) = self.places.get(id.as_str()) else {
+            return Some(id);
+        };
+        let here = super::idsalt::cs_project(file, &self.projects);
+        if here == project {
+            return Some(id);
+        }
+        Some(self.in_project.get(&(here, path)).copied().unwrap_or(id))
+    }
+
     /// #493: a declared type read from `from`: a type nested in `from` comes before any other
     /// of that name (C# name lookup), else as `resolve`.
-    fn resolve_type(&self, name: &str, from: &str) -> String {
-        match self.nested_id.get(&format!("{from}\0{name}")) {
-            Some(id) => id.clone(),
+    fn resolve_type(&self, name: &str, from: &str, file: &str) -> String {
+        match self.nested_type(from, name, file) {
+            Some(id) => id.to_string(),
             None => self.resolve(name, from, true),
         }
     }
@@ -668,7 +706,7 @@ impl CsIndex<'_> {
             };
             return (self.ctor(&t, argc.unwrap_or(0)), Confidence::EXTRACTED);
         }
-        let (t, conf, tw, untyped) = self.recv_type(caller, recv);
+        let (t, conf, tw, untyped) = self.recv_type(file, caller, recv);
         if t.is_empty() || t == "^" {
             return (String::new(), conf);
         }
@@ -683,10 +721,10 @@ impl CsIndex<'_> {
         (hit, conf)
     }
 
-    /// The type the receiver code `recv` of a member call in the method `caller` names, "" or "^"
+    /// The type the receiver code `recv` of a member call in the method `caller` of `file` names, "" or "^"
     /// for none, the confidence of a call through it, its twin, and whether the receiver is only a
     /// name in source.
-    fn recv_type(&self, caller: &str, recv: &str) -> (String, Confidence, Twin, bool) {
+    fn recv_type(&self, file: &str, caller: &str, recv: &str) -> (String, Confidence, Twin, bool) {
         let enc = text(self.owner, caller);
         let mut t = String::new();
         let mut conf = Confidence::INFERRED;
@@ -713,22 +751,18 @@ impl CsIndex<'_> {
                 .strip_prefix("@^")
                 .map_or(u, |p| p.split_once('|').map_or("", |x| x.1));
             untyped = u.is_empty();
-            t = self.resolve_type(u, enc);
+            t = self.resolve_type(u, enc, file);
             if t.is_empty() {
-                t = self.resolve_type(typ, enc);
+                t = self.resolve_type(typ, enc, file);
             }
             if t.is_empty() || t == "^" {
                 // #493: a type nested in the caller's own type.
-                t = self
-                    .nested_id
-                    .get(&format!("{enc}\0{typ}"))
-                    .cloned()
-                    .unwrap_or(t);
+                t = self.nested_type(enc, typ, file).map_or(t, str::to_string);
             }
             conf = Confidence::EXTRACTED;
         } else if let Some(p) = recv.strip_prefix('@') {
             // D-142: a type path, or a static member chain of one.
-            (t, conf) = self.path(p, enc);
+            (t, conf) = self.path(p, enc, file);
         } else if let Some(r) = recv.strip_prefix('?') {
             let (u, f, chain) = match r.split_once(' ') {
                 Some((u, f)) => (u, f, true),
@@ -738,7 +772,7 @@ impl CsIndex<'_> {
                 // #493: a declared qualified type: by its path only to a nested type, as upstream;
                 // else as the type name it had before.
                 let (p, old) = p.split_once('|').unwrap_or((p, ""));
-                t = self.path(p, enc).0;
+                t = self.path(p, enc, file).0;
                 if !self.nested_ids.contains(&t) {
                     t = if old.is_empty() {
                         String::new()
@@ -749,24 +783,20 @@ impl CsIndex<'_> {
             } else if let Some(p) = u.strip_prefix('@') {
                 // D-142: a local typed by a path; #493: its declared type is inferred, as
                 // upstream.
-                t = self.path(p, enc).0;
+                t = self.path(p, enc, file).0;
             } else if let Some(c) = u.strip_prefix('%') {
-                t = self.call_return(c, enc);
+                t = self.call_return(c, enc, file);
             } else {
-                t = self.resolve_type(u, enc);
+                t = self.resolve_type(u, enc, file);
                 if t.is_empty() || t == "^" {
                     // #493: a type nested in the caller's own type.
-                    t = self
-                        .nested_id
-                        .get(&format!("{enc}\0{u}"))
-                        .cloned()
-                        .unwrap_or(t);
+                    t = self.nested_type(enc, u, file).map_or(t, str::to_string);
                 }
             }
             if !t.is_empty() && t != "^" && chain {
                 let hit = self.lookup(&t, None, f, &self.fields, None);
                 let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-                t = self.resolve_type(typ, o);
+                t = self.resolve_type(typ, o, file);
             }
         }
         (t, conf, tw, untyped)
@@ -792,7 +822,7 @@ impl CsIndex<'_> {
         let (t, conf) = if recv.is_empty() {
             (text(self.owner, caller).to_string(), Confidence::INFERRED)
         } else {
-            let (t, conf, ..) = self.recv_type(caller, recv);
+            let (t, conf, ..) = self.recv_type(file, caller, recv);
             if recv != "this" && self.generic_twins.contains(t.as_str()) {
                 return none;
             }
@@ -820,7 +850,7 @@ impl CsIndex<'_> {
     /// #364: the type `var v = recv.M<A>()` gives `v` in type `enc`: the declared return type of
     /// M, when M has one declaration (of as many type parameters as the call gives); its own type
     /// parameter takes the call's type argument. Upstream `_call_return_type_nid`.
-    fn call_return(&self, c: &str, enc: &str) -> String {
+    fn call_return(&self, c: &str, enc: &str, file: &str) -> String {
         let mut p = c.splitn(3, '|');
         let (Some(recv), Some(m), Some(args)) = (p.next(), p.next(), p.next()) else {
             return String::new();
@@ -833,7 +863,7 @@ impl CsIndex<'_> {
         let owner = if recv.is_empty() || recv == "this" {
             enc.to_string()
         } else {
-            self.type_named(recv, enc)
+            self.type_named(recv, enc, file)
         };
         if owner.is_empty() {
             return String::new();
@@ -852,20 +882,20 @@ impl CsIndex<'_> {
         };
         match ret.strip_prefix('#') {
             Some(i) => match i.parse::<usize>().ok().and_then(|i| args.get(i)) {
-                Some(a) if !a.is_empty() => self.type_named(a, enc),
+                Some(a) if !a.is_empty() => self.type_named(a, enc, file),
                 _ => String::new(),
             },
             None if ret.is_empty() => String::new(),
-            None => self.type_named(ret, decl),
+            None => self.type_named(ret, decl, file),
         }
     }
 
     /// #364: the type `name` (`T` or `N.T`) names, seen from type `from`; "" for none.
-    fn type_named(&self, name: &str, from: &str) -> String {
+    fn type_named(&self, name: &str, from: &str, file: &str) -> String {
         let t = if name.contains('.') {
-            self.path(name, from).0
+            self.path(name, from, file).0
         } else {
-            self.resolve_type(name, from)
+            self.resolve_type(name, from, file)
         };
         if t == "^" { String::new() } else { t }
     }
@@ -896,7 +926,7 @@ impl CsIndex<'_> {
     /// nested type of that name. An alias head stands for its target. Nothing is guessed: no
     /// match, an ambiguous one or a nested type gives "".
     // ponytail: no `using static`; an inherited member of an out-of-corpus base is not seen.
-    fn path(&self, p: &str, enc: &str) -> (String, Confidence) {
+    fn path(&self, p: &str, enc: &str, file: &str) -> (String, Confidence) {
         let none = (String::new(), Confidence::INFERRED);
         let join = |a: &str, b: &str| {
             if a.is_empty() {
@@ -908,15 +938,15 @@ impl CsIndex<'_> {
         let mut segs: Vec<&str> = p.split('.').collect();
         let head = segs[0];
         // #493: a path from a type nested in `enc` (`Inner.M()` in `Outer`) names only nested types.
-        if let Some(id) = self.nested_id.get(&format!("{enc}\0{head}")) {
-            let mut t = id.clone();
+        if let Some(id) = self.nested_type(enc, head, file) {
+            let mut t = id;
             for s in &segs[1..] {
-                let Some(id) = self.nested_id.get(&format!("{t}\0{s}")) else {
+                let Some(id) = self.nested_type(t, s, file) else {
                     return none;
                 };
-                t.clone_from(id);
+                t = id;
             }
-            return (t, Confidence::EXTRACTED);
+            return (t.to_string(), Confidence::EXTRACTED);
         }
         if self.member_named(enc, head, true) {
             return none;
@@ -987,8 +1017,8 @@ impl CsIndex<'_> {
         let mut conf = Confidence::EXTRACTED;
         for s in &segs[i..] {
             // #493: a type nested in `t` itself is the next step, named in source.
-            if let Some(id) = self.nested_id.get(&format!("{t}\0{s}")) {
-                t.clone_from(id);
+            if let Some(id) = self.nested_type(&t, s, file) {
+                t = id.to_string();
                 continue;
             }
             if self.member_named(&t, s, false) {
@@ -996,7 +1026,7 @@ impl CsIndex<'_> {
             }
             let hit = self.lookup(&t, None, s, &self.fields, None);
             let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-            t = self.resolve_type(typ, o);
+            t = self.resolve_type(typ, o, file);
             if t.is_empty() || t == "^" {
                 return none;
             }
@@ -1237,7 +1267,7 @@ impl CsIndex<'_> {
             }
             at = text(self.owner, at);
         }
-        let id = self.resolve_type(typ, at);
+        let id = self.resolve_type(typ, at, text(self.id_file, at));
         if !id.is_empty() {
             return self.delegates.contains(&id);
         }
@@ -1345,17 +1375,17 @@ impl CsIndex<'_> {
         // #493: a nested type: by its owner path, or bare from where C# sees it unqualified (the
         // caller's type or a base of it; upstream also binds it from any other type).
         let nested = if prefix.is_empty() {
-            let mut hits: Vec<&String> = std::iter::once(enc)
+            let mut hits: Vec<&str> = std::iter::once(enc)
                 .chain(list(self.supers, enc).iter().map(String::as_str))
-                .filter_map(|t| self.nested_id.get(&format!("{t}\0{name}")))
+                .filter_map(|t| self.nested_type(t, name, file))
                 .collect();
             hits.dedup();
             match hits[..] {
-                [one] => one.clone(),
+                [one] => one.to_string(),
                 _ => String::new(),
             }
         } else {
-            let t = self.path(&format!("{prefix}.{name}"), enc).0;
+            let t = self.path(&format!("{prefix}.{name}"), enc, file).0;
             if self.nested_ids.contains(&t) {
                 t
             } else {
