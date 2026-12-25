@@ -1,18 +1,22 @@
 //! Port of `cluster.go`: Louvain, oversized-community split, and stable community ids.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use gostd::strings::trim_space;
 
-use super::louvain::modularize;
-use crate::model::{Graph, Text};
+use super::louvain::{modularize, modularize_weighted};
+use crate::model::{Confidence, Graph, Text};
 
 /// Go `maxCommunityFraction` (cluster.go:14): communities larger than this share of the graph are
 /// split.
 const MAX_COMMUNITY_FRACTION: f64 = 0.25;
 /// Go `minSplitSize` (cluster.go:15): ...but only if they have at least this many nodes.
 const MIN_SPLIT_SIZE: i64 = 10;
+/// Upstream `_COHESION_SPLIT_THRESHOLD`: communities below this cohesion are split again...
+const COHESION_SPLIT_THRESHOLD: f64 = 0.05;
+/// ...if they have at least this many nodes (upstream `_COHESION_SPLIT_MIN_SIZE`).
+const COHESION_SPLIT_MIN_SIZE: usize = 50;
 /// Go `seed` (cluster.go:16).
 pub(super) const SEED: u64 = 42;
 
@@ -36,10 +40,11 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
         return BTreeMap::new();
     }
     let resolution = knobs.resolution.unwrap_or(1.0);
+    let weak = weak_pairs(g);
     let groups = if knobs.exclude_hubs > 0 {
-        without_hubs(g, knobs.exclude_hubs, resolution)
+        without_hubs(g, &weak, knobs.exclude_hubs, resolution)
     } else {
-        louvain(g, g.node_ids(), resolution)
+        louvain(g, &weak, g.node_ids(), resolution)
     };
 
     // Split any community that dominates the graph.
@@ -51,17 +56,52 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
     let mut last = Vec::new();
     for nodes in groups {
         if nodes.len() as i64 > max_size {
-            last.extend(split_oversized(g, nodes));
+            last.extend(split_oversized(g, &weak, nodes));
         } else {
             last.push(nodes);
         }
     }
-    reindex_by_size(last)
+    // Upstream's second pass, once: a hub such as a README can hold unrelated parts together.
+    let mut split = Vec::new();
+    for nodes in last {
+        if nodes.len() >= COHESION_SPLIT_MIN_SIZE && cohesion(g, &nodes) < COHESION_SPLIT_THRESHOLD
+        {
+            split.extend(split_oversized(g, &weak, nodes));
+        } else {
+            split.push(nodes);
+        }
+    }
+    reindex_by_size(split)
+}
+
+/// The node position pairs, lower first, that only AMBIGUOUS edges link. They count half in the
+/// partition (upstream `ambiguous_scale=0.5`, #4199).
+fn weak_pairs(g: &Graph) -> HashSet<(u32, u32)> {
+    let pair = |e: &crate::model::Edge| {
+        let (a, b) = (g.index(&e.source)?, g.index(&e.target)?);
+        Some((a.min(b), a.max(b)))
+    };
+    let (weak, strong): (Vec<_>, Vec<_>) = g
+        .edges()
+        .iter()
+        .partition(|e| e.confidence == Confidence::AMBIGUOUS);
+    let mut out: HashSet<(u32, u32)> = weak.into_iter().filter_map(pair).collect();
+    if !out.is_empty() {
+        for p in strong.into_iter().filter_map(pair) {
+            out.remove(&p);
+        }
+    }
+    out
 }
 
 /// Go `louvain` (cluster.go:44): Louvain over the induced subgraph on `node_set`, as string-ID
-/// groups.
-pub(super) fn louvain(g: &Graph, node_set: &[Text], resolution: f64) -> Vec<Vec<Text>> {
+/// groups. An edge of a `weak` pair weighs 0.5, any other 1.
+pub(super) fn louvain(
+    g: &Graph,
+    weak: &HashSet<(u32, u32)>,
+    node_set: &[Text],
+    resolution: f64,
+) -> Vec<Vec<Text>> {
     // Position in node_set of each graph node, -1 outside it.
     let mut local = vec![-1i64; g.num_nodes()];
     for (i, id) in node_set.iter().enumerate() {
@@ -80,7 +120,32 @@ pub(super) fn louvain(g: &Graph, node_set: &[Text], resolution: f64) -> Vec<Vec<
         }
     }
 
-    modularize(&adj, resolution)
+    let groups = if weak.is_empty() {
+        modularize(&adj, resolution)
+    } else {
+        // Position in the graph of each node of node_set that has a neighbour.
+        let at: Vec<u32> = node_set
+            .iter()
+            .map(|id| g.index(id).unwrap_or(u32::MAX))
+            .collect();
+        let w = adj
+            .iter()
+            .enumerate()
+            .flat_map(|(i, row)| {
+                let at = &at;
+                row.iter().map(move |&j| {
+                    let (a, b) = (at[i], at[j as usize]);
+                    if weak.contains(&(a.min(b), a.max(b))) {
+                        0.5
+                    } else {
+                        1.0
+                    }
+                })
+            })
+            .collect();
+        modularize_weighted(&adj, w, resolution)
+    };
+    groups
         .into_iter()
         .map(|comm| comm.into_iter().map(|n| node_set[n as usize]).collect())
         .collect()
@@ -89,7 +154,12 @@ pub(super) fn louvain(g: &Graph, node_set: &[Text], resolution: f64) -> Vec<Vec<
 /// Upstream `cluster()` with `exclude_hubs_percentile` (cluster.py, #919): hubs stay out of the
 /// partition and join the community most of their neighbours are in, as do the nodes whose only
 /// neighbours are hubs.
-fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<Text>> {
+fn without_hubs(
+    g: &Graph,
+    weak: &HashSet<(u32, u32)>,
+    percentile: i64,
+    resolution: f64,
+) -> Vec<Vec<Text>> {
     let ids = g.node_ids();
     let mut degrees: Vec<usize> = ids.iter().map(|id| g.degree(id)).collect();
     degrees.sort();
@@ -107,7 +177,7 @@ fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<Text>> {
         .filter(|&i| !hub[i] && !stranded[i])
         .map(|i| ids[i])
         .collect();
-    let mut groups = louvain(g, &kept, resolution);
+    let mut groups = louvain(g, weak, &kept, resolution);
 
     let mut community: Vec<Option<usize>> = vec![None; ids.len()];
     for (c, nodes) in groups.iter().enumerate() {
@@ -142,8 +212,8 @@ fn without_hubs(g: &Graph, percentile: i64, resolution: f64) -> Vec<Vec<Text>> {
 /// Go `splitOversized` (cluster.go:79): a second Louvain pass on a community's subgraph. If it
 /// doesn't break apart (or has no internal edges), the community is returned unchanged so the
 /// caller doesn't lose nodes.
-fn split_oversized(g: &Graph, nodes: Vec<Text>) -> Vec<Vec<Text>> {
-    let sub = louvain(g, &nodes, 1.0);
+fn split_oversized(g: &Graph, weak: &HashSet<(u32, u32)>, nodes: Vec<Text>) -> Vec<Vec<Text>> {
+    let sub = louvain(g, weak, &nodes, 1.0);
     if sub.len() <= 1 {
         return vec![nodes];
     }

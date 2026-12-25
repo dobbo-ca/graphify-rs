@@ -184,7 +184,7 @@ fn test_louvain_matches_gonum_golden() {
         let w = &want[c.name.as_str()];
         for _run in 0..2 {
             // same answer every run
-            let got = format_groups(&louvain(&c.g, c.g.node_ids(), 1.0));
+            let got = format_groups(&louvain(&c.g, &Default::default(), c.g.node_ids(), 1.0));
             assert_eq!(got, w[0], "{}: raw groups", c.name);
             let got = format_groups(&clustered(&c.g));
             assert_eq!(got, w[1], "{}: Cluster", c.name);
