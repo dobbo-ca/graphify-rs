@@ -107,6 +107,21 @@ fn test_opposite_and_one_word_longer_labels_stay_apart() {
         ("CURL_RTSPREQ_SET_PARAMETER", "CURL_RTSPREQ_GET_PARAMETER"),
         ("Copy buffer to cache", "Copy buffer from cache"),
         ("CURLOPT_SSL_VERIFYPEER", "CURLOPT_DOH_SSL_VERIFYPEER"),
+        ("SessionGetCookie", "SessionSetCookie"),
+        ("AutoScalingScaleInCooldown", "AutoScalingScaleOutCooldown"),
+        (
+            "ApplicationLoadBalancerInboundRule",
+            "ApplicationLoadBalancerOutboundRule",
+        ),
+        (
+            "PostgresConnectionPoolMinSize",
+            "PostgresConnectionPoolMaxSize",
+        ),
+        ("HTTPGetRequestHandler", "HTTPSetRequestHandler"),
+        (
+            "Employee onboarding checklist process",
+            "Employer onboarding checklist process",
+        ),
     ] {
         let nodes = [entity("x_one", a), entity("y_two", b)];
         assert_eq!(left(&nodes).len(), 2, "{a} / {b}");

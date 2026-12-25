@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
+use gostd::unicode::{category, is, is_number, is_upper};
 
 use super::dedup::{ENTROPY_THRESHOLD, Union, entropy, norm};
 use super::minhash::{BANDS, Hasher, ROWS};
@@ -110,10 +111,11 @@ fn numbers_differ(a: &str, b: &str) -> bool {
 }
 
 /// Upstream `_same_word_variant`: one word misspelt, not two words (#2576). Stricter: a changed
-/// first letter (in/out) or one letter of a short word (get/set) makes another word.
+/// first letter (in/out), a changed last letter (employee/employer) or one letter of a short
+/// word (get/set) makes another word.
 fn same_word(x: &str, y: &str) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (x.chars().collect(), y.chars().collect());
-    if a.first() != b.first() {
+    if a.first() != b.first() || (a.len() == b.len() && a[..a.len() - 1] == b[..b.len() - 1]) {
         return false;
     }
     if a.len() >= 5 && one_edit(&a, &b) {
@@ -127,8 +129,31 @@ fn same_word(x: &str, y: &str) -> bool {
     a.len().min(b.len()) >= 6 && jaro_winkler(&a, &b) >= MERGE_THRESHOLD
 }
 
+/// The label with a space at each camelCase hump, so `SessionGetCookie` is compared word by
+/// word. ponytail: a label fused in one case has no hump and is compared whole.
+fn humps(label: &str) -> String {
+    let chars: Vec<char> = label.chars().collect();
+    let lower = |c: char| category("Ll").is_some_and(|t| is(t, c));
+    let mut out = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        let hump = i > 0 && is_upper(c) && {
+            let p = chars[i - 1];
+            lower(p)
+                || is_number(p)
+                // The last capital of an acronym starts the next word: `HTTPServer`.
+                || is_upper(p) && chars.get(i + 1).is_some_and(|&n| lower(n))
+        };
+        if hump {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Upstream `_content_token_swap`: template siblings differ in a word (#2576). Stricter: no
-/// stopword is exempt (in, on, to, from), and an added word is a difference too.
+/// stopword is exempt (in, on, to, from), and an added word is a difference too. Takes the
+/// normalised `humps` of each label.
 fn words_differ(a: &str, b: &str) -> bool {
     let (x, y): (Vec<&str>, Vec<&str>) = (a.split(' ').collect(), b.split(' ').collect());
     if x.len() != y.len() {
@@ -145,7 +170,6 @@ fn same_entity(a: &str, b: &str) -> bool {
         || a.starts_with(b)
         || b.starts_with(a)
         || numbers_differ(a, b)
-        || words_differ(a, b)
     {
         return false;
     }
@@ -162,7 +186,8 @@ fn same_entity(a: &str, b: &str) -> bool {
 /// Upstream pass 2 over the semantic entities `nodes`.
 pub(super) fn fuzzy_pass(nodes: &[&Node], uf: &mut Union) {
     let mut seen: HashSet<String> = HashSet::new();
-    let mut candidates: Vec<(usize, String)> = Vec::new();
+    // Node position, normalised label, and its words for `words_differ`.
+    let mut candidates: Vec<(usize, String, String)> = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         let key = norm(&n.label);
         if !key.is_empty()
@@ -170,7 +195,7 @@ pub(super) fn fuzzy_pass(nodes: &[&Node], uf: &mut Union) {
             && seen.insert(key.clone())
             && entropy(&n.label) >= ENTROPY_THRESHOLD
         {
-            candidates.push((i, key));
+            candidates.push((i, key, norm(&humps(&n.label))));
         }
     }
     if candidates.len() < 2 {
@@ -183,7 +208,7 @@ pub(super) fn fuzzy_pass(nodes: &[&Node], uf: &mut Union) {
     // by the hundred thousand ever show up.
     // The candidate that last judged each one: a pair shares many bands.
     let mut judged = vec![usize::MAX; candidates.len()];
-    for (c, (i, label)) in candidates.iter().enumerate() {
+    for (c, (i, label, words)) in candidates.iter().enumerate() {
         // No spaces, so "graph extractor" and "graphextractor" share shingles.
         let text: String = label.chars().filter(|&c| c != ' ').collect();
         let at: Vec<usize> = text
@@ -200,8 +225,11 @@ pub(super) fn fuzzy_pass(nodes: &[&Node], uf: &mut Union) {
                 if std::mem::replace(&mut judged[d], c) == c {
                     continue;
                 }
-                let (j, other) = &candidates[d];
-                if uf.find(*i) != uf.find(*j) && same_entity(label, other) {
+                let (j, other, other_words) = &candidates[d];
+                if uf.find(*i) != uf.find(*j)
+                    && !words_differ(words, other_words)
+                    && same_entity(label, other)
+                {
                     uf.union(*j, *i);
                 }
             }
