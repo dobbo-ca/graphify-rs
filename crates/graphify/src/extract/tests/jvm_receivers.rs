@@ -271,6 +271,7 @@ fn test_a_java_parameter_hides_the_field_of_its_name() {
         "void go() { F f = (Name... name) -> name.trim(); }",
         "void go(L l) { for (String name : l) name.trim(); }",
         "void go() { try { a(); } catch (E name) { name.trim(); } }",
+        "void go() { try { a(); } catch (Name | E name) { name.trim(); } }",
         "void go() { try (R name = r()) { name.trim(); } }",
         "void go(Object o) { if (o instanceof String name) name.trim(); }",
         "void go(Object o) { switch (o) { case String name -> name.trim(); default -> {} } }",
@@ -293,6 +294,17 @@ fn test_a_java_parameter_hides_the_field_of_its_name() {
         "void go(String name) { this.name.trim(); }",
         "void set(String name) { }\n  void go() { name.trim(); }",
         "void go(L l) { for (Name name : l) name.trim(); }",
+        "void go(Object o) { if (o instanceof Name name) name.trim(); }",
+        "void go(Object o) { if (o instanceof final Name name) name.trim(); }",
+        "void go(Object o) { switch (o) { case Name name -> name.trim(); default -> {} } }",
+        "void go() { try { a(); } catch (Name name) { name.trim(); } }",
+        "void go() { try { a(); } catch (final Name name) { name.trim(); } }",
+        "void go() { try (Name name = x()) { name.trim(); } }",
+        "void go() { try (name) { name.trim(); } }",
+        "void go() { try (this.name) { name.trim(); } }",
+        "void go() { try (R x = r(); name) { name.trim(); } }",
+        "void go() { Name q = new Name(\"\"); try (q) { q.trim(); } }",
+        "void go(Name p) { try (p) { p.trim(); } }",
     ];
     for m in seen {
         let order = format!("class Order {{\n  private Name name;\n  {m}\n}}\n");
