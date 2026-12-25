@@ -71,7 +71,7 @@ RUN /out/oracle -gen /inputs && /out/oracle /inputs /go-out \
     && echo "$(find /inputs -type f | wc -l) inputs, $(find /go-out -type f | wc -l) outputs"
 
 # The checks run in the build, so a red check fails the build; a rerun of the same source is a
-# BuildKit cache hit. `lint` and `ci` are two CI jobs, to keep each one short.
+# BuildKit cache hit. `lint`, `ci` and `test-graphify` are three CI jobs, to keep each one short.
 FROM src AS lint
 # Build (go vet + go build) the Go oracle on every PR, so an oracle compile error shows on the PR.
 # Running it against Rust (`parity`) stays a main-only stage; BuildKit builds this in parallel.
@@ -97,13 +97,16 @@ RUN --mount=type=bind,from=gen-build,source=/out,target=/gen \
 COPY --from=deny /usr/local/cargo/bin/cargo-deny /usr/local/cargo/bin/
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     cargo deny --locked check
+# TEST_SCOPE: ci.yml passes --exclude=graphify, whose tests its `test-graphify` job runs. Empty by
+# default, so a build without it (a workflow from an older commit) still tests everything.
+ARG TEST_SCOPE=
 # /gotest holds the large Go test inputs (see the testinputs stage) and /ucd the pinned UCD files
 # (NormalizationTest.txt); a test that needs one panics if GOSTD_GOTEST or GOSTD_UCD is not set.
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     --mount=type=bind,from=testinputs,source=/gotest,target=/gotest \
     --mount=type=bind,from=ucd,source=/ucd,target=/ucd \
-    sh ci/fresh.sh && GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked --workspace
+    sh ci/fresh.sh && GOSTD_GOTEST=/gotest GOSTD_UCD=/ucd cargo test --locked --workspace $TEST_SCOPE
 # The slow regexp exhaustive test (ignored by default) runs in release mode.
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
@@ -114,6 +117,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && { grep -o -m1 -w sha_ni /proc/cpuinfo || echo "cpu: no sha_ni"; } \
     && GOSTD_SIMD=scalar cargo test --locked -p gostd --test sha256_sha256 --test sha256_tiers
+
+# The graphify tests, apart from `ci` to keep both jobs short. They need neither /gotest nor /ucd.
+FROM src AS test-graphify
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target,sharing=private \
+    sh ci/fresh.sh && cargo test --locked -p graphify
 
 # The full test suite on aarch64, natively: ci.yml runs this stage on an arm64 runner (#575:
 # under qemu-user it ran out of memory, and timed tests failed).
