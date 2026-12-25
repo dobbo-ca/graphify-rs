@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +52,7 @@ enum Tls {
 }
 
 /// Reads a `[scheme://][user[:password]@]host[:port]` URI. Errors name the host only, never the
-/// credentials: a scheme or port that is not one may be a piece of a password.
+/// credentials: a scheme, host or port that is not one may be a piece of a password.
 fn target(uri: &str, schemes: &[&str], port: u16) -> Result<Target, String> {
     let (scheme, rest) = uri.split_once("://").unwrap_or(("", uri));
     if !schemes.contains(&scheme) {
@@ -82,6 +82,11 @@ fn target(uri: &str, schemes: &[&str], port: u16) -> Result<Target, String> {
         "" => "localhost",
         h => h,
     };
+    // Only an IPv6 address, before its `%zone`, has colons: else an `@` may be mistyped as `:`.
+    let address = host.split('%').next().unwrap_or_default();
+    if host.contains(':') && address.parse::<Ipv6Addr>().is_err() {
+        return Err("--push: invalid host".to_string());
+    }
     let tls = match scheme.split_once('+') {
         Some((_, "s")) => Tls::Verified,
         Some(_) => Tls::AnyCertificate,
@@ -577,11 +582,12 @@ fn push(
 /// The server words part of the error: its control characters must not reach the terminal, nor
 /// the password if it repeats it.
 fn failed(server: &str, e: io::Error, password: Option<&str>) -> Error {
-    let mut e = e.to_string();
-    if let Some(p) = password {
-        e = e.replace(p, "***");
+    // Without control characters first: one inside a repeated password would hide it.
+    let printable = |s: &str| s.replace(char::is_control, "");
+    let mut e = printable(&e.to_string());
+    if let Some(p) = password.map(printable).filter(|p| !p.is_empty()) {
+        e = e.replace(&p, "***");
     }
-    e.retain(|c| !c.is_control());
     Error::Other(format!("push to {server}: {e}"))
 }
 

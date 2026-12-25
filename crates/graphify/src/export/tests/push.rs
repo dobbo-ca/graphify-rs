@@ -76,10 +76,10 @@ fn falkordb_push_trusts_neither_the_length_nor_the_text_of_a_reply() {
     let e = push(b"-ERR \x1b]0;owned\x07\r\n");
     assert_eq!(e, "push to FalkorDB: ERR ]0;owned");
     // A server that repeats the password.
-    let (port, _h) = server(b"-ERR args: hunter2\r\n", b"");
+    let (port, _h) = server(b"-ERR args: hunter2, hun\x01ter2\r\n", b"");
     let uri = format!("redis://u:hunter2@127.0.0.1:{port}");
     let e = push_to_falkordb(&json, &uri, None, None).expect_err("auth");
-    assert_eq!(e.to_string(), "push to FalkorDB: ERR args: ***");
+    assert_eq!(e.to_string(), "push to FalkorDB: ERR args: ***, ***");
     // A status line that does not end within 64 KiB.
     let long = format!("+{}\r\n", "a".repeat(1 << 16)).into_bytes();
     push(long.leak());
@@ -111,6 +111,8 @@ fn push_refuses_an_unencrypted_network_connection() {
         "http://u:secret@localhost",
         "u:secret://localhost",
         "bolt://u:secret",
+        "bolt://u:secret:localhost:7687",
+        "neo4j+s://u:secret:localhost",
     ] {
         let e = push_to_neo4j(&json, uri, None, Some("pw")).expect_err(uri);
         assert!(e.to_string().starts_with("--push: "), "{e}");
