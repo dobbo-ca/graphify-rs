@@ -113,3 +113,75 @@ fn test_references_context_of_templates_components_and_callbacks() {
         assert!(got.contains(&want), "{file}: {want:?} not in {got:?}");
     }
 }
+
+// #487: a signature over many lines. The references carry the line of the function, not of the
+// type name, and take its context all the same; the last position wins, as upstream.
+#[test]
+fn test_references_context_of_a_signature_over_many_lines() {
+    for (file, src) in [
+        (
+            "a.c",
+            "typedef struct Ret { int x; } Ret;\ntypedef struct Param { int x; } Param;\ntypedef struct Both { int x; } Both;\n\
+             Ret *\nmake(\n    Param *p)\n{\n    return 0;\n}\nBoth\nboth(\n    Both b)\n{\n    return b;\n}\n",
+        ),
+        (
+            "a.cpp",
+            "class Ret {};\nclass Param {};\nclass Both {};\n\
+             Ret *\nmake(\n    Param *p)\n{\n    return 0;\n}\nBoth\nboth(\n    Both b)\n{\n    return b;\n}\n",
+        ),
+    ] {
+        let got = contexts(file, src);
+        for w in [
+            ("Param", "parameter_type"),
+            ("Ret", "return_type"),
+            ("Both", "parameter_type"),
+        ] {
+            let w = (w.0.to_string(), w.1);
+            assert!(got.contains(&w), "{file}: {w:?} not in {got:?}");
+        }
+    }
+    crate::extract::kinds::register_kinds();
+    let files = [
+        (
+            "types.ts",
+            "export class Ret {}\nexport class Param {}\nexport class Inner {}\n",
+        ),
+        (
+            "use.ts",
+            "import { Ret, Param, Inner } from \"./types\";\nexport class A {\n  m(\n    p: Param,\n    q: Array<Inner>,\n  ): Ret { return null as any; }\n}\n",
+        ),
+    ];
+    let results = files.map(|(f, s)| file_from_bytes(f, s.as_bytes()));
+    let ext = resolve(&results, &files.map(|(f, _)| f.to_string()), 1);
+    for (target, context) in [
+        ("Param", "parameter_type"),
+        ("Inner", "generic_arg"),
+        ("Ret", "return_type"),
+    ] {
+        assert!(
+            ext.edges.iter().any(|e| e.relation.as_str() == "references"
+                && e.context == context
+                && ext
+                    .nodes
+                    .iter()
+                    .any(|n| n.id == e.target && n.label == target)),
+            "a.ts: {target} {context}"
+        );
+    }
+}
+
+// #487: a JS/TS decorator is `decorator`, not the position it is written in.
+#[test]
+fn test_references_context_of_a_decorator() {
+    let got = contexts(
+        "a.ts",
+        "@Cls()\nclass A {\n  @Prop() name: string;\n  m(@Par() p: string) {}\n}\n",
+    );
+    for target in ["Cls", "Prop", "Par"] {
+        assert!(
+            got.iter()
+                .any(|(t, c)| t.starts_with(target) && *c == "decorator"),
+            "{target}: {got:?}"
+        );
+    }
+}

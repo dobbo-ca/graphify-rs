@@ -79,10 +79,16 @@ pub struct Edge {
 
 /// The `context` values [`Edge`] holds; any other text is no context.
 pub fn context_of(s: &str) -> &'static str {
-    ["field", "generic_arg", "parameter_type", "return_type"]
-        .into_iter()
-        .find(|c| *c == s)
-        .unwrap_or("")
+    [
+        "decorator",
+        "field",
+        "generic_arg",
+        "parameter_type",
+        "return_type",
+    ]
+    .into_iter()
+    .find(|c| *c == s)
+    .unwrap_or("")
 }
 
 impl Edge {

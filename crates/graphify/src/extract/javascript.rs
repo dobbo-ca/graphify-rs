@@ -1656,8 +1656,13 @@ impl Js {
         if let Some(x) = e
             && (x.kind() == "identifier" || x.kind() == "property_identifier")
         {
+            let before = self.b.res.type_refs.len();
             self.b
                 .ref_(id, &node_text(x, src), "references", true, line(d));
+            // D-424: the position of the decorator says nothing about it
+            if let Some(t) = self.b.res.type_refs.get_mut(before) {
+                t.context = "decorator".to_string();
+            }
         }
     }
 
