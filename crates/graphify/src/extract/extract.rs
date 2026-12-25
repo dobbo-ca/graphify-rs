@@ -743,7 +743,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".rs" => super::rust::extract_rust(rel, src),
         ".h" if is_cpp_header(src) => super::cpp::extract_cpp(rel, src),
         ".h" | ".c" => super::c::extract_c(rel, src),
-        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" => {
+        ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" | ".ino" => {
             super::cpp::extract_cpp(rel, src)
         }
         ".java" => super::java::extract_java(rel, src),

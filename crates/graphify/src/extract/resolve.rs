@@ -6625,6 +6625,15 @@ impl<'a> Binder<'a, '_> {
                     );
                 } else if let Some(id) = cpp_nested.filter(|_| c.recv.contains("::")) {
                     tgt = id.to_string();
+                } else if let Some(id) = self.cpp.ns_callee(
+                    ids(self.global, &c.callee),
+                    (&c.caller_id, &c.recv, &c.callee, c.loc),
+                    &r.file,
+                    |id| (text(owner, id), text(id_file, id)),
+                ) {
+                    // #870: `util::helper()`, a function of the namespace `util`.
+                    tgt = id.to_string();
+                    conf = Confidence::EXTRACTED;
                 } else if let Some(m) = (!c.recv.is_empty() && is_jvm(&r.file))
                     .then(|| self.jvm_imp.get(&k2(&r.file, &c.recv)))
                     .flatten()
@@ -9968,7 +9977,7 @@ pub(crate) fn alnum(label: &str) -> String {
 fn is_c_source(ext: &str) -> bool {
     matches!(
         ext,
-        ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm" | ".cu" | ".metal"
+        ".c" | ".cc" | ".cpp" | ".cxx" | ".c++" | ".m" | ".mm" | ".cu" | ".metal" | ".ino"
     )
 }
 

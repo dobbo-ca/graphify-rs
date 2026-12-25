@@ -20,7 +20,7 @@ use gostd::path;
 
 use super::extract::Result;
 use super::resolve::{SYSTEM_DIRS, is_c_family};
-use crate::model::{Edge, Loc, Node, Relation};
+use crate::model::{Edge, Loc, Node, Relation, Text};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
 /// parameter) and the lines it is visible in.
@@ -51,6 +51,8 @@ pub(crate) struct CppTypes {
     classes: HashMap<String, HashSet<String>>,
     /// (function id, line, receiver) of the calls made with `.`.
     dots: HashSet<(String, u32, String)>,
+    /// The calls made with `::` (`util::helper()`), as `dots`.
+    scoped: HashSet<(String, u32, String)>,
     /// Calls in a local class's member function: `(caller, line, receiver)`, never typed.
     untyped: HashSet<(String, u32, String)>,
     /// Function id to the full path of the namespace it lies in (`proj::detail`; an anonymous
@@ -237,6 +239,15 @@ fn has_macro_type(sig: &str) -> bool {
 /// An anonymous namespace (`@anon`) in a path is that of `file`.
 fn anon(path: &str, file: &str) -> String {
     path.replace("@anon", &format!("@anon:{file}"))
+}
+
+/// The names of the namespace path `path`, without the anonymous namespace of `file`.
+fn ns_comps(path: &str, file: &str) -> Vec<String> {
+    let own_anon = format!("@anon:{file}");
+    path.split("::")
+        .filter(|c| !c.is_empty() && *c != own_anon)
+        .map(str::to_string)
+        .collect()
 }
 
 /// A file to itself and the files its `#include "..."` lines name, however far.
@@ -471,6 +482,11 @@ impl CppTypes {
                 ["D", id, line, recv] => {
                     if let Ok(line) = line.parse() {
                         x.dots.insert((id.to_string(), line, recv.to_string()));
+                    }
+                }
+                ["Q", id, line, recv] => {
+                    if let Ok(line) = line.parse() {
+                        x.scoped.insert((id.to_string(), line, recv.to_string()));
                     }
                 }
                 ["P", id, path] => {
@@ -997,25 +1013,8 @@ impl CppTypes {
         caller: &str,
         file: &str,
     ) -> bool {
-        let own_anon = format!("@anon:{file}");
-        let comps = |p: &str| -> Vec<String> {
-            p.split("::")
-                .filter(|c| !c.is_empty() && *c != own_anon)
-                .map(str::to_string)
-                .collect()
-        };
-        // A function declared `static` and defined later without it keeps internal linkage, when
-        // the declaration is in the definition's file or a file it includes.
-        let mut raw = self.paths.get(cand).cloned().unwrap_or_default();
-        if (self.statics.get(callee).and_then(|paths| paths.get(&raw)))
-            .is_some_and(|fs| self.closure.has_any(cand_file, fs))
-        {
-            if !raw.is_empty() {
-                raw.push_str("::");
-            }
-            raw.push_str(&format!("@anon:{cand_file}"));
-        }
-        let pc = comps(&raw);
+        let comps = |p: &str| ns_comps(p, file);
+        let pc = comps(&self.fn_path(cand, cand_file, callee));
         if pc.is_empty() {
             return true;
         }
@@ -1080,6 +1079,64 @@ impl CppTypes {
             }
         }
         false
+    }
+
+    /// The namespace path of the function `cand`, named `callee`, in `cand_file`.
+    fn fn_path(&self, cand: &str, cand_file: &str, callee: &str) -> String {
+        // A function declared `static` and defined later without it keeps internal linkage, when
+        // the declaration is in the definition's file or a file it includes.
+        let mut raw = self.paths.get(cand).cloned().unwrap_or_default();
+        if (self.statics.get(callee).and_then(|paths| paths.get(&raw)))
+            .is_some_and(|fs| self.closure.has_any(cand_file, fs))
+        {
+            if !raw.is_empty() {
+                raw.push_str("::");
+            }
+            raw.push_str(&format!("@anon:{cand_file}"));
+        }
+        raw
+    }
+
+    /// #870: the one function of `cands` (all defined with the callee's name) that a call
+    /// `recv::callee()` in `file` names, `recv` a namespace. The namespace is the nearest one of
+    /// that name from the caller's own outwards; `at` gives a function's owner and file. An
+    /// alias, or a name that is also a class, names nothing here.
+    pub(crate) fn ns_callee<'a>(
+        &self,
+        cands: &'a [Text],
+        (caller, recv, callee, loc): (&str, &str, &str, Loc),
+        file: &str,
+        at: impl Fn(&str) -> (&'a str, &'a str),
+    ) -> Option<&'a str> {
+        let key = (caller.to_string(), line_of(loc), recv.to_string());
+        if !self.scoped.contains(&key) {
+            return None;
+        }
+        let name = recv.trim_start_matches("::");
+        let (first, last) = (name.split("::").next()?, name.rsplit("::").next()?);
+        if self.aliases.contains_key(first) || self.is_class(last) {
+            return None;
+        }
+        let from = if name == recv {
+            ns_comps(self.paths.get(caller).map_or("", String::as_str), file)
+        } else {
+            Vec::new()
+        };
+        let path = (0..=from.len()).rev().find_map(|k| {
+            let mut p = from[..k].join("::");
+            if k > 0 {
+                p.push_str("::");
+            }
+            p.push_str(name);
+            self.declared.contains(&p).then_some(p)
+        })?;
+        let mut hits = cands.iter().map(|id| id.as_str()).filter(|id| {
+            let (owner, cand_file) = at(id);
+            ns_comps(&self.fn_path(id, cand_file, callee), file).join("::") == path
+                && self.fn_kind(id, owner, cand_file) == FnKind::Free
+        });
+        let one = hits.next()?;
+        hits.all(|id| id == one).then_some(one)
     }
 
     /// Whether `name` is a class, struct, union or enum some file defines (not a namespace).

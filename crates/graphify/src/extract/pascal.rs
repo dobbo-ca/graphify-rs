@@ -250,7 +250,7 @@ fn type_body(text: &str, start: usize) -> (usize, Vec<(usize, std::ops::Range<us
     let mut depth = 1;
     let mut methods = Vec::new();
     let mut pos = start;
-    while let Some(m) = TYPE_BODY.raw().find_submatch_index(text[pos..].as_bytes()) {
+    while let Some(m) = TYPE_BODY.raw().find_submatch_index(&text.as_bytes()[pos..]) {
         let at = pos;
         let s = at + m[0].unwrap().0;
         pos = at + m[0].unwrap().1;

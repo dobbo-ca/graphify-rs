@@ -19,7 +19,7 @@ fn by_ext(e: &str) -> &'static str {
         ".java" | ".kt" | ".kts" | ".scala" | ".sc" | ".groovy" | ".gradle" => "jvm",
         // C-family: shared headers, C/C++ mix
         ".c" | ".h" | ".cc" | ".cpp" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh"
-        | ".metal" | ".m" | ".mm" | ".swift" => "native",
+        | ".metal" | ".ino" | ".m" | ".mm" | ".swift" => "native",
         ".cs" | ".vb" | ".razor" | ".cshtml" | ".xaml" => "dotnet",
         // Ruby (.rake tasks are plain Ruby, #1784)
         ".rb" | ".rake" => "ruby",

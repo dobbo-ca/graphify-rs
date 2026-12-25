@@ -2152,3 +2152,156 @@ fn a_specialization_keeps_its_id_from_a_later_name() {
         "{nodes:?}"
     );
 }
+
+/// The `calls` of `files`, as `caller -> target`.
+fn calls(files: &[(&str, &str)]) -> Vec<String> {
+    (graph(files).1.iter())
+        .filter(|(_, r, _)| r == "calls")
+        .map(|(s, _, t)| format!("{s} -> {t}"))
+        .collect()
+}
+
+/// #870: `ns::f()` binds the function of that namespace in another file (upstream 0.9.133
+/// `test_cpp_member_call_by_receiver_type.py`, `test_cross_file_namespace_qualified_call_*`).
+#[test]
+fn a_namespace_qualified_call_binds_across_files() {
+    // A twin in another namespace, before or after, in the caller's file too.
+    let lib = ("lib.cpp", "namespace util { void helper() {} }\n");
+    let twin = "namespace misc { void helper() {} }\n";
+    let to = |files: &[(&str, &str)]| -> Vec<(String, String)> {
+        (raw(files).1.into_iter())
+            .filter(|(_, r, _)| r == "calls")
+            .map(|(s, _, t)| (s, t))
+            .collect()
+    };
+    let hit = [("main_cpp_run".to_string(), "lib_cpp_helper".to_string())];
+    let run = "void run() { util::helper(); }\n";
+    assert_eq!(to(&[lib, ("main.cpp", run)]), hit);
+    assert_eq!(to(&[lib, ("main.cpp", run), ("oth.cpp", twin)]), hit);
+    assert_eq!(to(&[lib, ("main.cpp", &format!("{twin}{run}"))]), hit);
+    // From inside a namespace, by a global name, and a definition outside its namespace block.
+    let app = "namespace app { void run() { ::util::helper(); } void go() { util::helper(); } }\n";
+    assert_eq!(
+        calls(&[lib, ("main.cpp", app)]),
+        ["go() -> helper()", "run() -> helper()"]
+    );
+    let split = [
+        ("u.h", "namespace util { void helper(); }\n"),
+        ("u.cpp", "#include \"u.h\"\nvoid util::helper() {}\n"),
+        ("main.cpp", run),
+        ("oth.cpp", twin),
+    ];
+    assert_eq!(calls(&split), ["run() -> util.helper()"]);
+}
+
+#[test]
+fn a_namespace_qualified_call_is_not_guessed() {
+    let calls = |a: &str, b: &str| calls(&[("a.cpp", a), ("b.cpp", b), ("c.cpp", "int z;\n")]);
+    let run = "void run() { util::helper(); }\n";
+    for (lib, main) in [
+        // Another namespace, a nearer `util` without the name, two definitions.
+        ("namespace misc { void helper() {} }\n", run),
+        (
+            "namespace util { void helper() {} }\nnamespace app { namespace util { int other() {} } }\n",
+            "namespace app { void run() { util::helper(); } }\n",
+        ),
+        // A `static` function of another file.
+        ("namespace util { static void helper() {} }\n", run),
+        // A receiver, not a namespace.
+        (
+            "namespace util { void helper() {} }\n",
+            "template <class T> void run(T util) { util.helper(); }\n",
+        ),
+    ] {
+        assert_eq!(calls(lib, main), [""; 0], "{lib}{main}");
+    }
+    let twice = "namespace util { void helper() {} }\n";
+    let got = graph(&[("a.cpp", twice), ("b.cpp", twice), ("c.cpp", run)]).1;
+    assert!(got.iter().all(|(_, r, _)| r != "calls"), "{got:?}");
+}
+
+/// #870: upstream 0.9.133 `test_cpp_constructor_initializer_calls.py` (#6131).
+#[test]
+fn an_initializer_list_call_belongs_to_the_constructor() {
+    let free = "int f() { return 0; }\nint g() { return 0; }\nint h() { return 0; }\n";
+    for (code, want) in [
+        (
+            "struct Base { Base(int) {} };\nstruct A : Base { A() : Base(f()), v(g()) { h(); } int v; };\n",
+            &["A.A() -> f()", "A.A() -> g()", "A.A() -> h()"][..],
+        ),
+        ("struct B { B(int); B() : B(f()) {} };\n", &["B.B() -> f()"]),
+        ("struct C { C() : w{f()} {} int w; };\n", &["C.C() -> f()"]),
+        (
+            "struct F { F() : v([] { return f(); }()) {} int v; };\n",
+            &["F.F() -> f()"],
+        ),
+        (
+            "struct G { G(); int v; };\nG::G() : v(f()) {}\n",
+            &["G::G() -> f()"],
+        ),
+        (
+            "template <class U> struct Box { Box(); int q; };\ntemplate <class U> Box<U>::Box() : q(f()) {}\n",
+            &["Box::Box() -> f()"],
+        ),
+        // A function-try-block: the list, the body and the handler.
+        (
+            "struct H { H(); int v; };\nH::H() try : v(f()) { g(); } catch (...) { h(); }\n",
+            &["H::H() -> f()", "H::H() -> g()", "H::H() -> h()"],
+        ),
+        (
+            "struct E { E() : v(own()) {} int own(); int v; };\n",
+            &["E.E() -> E.own()"],
+        ),
+        // A parameter, a lambda parameter, an init-capture and a member are no function.
+        ("struct P { P(int (*f)()) : v(f()) {} int v; };\n", &[]),
+        (
+            "struct P { P() : v([](auto f) { return f(); }(1)) {} int v; };\n",
+            &[],
+        ),
+        (
+            "struct P { P() : v([f = 3] { return f(); }()) {} int v; };\n",
+            &[],
+        ),
+        ("struct P { P() : f(2) {} int f; };\n", &[]),
+        // A local of the body hides nothing in the list.
+        (
+            "struct P { P() : v(f()) { auto f = 1; auto g = [] { return 0; }; v = g(); } int v; };\n",
+            &["P.P() -> f()"],
+        ),
+    ] {
+        assert_eq!(
+            calls(&[("a.cpp", &format!("{free}{code}"))]),
+            want,
+            "{code}"
+        );
+    }
+    let helper = (
+        "helper.hpp",
+        "class Helper { public: int make(); };\nclass Other { public: int make(); };\n",
+    );
+    let user = "#include \"helper.hpp\"\nstruct D { D(Helper& h) : v(h.make()) {} int v; };\n";
+    assert_eq!(
+        calls(&[helper, ("a.cpp", user)]),
+        ["D.D() -> Helper.make()"]
+    );
+}
+
+/// #870: upstream 0.9.133 `test_arduino_ino_extraction.py` (#6134).
+#[test]
+fn an_arduino_sketch_is_cpp() {
+    assert!(crate::detect::SUPPORTED_EXTENSIONS.contains(&".ino"));
+    let (nodes, edges) = graph(&[
+        ("blink.h", "void blink(int pin);\n"),
+        (
+            "blink.cpp",
+            "#include \"blink.h\"\nvoid blink(int pin) {}\n",
+        ),
+        (
+            "sketch.ino",
+            "#include \"blink.h\"\nvoid setup() {\n  blink(13);\n}\nvoid loop() {}\n",
+        ),
+    ]);
+    assert!(nodes.contains("loop()"), "{nodes:?}");
+    assert!(has(&edges, "sketch.ino", "imports", "blink.h"), "{edges:?}");
+    assert!(has(&edges, "setup()", "calls", "blink()"), "{edges:?}");
+}

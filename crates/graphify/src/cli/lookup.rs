@@ -1113,7 +1113,7 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
     let lang = match ext.as_str() {
         "c" => g::c::language(),
         "h" if !is_cpp_header(src.as_bytes()) => g::c::language(),
-        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" => {
+        "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" | "ino" => {
             g::cpp::language()
         }
         "cs" => g::csharp::language(),
