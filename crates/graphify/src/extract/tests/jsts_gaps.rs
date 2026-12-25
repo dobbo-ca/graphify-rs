@@ -451,6 +451,75 @@ fn an_inherited_member_of_a_static_this_is_static() {
     );
 }
 
+/// A static and an instance member of one name share a node, in either order.
+#[test]
+fn a_member_that_is_static_and_instance_fits_both() {
+    for swap in [false, true] {
+        let pair = |a: &str, b: &str| {
+            if swap {
+                format!("{b} {a}")
+            } else {
+                format!("{a} {b}")
+            }
+        };
+        let compare = pair("compare(o: any) {}", "static compare(a: any, b: any) {}");
+        let base =
+            format!("export class Base {{ {compare} protected log() {{}} static create() {{}} }}");
+        let from = pair("static from() { this.create(); }", "from() { this.log(); }");
+        let child = format!(
+            "import {{ Base }} from './base';\nexport class V extends Base {{ {from}\n\
+             static sort(xs: any[]) {{ return xs.sort((a, b) => this.compare(a, b)); }}\n\
+             gt(o: any) {{ return this.compare(o); }} }}"
+        );
+        let (_, calls) = graph(&[("base.ts", &base), ("c.ts", &child)]);
+        assert_eq!(
+            calls,
+            [
+                call("V.sort()", "base.ts:Base.compare()"),
+                call("V.gt()", "base.ts:Base.compare()"),
+                call("V.from()", "base.ts:Base.create()"),
+                call("V.from()", "base.ts:Base.log()"),
+            ]
+            .into(),
+            "swap: {swap}"
+        );
+    }
+}
+
+#[test]
+fn a_class_of_a_function_scope_is_the_class() {
+    let (_, calls) = graph(&[(
+        "a.js",
+        "(function () { class Mod { static s() {} } function run() { Mod.s(); }\n\
+         class Two { static t() { Mod.s(); Two.u(); } static u() {} } })();",
+    )]);
+    assert_eq!(
+        calls,
+        [
+            call("run()", "Mod.s()"),
+            call("Two.t()", "Mod.s()"),
+            call("Two.t()", "Two.u()"),
+        ]
+        .into()
+    );
+    let cb = "describe('x', () => { class Repo { static staticSave() {} }\n\
+              function run() { Repo.staticSave(); } });";
+    // The local class, not the imported one.
+    for src in [
+        cb.to_string(),
+        format!("import {{ Repo }} from './repo';\n{cb}"),
+    ] {
+        let (_, calls) = graph(&[("repo.ts", REPO), ("a.ts", &src)]);
+        assert_eq!(calls, [call("run()", "Repo.staticSave()")].into(), "{src}");
+    }
+    // A local class without the member names no other class's.
+    let got = static_callers(
+        "import { Repo } from './repo';\n\
+         export function run() { class Repo { static other() {} } Repo.staticSave(); }",
+    );
+    assert!(got.is_empty(), "{got:?}");
+}
+
 // Upstream 0.9.133 `test_js_require_in_expression.py` (#5731, #5799).
 #[test]
 fn a_require_anywhere_in_a_function_is_the_functions_import() {

@@ -1316,10 +1316,9 @@ impl Js {
             let mid = self.b.id(&[&name, &mname]);
             // The class owns an id another symbol took first too, as upstream.
             push_method(&mut self.b, &class_id, &mid, line(m));
-            self.ts_class_of.insert(
-                mid.clone(),
-                (class_id.clone(), child_by_kind(m, "static").is_some()),
-            );
+            let is_static = child_by_kind(m, "static").is_some();
+            self.ts_class_of
+                .insert(mid.clone(), (class_id.clone(), is_static));
             // An overload's node sits at its first signature.
             if !self.b.seen.contains(&mid) {
                 let owner = if in_err { "" } else { &name };
@@ -1330,14 +1329,17 @@ impl Js {
                     name: (&mname).into(),
                     file: (&self.b.file).into(),
                     is_abstract: m.kind() != "method_definition" && !field_fn,
-                    is_static: child_by_kind(m, "static").is_some(),
+                    is_static,
+                    is_instance: !is_static,
                     ..Def::default()
                 });
-            } else if m.kind() == "method_definition" || field_fn {
+            } else if let Some(d) = self.b.res.defs.iter_mut().rev().find(|d| d.id == mid) {
                 // The implementation after overload signatures is no abstract method.
-                if let Some(d) = self.b.res.defs.iter_mut().rev().find(|d| d.id == mid) {
+                if m.kind() == "method_definition" || field_fn {
                     d.is_abstract = false;
                 }
+                d.is_static |= is_static;
+                d.is_instance |= !is_static;
             }
             if !field_fn {
                 self.js_decorators(&mid, m, src);
@@ -2182,6 +2184,7 @@ impl Js {
                 id: (&id).into(),
                 name: name.into(),
                 file: (&self.b.file).into(),
+                is_instance: true,
                 ..Def::default()
             });
         } else if kind == "object"

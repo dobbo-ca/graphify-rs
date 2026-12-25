@@ -45,6 +45,8 @@ pub struct Def {
     /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
     /// reached without an instance. Or a `static` member of a JS or TS class (#862).
     pub is_static: bool,
+    /// #862: an instance member of a JS or TS class. One node can be a static member too.
+    pub is_instance: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
 }
@@ -77,6 +79,7 @@ gostd::json_fields!(decode Def, "extract.Def", {
     returns => "Returns" omitempty,
     inner => "Inner" omitempty,
     is_static => "Static" omitempty,
+    is_instance => "Instance" omitempty,
     extension => "Extension" omitempty,
 });
 

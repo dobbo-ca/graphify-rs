@@ -59,6 +59,7 @@ fn full() -> Result {
                 returns: s(7).into(),
                 inner: true,
                 is_static: true,
+                is_instance: true,
                 extension: true,
             },
             Def {

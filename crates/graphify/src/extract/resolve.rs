@@ -604,6 +604,7 @@ fn resolve_all(
     // D-394: see `Def::inner`, `Def::is_static` and `Def::extension`.
     let mut kt_inner: HashSet<&str> = HashSet::new();
     let mut kt_static: HashSet<&str> = HashSet::new();
+    let mut js_instance: HashSet<&str> = HashSet::new();
     let mut kt_ext: HashSet<&str> = HashSet::new();
     let mut py_stubs: HashSet<Text> = HashSet::new();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
@@ -626,6 +627,9 @@ fn resolve_all(
                 }
                 if d.is_static {
                     kt_static.insert(&d.id);
+                }
+                if d.is_instance {
+                    js_instance.insert(&d.id);
                 }
                 if d.extension {
                     kt_ext.insert(&d.id);
@@ -2324,6 +2328,7 @@ fn resolve_all(
         nested: &nested,
         kt_inner: &kt_inner,
         kt_static: &kt_static,
+        js_instance: &js_instance,
         kt_ext: &kt_ext,
         stubs: &py_stubs,
         inner: &inner,
@@ -5109,6 +5114,8 @@ struct Binder<'a, 'j> {
     kt_inner: &'a HashSet<&'a str>,
     /// D-394: the Kotlin `object`s, the functions of the companions, and the `static` methods.
     kt_static: &'a HashSet<&'a str>,
+    /// #862: the instance members of the JS/TS classes.
+    js_instance: &'a HashSet<&'a str>,
     /// D-394: the Kotlin extension functions that a type declares.
     kt_ext: &'a HashSet<&'a str>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
@@ -6211,13 +6218,17 @@ impl<'a> Binder<'a, '_> {
                     conf = Confidence::EXTRACTED;
                 } else if is_self {
                     // #862: an inherited JS/TS member of `this` is static when the caller is.
-                    // One of its own class is taken as it is: a static and an instance member
-                    // of one name share a node.
-                    let is_static = |id: &str| self.kt_static.contains(id);
+                    // A static and an instance member of one name share a node, which fits both.
+                    let kinds =
+                        |id: &str| [self.kt_static, self.js_instance].map(|s| s.contains(id));
+                    let from = kinds(&c.caller_id);
                     let fits = |id: &str| {
                         sup || langfamily::of(&r.file) != "jsts"
                             || text(owner, id) == self_class()
-                            || is_static(id) == is_static(&c.caller_id)
+                            || !matches!(
+                                (from, kinds(id)),
+                                ([true, false], [false, true]) | ([false, true], [true, false])
+                            )
                     };
                     tgt = self_target_where(
                         self_class(),
