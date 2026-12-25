@@ -1,0 +1,27 @@
+diff --git a/crates/graphify/src/analyze/questions.rs b/crates/graphify/src/analyze/questions.rs
+index c62f47b2..e227825e 100644
+--- a/crates/graphify/src/analyze/questions.rs
++++ b/crates/graphify/src/analyze/questions.rs
+@@ -253,7 +253,7 @@ fn betweenness(g: &Graph) -> Vec<f64> {
+     // Each search has its own state; the scores are added in the order of the sources, so the sums
+     // do not depend on the threads. A small graph is not worth a thread.
+     let workers = if n > SAMPLE_ABOVE {
+-        std::thread::available_parallelism().map_or(1, |w| w.get().min(MAX_SEARCHES))
++        std::thread::available_parallelism().map_or(1, |w| w.get().min(MAX_SEARCHES).min(4))
+     } else {
+         1
+     };
+diff --git a/crates/graphify/src/cli/main.rs b/crates/graphify/src/cli/main.rs
+index 30af8c63..8256a649 100644
+--- a/crates/graphify/src/cli/main.rs
++++ b/crates/graphify/src/cli/main.rs
+@@ -72,6 +72,9 @@ pub(crate) type ParseFn<'a> = dyn Fn(&str, &[u8]) -> ExtractResult + Sync + 'a;
+ 
+ /// The worker count of every fan-out: Go's GOMAXPROCS, which is `runtime.NumCPU()` (plan R5).
+ fn workers() -> usize {
++    if let Some(n) = std::env::var("GW").ok().and_then(|v| v.parse().ok()) {
++        return n; // WIP, profiling only: the worker count
++    }
+     thread::available_parallelism().map_or(1, |n| n.get())
+ }
+ 
