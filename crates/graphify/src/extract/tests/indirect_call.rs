@@ -200,6 +200,10 @@ def nest():
     run(inner)
     from b import late as l8
     run(l8)
+def deco():
+    def cb(): pass
+    cb = run(cb)
+    run(cb)
 class C:
     def go(self):
         run(self.cb)
@@ -215,6 +219,7 @@ class C:
         got,
         [
             ("C.go()", "other()"),
+            ("deco()", "cb()"),
             ("f()", "local()"),
             ("f()", "work()"),
             ("nest()", "inner()"),
@@ -235,6 +240,7 @@ class C:
         "free = make()\ndef f(): run(free)\n",
         "from sqlalchemy import free\ndef f(): run(free)\n",
         "from b import work\ndef f():\n    run(work)\n    work(1)\n",
+        "def f():\n    def cb(): pass\n    cb = 3\n    run(cb)\n",
     ] {
         let edges = extract_all(&[b, ("a.py", body)]);
         assert!(indirect(&edges).is_empty(), "{body}\n{edges:?}");

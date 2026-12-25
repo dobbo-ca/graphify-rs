@@ -1113,7 +1113,9 @@ impl<'t> Py<'t> {
             let n = self.b.res.calls.len();
             let mut modname;
             if c.arg {
-                if py_shadowed(&shadows, &c.callee, c.at as usize) {
+                if py_shadowed(&shadows, &c.callee, c.at as usize)
+                    || py_shadowed(&shadows, &format!("={}", c.callee), c.at as usize)
+                {
                     continue;
                 }
                 let mut up = py_chain(&parent, &c.caller);
@@ -2232,7 +2234,8 @@ type PyShadows = HashMap<String, Vec<(usize, usize, bool)>>;
 /// comprehension variable, unless an assignment takes it from that very name
 /// (`core = nx.core`). Defaults and decorators are outside the range of their def. With `recv` the
 /// name is the receiver of a member call (upstream #6163), which every local hides, a def and a
-/// `match` capture too.
+/// `match` capture too. Without `recv`, the key `=name` holds the scopes that bind a def or an import
+/// of the name and assign it something else too (#929).
 fn py_shadows(func: Node<'_>, src: &[u8], recv: bool) -> PyShadows {
     let mut out = PyShadows::new();
     super::builder::walk(Some(func), |c| {
@@ -2345,6 +2348,10 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], recv: bool, out: &mut PyShadows
     }
     rebound.extend(global);
     for n in &hidden {
+        if !recv && rebound.contains(n) && !params.contains(n) && !same.contains(n) {
+            let r = out.entry(format!("={n}")).or_default();
+            r.push((range.0, range.1, true));
+        }
         if !rebound.contains(n) && (recv || params.contains(n) || !same.contains(n)) {
             out.entry(n.clone())
                 .or_default()
