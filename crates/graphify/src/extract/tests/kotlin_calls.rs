@@ -582,3 +582,89 @@ class Second : Parent {
         ]
     );
 }
+
+/// The `dispatches_to` edges of the one file `src` as `line line`.
+fn dispatches(src: &str) -> Vec<String> {
+    let at = |s: &str| s.rsplit('@').next().unwrap_or_default().to_string();
+    (edges(&run(&[("A.kt", src)]), &["dispatches_to"]).iter())
+        .map(|e| {
+            let p: Vec<_> = e.split(' ').collect();
+            format!("{} {}", at(p[0]), at(p[2]))
+        })
+        .collect()
+}
+
+#[test]
+fn test_dispatch_goes_to_the_override_of_the_signature() {
+    let repo = "interface Repo {
+    fun find(id: Int): Int
+    fun find(name: String): Int { return 0 }
+}
+";
+    // A helper declared before the override.
+    let helper = "interface Source { fun load(p: String) }
+class FileSource : Source {
+    private fun load(p: String, retries: Int) {}
+    override fun load(p: String) {}
+}
+";
+    assert_eq!(dispatches(helper), ["L1 L4"]);
+    // Only the second overload has an override.
+    let one = "class Impl : Repo { override fun find(name: String): Int { return 1 } }\n";
+    assert_eq!(dispatches(&format!("{repo}{one}")), ["L3 L5"]);
+    // Both, in the other order.
+    let both = "class Impl : Repo {
+    override fun find(name: String): Int { return 1 }
+    override fun find(id: Int): Int { return 1 }
+}
+";
+    assert_eq!(dispatches(&format!("{repo}{both}")), ["L2 L7", "L3 L6"]);
+    // The base class has the override of `find(Int)`; a `Long` one is of another interface.
+    let other = "class Impl : Base(), Repo {
+    override fun find(id: Long): Int { return 1 }
+    fun find(id: Int, deep: Boolean): Int { return 1 }
+    companion object { fun find(id: Int): Int { return 1 } }
+}
+";
+    assert_eq!(dispatches(&format!("{repo}{other}")), [""; 0]);
+}
+
+#[test]
+fn test_dispatch_through_type_parameters() {
+    let store = "interface Store<K, V> {
+    fun put(key: K, value: V)
+    fun put(all: Map<K, V>)
+    fun <T> put(kind: Class<T>)
+}
+class Users : Store<Id, User> {
+    fun put(user: User) {}
+    override fun put(all: Map<Id, User>) {}
+    override fun <T> put(kind: Class<T>) {}
+    override fun put(key: Id, value: User) {}
+}
+";
+    assert_eq!(dispatches(store), ["L2 L10", "L3 L8", "L4 L9"]);
+    // Either can be `T`.
+    let tie = "interface Sink<T> { fun put(x: T) }
+class Both : Sink<Int>, Other {
+    override fun put(x: String) {}
+    override fun put(x: Int) {}
+}
+";
+    assert_eq!(dispatches(tie), [""; 0]);
+}
+
+#[test]
+fn test_an_overload_delegates_beside_another_type_with_the_name() {
+    let got = calls(
+        "interface Repo { fun load(id: Int): Int }
+class Impl(val r: Repo) : Repo {
+    fun load(id: Int, force: Boolean): Int { return 1 }
+    override fun load(id: Int): Int { return load(id, false) }
+    fun other(id: Int) { r.run { load(id) } }
+    fun none() { load() }
+}
+",
+    );
+    assert_eq!(got, ["load()@L4 load()@L3"]);
+}
