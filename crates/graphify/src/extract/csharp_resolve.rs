@@ -629,7 +629,9 @@ impl CsIndex<'_> {
         let files = self.field_files.get(&format!("{o}\0{name}\0{typ}"));
         let at = files.map_or(file, |fs| {
             let own = fs.iter().find(|f| project(f) == project(file));
-            own.unwrap_or(&fs[0])
+            // A file in no project does not say whose types it reads: the caller's does.
+            let other = || Some(&fs[0]).filter(|f| !project(f).is_empty());
+            own.or_else(other).map_or(file, |f| f)
         });
         self.resolve_type(typ, o, at)
     }
@@ -907,8 +909,12 @@ impl CsIndex<'_> {
                 _ => String::new(),
             },
             None if ret.is_empty() => String::new(),
-            // D-233: the type is one of the project of M, not of the caller's.
-            None => self.type_named(ret, decl, declared),
+            // D-233: the type is one of the project of M, not of the caller's. A file in no
+            // project does not say which: the caller's does.
+            None => {
+                let none = super::idsalt::cs_project(declared, &self.projects).is_empty();
+                self.type_named(ret, decl, if none { file } else { declared })
+            }
         }
     }
 

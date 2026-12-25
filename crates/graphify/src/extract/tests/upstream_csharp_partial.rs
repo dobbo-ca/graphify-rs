@@ -625,3 +625,49 @@ fn a_declared_type_is_read_in_the_project_that_declares_it() {
         }
     }
 }
+
+/// D-233: a type that a file of no project declares (linked into several) is the caller's.
+#[test]
+fn a_declared_type_in_a_file_of_no_project_is_the_callers() {
+    let proj = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n";
+    let program = |m: &str| {
+        format!(
+            "public partial class Program {{ public partial class Options {{ public void {m}() {{}} public void Same() {{}} }} }}\n"
+        )
+    };
+    let shared = "public partial class Program { public Options Opt; }\n\
+        public class Sub : Program { public static Sub One; }\n\
+        public class Svc { public static Program.Options Make() { return null; } }\n";
+    let user = |p: &str, m: &str| {
+        format!(
+            "class U{p} {{ void Ret() {{ var o = Svc.Make(); o.{m}(); o.Same(); }} void Field(Sub s) {{ s.Opt.{m}(); s.Opt.Same(); }} void Path() {{ Sub.One.Opt.{m}(); }} }}\n"
+        )
+    };
+    let (a, c) = (program("A"), program("C"));
+    let (ua, uc) = (user("P1", "A"), user("P2", "C"));
+    // Another file of no project has the same path: it is not the caller's.
+    let stray = program("Old");
+    let mut srcs = [
+        ("P1/P1.csproj", proj),
+        ("P1/Program.cs", &a),
+        ("P1/U.cs", &ua),
+        ("P2/P2.csproj", proj),
+        ("P2/Program.cs", &c),
+        ("P2/U.cs", &uc),
+        ("Shared/Svc.cs", shared),
+        ("Attic/Program.cs", &stray),
+    ];
+    for _ in 0..2 {
+        let ext = run(&srcs);
+        for (p, m) in [("P1", "A"), ("P2", "C")] {
+            let own = format!("Options.{m}() {p}/Program.cs");
+            let same = format!("Options.Same() {p}/Program.cs");
+            let of = |f: &str| called(&ext, &format!("U{p}.{f}()"));
+            let make = "Svc.Make() Shared/Svc.cs";
+            assert_eq!(of("Ret"), [&*own, &same, make], "{p}");
+            assert_eq!(of("Field"), [&*own, &same], "{p}");
+            assert_eq!(of("Path"), [&*own], "{p}");
+        }
+        srcs.reverse();
+    }
+}
