@@ -7,6 +7,7 @@ mod semantic;
 
 pub use bedrock::BedrockBackend;
 pub use cleanup::{MAX_EDGES, valid_id};
+pub(crate) use semantic::Lookup;
 pub use semantic::{
     Backend, CONCEPT_TYPE, Cache, Config, Entry, Error, Fragments, MAX_NOTE_BYTES, Note,
     RATIONALE_TYPE, enrich, replay,
