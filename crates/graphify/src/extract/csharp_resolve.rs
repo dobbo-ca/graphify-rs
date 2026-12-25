@@ -62,6 +62,8 @@ pub(crate) struct CsIndex<'a> {
     aliased: HashSet<String>,
     /// file\0alias a using of the file declares, and file
     alias_in: HashSet<String>,
+    /// #674: the files whose aliases may not be those built (`E`)
+    doubt: HashSet<&'a str>,
     /// type id\0name of a type nested in it
     nested: HashSet<String>,
     /// #493: type id\0name -> the id of the type of that name nested in it
@@ -176,6 +178,7 @@ pub(crate) fn new_cs_index<'a>(
         alias: HashMap::new(),
         aliased: HashSet::new(),
         alias_in: HashSet::new(),
+        doubt: HashSet::new(),
         nested: HashSet::new(),
         nested_id: HashMap::new(),
         nested_ids: HashSet::new(),
@@ -407,6 +410,9 @@ pub(crate) fn new_cs_index<'a>(
                     if around >= 64 {
                         x.deep.insert(id.to_string());
                     }
+                }
+                ["E"] => {
+                    x.doubt.insert(&r.file);
                 }
                 ["D", id] => {
                     x.delegates.insert(id.to_string());
@@ -1461,7 +1467,11 @@ impl CsIndex<'_> {
         let cands = list(&self.by_name, name);
         if prefix.is_empty() && !lexical && cands.is_empty() && !self.nested_in.contains_key(name) {
             // #871: no type has the name, so what is in scope is a `using` alias.
-            return (self.resolve(name, enc, false), Confidence::EXTRACTED);
+            let tgt = match self.doubt.contains(file) {
+                true => String::new(),
+                false => self.resolve(name, enc, false),
+            };
+            return (tgt, Confidence::EXTRACTED);
         }
         let in_ns = |id: &str| text(&self.ns, id) == prefix;
         let last = prefix.rfind('.').map_or(prefix, |i| &prefix[i + 1..]);

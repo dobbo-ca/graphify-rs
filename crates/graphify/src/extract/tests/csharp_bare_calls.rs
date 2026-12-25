@@ -1029,6 +1029,6 @@ fn a_reference_through_a_using_alias_binds_its_type() {
     let own = "using F = App.Foo;\nnamespace Q { public class F {} public class U : F {} }\n";
     assert_eq!(with(own), ["U inherits F[U.cs]"]);
     // In an `#if` the alias may not be the one built.
-    let doubt = "#if X\nusing F = App.Foo;\n#endif\nnamespace Q { public class U : F {} }\n";
+    let doubt = "#if X\nusing F = App.Foo;\n#endif\nnamespace Q { public class U : F { void R() { new F(); } } }\n";
     assert_eq!(with(doubt), ["U inherits F[]"]);
 }
