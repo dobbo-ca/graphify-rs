@@ -232,7 +232,7 @@ pub fn isolated_nodes(g: &Graph) -> Vec<&Text> {
                 && !is_concept_node(g, id)
                 && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
                 && n.file_type != "rationale"
-                // D-265, D-340, D-390: always a leaf, so no sign of a missing edge.
+                // D-265, D-340, D-390, D-391: always a leaf, so no sign of a missing edge.
                 && !is_value(&n.attributes)
         })
         .collect()

@@ -169,10 +169,10 @@ fn test_receiver_qualified_calls_are_not_rebound_to_the_own_type() {
 // them, no `defines` edge, and records no call made inside them).
 // ---------------------------------------------------------------------------
 
-// pins Go v0.12.0; upstream 0.9.107 differs -> P3
+// D-391; upstream 0.9.107 makes no node
 #[test]
-fn test_a_field_alone_makes_no_member_node_but_keeps_its_type_reference() {
-    // Fields are out for now, and the reference to a field's type is untouched.
+fn test_a_field_alone_makes_a_member_node_and_keeps_its_type_reference() {
+    // The reference to a field's type is untouched.
     let ext = run(&[(
         "S.cs",
         r#"public class Runner {
@@ -181,7 +181,10 @@ fn test_a_field_alone_makes_no_member_node_but_keeps_its_type_reference() {
 public class Worker { }
 "#,
     )]);
-    assert!(pairs(&ext, "defines").is_empty());
+    assert_eq!(
+        pairs(&ext, "defines"),
+        [("Runner".to_string(), "Runner._worker".to_string())].into()
+    );
     // Upstream also asserts the edge's context is "field"; a Go edge has no context.
     assert!(has_edge(&ext, "Runner", "references", "Worker"));
 }

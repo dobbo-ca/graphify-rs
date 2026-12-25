@@ -21,6 +21,7 @@ use arborist::{Language, Node};
 use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
+use super::resolve::stub_id;
 use crate::idutil::{make_id, salt_id};
 use crate::model::{
     Confidence, Edge, File, Loc, MEMBER_VALUE, Relation, file_of, line as model_line, rel,
@@ -127,13 +128,8 @@ impl Builder {
     /// D-390: a node `Owner.name` and a `defines` edge from its owner for each kept field. Last of
     /// all, so each steps aside for every other node of the file. No `Def`: nothing binds to one.
     pub(crate) fn flush_fields(&mut self) {
-        // The ids of the stubs the resolver may make for a referenced type (as `member_id`).
-        let stubs: HashSet<String> = (self.res.type_refs.iter())
-            .map(|t| match t.qual.as_str() {
-                "" => make_id(&[&t.file, &t.name]),
-                q => make_id(&[&t.file, &format!("{q}.{}", t.name)]),
-            })
-            .collect();
+        // The ids of the stubs the resolver may make for a referenced type.
+        let stubs: HashSet<String> = self.res.type_refs.iter().map(stub_id).collect();
         let mut done = HashSet::new();
         for (owner_id, owner, name, kind, loc) in std::mem::take(&mut self.fields) {
             if !done.insert((owner_id.clone(), name.clone())) {

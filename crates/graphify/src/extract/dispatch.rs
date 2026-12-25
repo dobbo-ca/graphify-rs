@@ -69,7 +69,7 @@ fn resolve_dispatch(
     // The last node of an id, kept only when it is a C# one: every use below asks for that.
     let mut node: HashMap<&str, &Node> = HashMap::new();
     for n in nodes.iter().flatten() {
-        // D-390: a field named like a method is no candidate.
+        // D-390, D-391: a field named like a method is no candidate.
         if is_value(&n.attributes) {
             continue;
         }

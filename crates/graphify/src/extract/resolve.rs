@@ -1595,13 +1595,7 @@ fn resolve_all(
                 } else {
                     t.name.to_string()
                 };
-                tgt = if std_ref {
-                    make_id(&["std", &label])
-                } else if t.bare {
-                    make_id(&[&label])
-                } else {
-                    make_id(&[&t.file, &label])
-                };
+                tgt = stub_id(t);
                 // Upstream finds the referrer itself under that id: a reference to itself.
                 if c_fam && tgt == t.from_id {
                     continue;
@@ -2452,9 +2446,9 @@ fn resolve_all(
     (nodes, edges)
 }
 
-/// D-265, D-390: takes out a Python variable, field or Enum member, or a Java field, whose id a
-/// node of another file or a stub also has (`a.py`'s `b_py` and the file `a/py/b.py`), with its
-/// edge: an earlier node never loses its id to one.
+/// D-265, D-390, D-391: takes out a Python variable, field or Enum member, or a Java or C# field,
+/// whose id a node of another file or a stub also has (`a.py`'s `b_py` and the file `a/py/b.py`),
+/// with its edge: an earlier node never loses its id to one.
 fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     // JS/TS consts (D-340) do not step aside here.
     let is_value =
@@ -7793,6 +7787,19 @@ fn py_file_is_module(file: &str, spec: &str) -> bool {
 /// Go `isLocalSource`: a Terraform module source that is a local path.
 fn is_local_source(s: &str) -> bool {
     s == "." || s == ".." || s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
+}
+
+/// The id of the stub the resolver makes for `t` when nothing of the corpus is its type.
+pub(crate) fn stub_id(t: &TypeRef) -> String {
+    if !t.qual.is_empty() && t.file.ends_with(".go") {
+        make_id(&[&t.file, &format!("{}.{}", t.qual, t.name)])
+    } else if t.qual == "std" && is_c_family(&t.file) {
+        make_id(&["std", &t.name])
+    } else if t.bare {
+        make_id(&[&t.name])
+    } else {
+        make_id(&[&t.file, &t.name])
+    }
 }
 
 /// Go `typeDefs` (`resolve.go:1570`): the ids that are `make_id(file of id, name)`, i.e. a type

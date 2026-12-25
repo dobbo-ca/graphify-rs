@@ -16,7 +16,8 @@ pub const PY_VALUE: &str = "py_value";
 /// D-340: as [`PY_VALUE`], for a JS/TS module-level const or let that nothing else makes a node.
 pub const JS_VALUE: &str = "js_value";
 
-/// D-390: the same mark for a Java field, constant or record component (`field`, `const`).
+/// D-390, D-391: the same mark for a Java field, constant or record component (`field`, `const`)
+/// and a C# field, constant or event (`field`, `const`, `event`).
 pub const MEMBER_VALUE: &str = "member_value";
 
 /// A node marked [`PY_VALUE`], [`JS_VALUE`] or [`MEMBER_VALUE`], by its attributes.
