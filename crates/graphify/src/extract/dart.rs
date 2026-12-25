@@ -467,7 +467,7 @@ impl Dart<'_> {
             weight: 1.0,
             source_file: file_of(self.rel),
             source_location: line(n),
-            context: "",
+            ..Edge::default()
         });
     }
 
