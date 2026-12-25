@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::fs::File;
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 use super::core_util::{graph_node_count, write_tree};
 use super::{VERSION, assemble, cache_stamp, cmd_build, cmd_update, lock_current, write_outputs};
@@ -52,7 +54,7 @@ fn file_id(path: &Path) -> Option<(u64, u64)> {
 
 /// Off unix there is no inode: the modification time stands in for it.
 #[cfg(not(unix))]
-fn file_id(path: &Path) -> Option<std::time::SystemTime> {
+fn file_id(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
@@ -491,4 +493,36 @@ fn a_lock_on_a_removed_directory_is_taken_again() {
     assert!(held.is_some());
     let other = std::fs::File::open(&out).expect("open");
     assert!(other.try_lock().is_err(), "the new directory is not locked");
+}
+
+// Upstream's cached word count: an unchanged file is not read again for the Corpus Check.
+#[cfg(unix)]
+#[test]
+fn test_update_counts_words_without_rereading() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = TempDir::new();
+    let r = root.path();
+    write_tree(
+        r,
+        &[
+            ("a.go", "package p\n\nfunc A() {}\n"),
+            ("b.go", "package p\n\nfunc B() {}\n"),
+        ],
+    );
+    let a = root.join("a.go");
+    // Old enough for the stat fastpath to trust it.
+    let old = SystemTime::now() - Duration::from_secs(60);
+    File::options()
+        .write(true)
+        .open(&a)
+        .and_then(|f| f.set_modified(old))
+        .expect("set mtime");
+    build(r, &[]);
+    std::fs::set_permissions(&a, PermissionsExt::from_mode(0o000)).expect("chmod");
+    write_tree(r, &[("b.go", "package p\n\nfunc B() {}\n\nfunc C() {}\n")]);
+    update(r, &[]);
+    let report =
+        std::fs::read_to_string(root.join("graphify-out/GRAPH_REPORT.md")).expect("read report");
+    // a.go has 5 words, b.go has 8.
+    assert!(report.contains("- Corpus is ~13 words"), "{report}");
 }

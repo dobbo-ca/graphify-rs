@@ -2123,6 +2123,26 @@ fn detect_records_unclassified_extensionless_files() {
     assert!(rep.files.iter().any(|f| f == "app.py"), "{:?}", rep.files);
 }
 
+/// The report's extension names are upstream's `Path(p).suffix or "(none)"`.
+#[test]
+fn detect_unclassified_dotfiles_have_no_suffix() {
+    let t = TempDir::new();
+    for name in [
+        ".gitignore",
+        ".editorconfig",
+        "LICENSE",
+        "b.LEAN",
+        ".x.lean",
+    ] {
+        must_write(&t.join(name), "x\n");
+    }
+    let rep = collect_files_report(t.path(), WORKERS).expect("CollectFilesReport");
+    assert_eq!(
+        rep.unclassified,
+        BTreeMap::from([("(none)".to_string(), 3), (".lean".to_string(), 2)])
+    );
+}
+
 /// `test_detect_unclassified_empty_when_all_supported`.
 #[test]
 fn detect_unclassified_empty_when_all_supported() {

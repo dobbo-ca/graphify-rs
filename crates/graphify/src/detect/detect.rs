@@ -1050,8 +1050,33 @@ pub struct WalkReport {
     /// `/`, and the installed graphify files (D-122, D-332). Not in `ignored`, which drives the build summary. Walk order.
     pub pruned: Vec<String>,
     /// The part of `skipped` that is neither ignored nor sensitive: upstream's `unclassified`
-    /// (D-119). Drives the build summary's warning; the `skipped` note stays Go's.
-    pub unclassified: i64,
+    /// (D-119), by lowercased extension. Drives the unclassified warning and the report's
+    /// Corpus Check; the `skipped` note stays Go's.
+    pub unclassified: BTreeMap<String, i64>,
+}
+
+/// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
+const UNCLASSIFIED_WARN_MIN_FILES: i64 = 20;
+
+impl WalkReport {
+    /// Upstream `unclassified_warning`: set when at least 20 files, and at least 20% of the files
+    /// seen, have no extractor.
+    pub fn unclassified_warning(&self) -> Option<String> {
+        let unclassified: i64 = self.unclassified.values().sum();
+        let seen = self.files.len() as i64 + unclassified;
+        if unclassified < UNCLASSIFIED_WARN_MIN_FILES || unclassified * 5 < seen {
+            return None;
+        }
+        // Python `round`: half to even.
+        let q = unclassified * 100;
+        let (mut pct, r) = (q / seen, q % seen);
+        if r * 2 > seen || (r * 2 == seen && pct % 2 == 1) {
+            pct += 1;
+        }
+        Some(format!(
+            "{unclassified} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase."
+        ))
+    }
 }
 
 /// Go `walkTree`'s callback: records into the report it is handed (one per directory) and returns
@@ -1163,7 +1188,15 @@ pub(super) fn collect_files_report_in(
                 if !in_memory_dir(slash_rel) && ign.ignored(slash_rel, false) {
                     rep.ignored.push(rel);
                 } else if !is_sensitive(&rel) {
-                    rep.unclassified += 1;
+                    // Upstream `Path(p).suffix or "(none)"`: a dotfile's name is no suffix.
+                    let name = go_lossy(name);
+                    let suffix = match name.rfind('.') {
+                        Some(i) if i > 0 && i + 1 < name.len() => {
+                            gostd::strings::to_lower(&name[i..])
+                        }
+                        _ => "(none)".to_string(),
+                    };
+                    *rep.unclassified.entry(suffix).or_insert(0) += 1;
                 }
                 return Walk::Continue;
             }
@@ -1211,11 +1244,13 @@ fn join_nodes(mut nodes: Vec<WalkNode>) -> WalkReport {
         out.walk_errors.extend(n.rep.walk_errors);
         out.raw.extend(n.rep.raw);
         out.skipped += n.rep.skipped;
-        out.unclassified += n.rep.unclassified;
         out.ignored.extend(n.rep.ignored);
         out.pruned.extend(n.rep.pruned);
         for (k, v) in n.rep.skipped_exts {
             *out.skipped_exts.entry(k).or_insert(0) += v;
+        }
+        for (k, v) in n.rep.unclassified {
+            *out.unclassified.entry(k).or_insert(0) += v;
         }
         Frame {
             files: n.rep.files.into_iter(),

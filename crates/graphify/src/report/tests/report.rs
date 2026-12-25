@@ -6,13 +6,19 @@ use std::collections::BTreeMap;
 use super::{edge, node, report_graph};
 use crate::cluster::cluster;
 use crate::model::{Confidence, Graph, Relation, file_of, rel};
-use crate::report::generate;
+use crate::report::{Corpus, generate};
 
 #[test]
 fn test_generate_sections() {
     let g = report_graph();
     let communities = cluster(&g);
-    let out = generate(&g, &communities, "testroot", "abcdef1234567");
+    let out = generate(
+        &g,
+        &communities,
+        "testroot",
+        "abcdef1234567",
+        &Corpus::default(),
+    );
 
     for want in [
         "# Graph Report - testroot",
@@ -39,20 +45,23 @@ fn test_generate_community_hubs() {
         (1, ids(&["b1"])),
         (2, ids(&["fb"])),
     ]);
-    let out = generate(&g, &c, "testroot", "");
+    let out = generate(&g, &c, "testroot", "", &Corpus::default());
     assert!(
         out.contains("## Community Hubs (Navigation)\n- a1\n- b1\n\n## God Nodes"),
         "{out}"
     );
     assert!(out.contains("### Community 0 - \"a1\"\n"), "{out}");
-    assert!(!generate(&g, &BTreeMap::new(), "testroot", "").contains("Community Hubs"));
+    assert!(
+        !generate(&g, &BTreeMap::new(), "testroot", "", &Corpus::default())
+            .contains("Community Hubs")
+    );
 }
 
 #[test]
 fn test_generate_omits_freshness_without_commit() {
     let g = report_graph();
     let communities = cluster(&g);
-    let out = generate(&g, &communities, "testroot", "");
+    let out = generate(&g, &communities, "testroot", "", &Corpus::default());
     assert!(
         !out.contains("## Graph Freshness"),
         "freshness section should be omitted when no commit is provided"
@@ -77,7 +86,7 @@ fn test_generate_omits_gap_sections_when_clean() {
     g.add_edge(edge("c2", "c3", Relation::CALLS, Confidence::EXTRACTED));
     g.add_edge(edge("c3", "c1", Relation::CALLS, Confidence::EXTRACTED));
 
-    let out = generate(&g, &cluster(&g), "testroot", "");
+    let out = generate(&g, &cluster(&g), "testroot", "", &Corpus::default());
     for unwanted in ["## Ambiguous Edges", "## Knowledge Gaps"] {
         assert!(
             !out.contains(unwanted),
@@ -94,7 +103,8 @@ fn test_generate_ambiguous_and_gap_sections() {
     uses.source_file = file_of("pkg/a.go");
     g.add_edge(uses);
     // An isolated real node (degree 1, real source file) hanging off its file hub.
-    g.add_node(node("lonely", "lonely()", "pkg/a.go"));
+    // Not `lonely()`: D-469 leaves a `name()` stub out.
+    g.add_node(node("lonely", "lonely", "pkg/a.go"));
     g.add_edge(edge(
         "fa",
         "lonely",
@@ -102,7 +112,7 @@ fn test_generate_ambiguous_and_gap_sections() {
         Confidence::EXTRACTED,
     ));
 
-    let out = generate(&g, &cluster(&g), "testroot", "");
+    let out = generate(&g, &cluster(&g), "testroot", "", &Corpus::default());
 
     for want in [
         "## Ambiguous Edges - Review These",
@@ -110,7 +120,7 @@ fn test_generate_ambiguous_and_gap_sections() {
         "pkg/a.go · relation: uses",
         "## Knowledge Gaps",
         "isolated node(s):",
-        "`lonely()`",
+        "`lonely`",
     ] {
         assert!(out.contains(want), "report missing {want:?}");
     }
@@ -125,7 +135,7 @@ fn test_generate_high_ambiguity_warning() {
     calls.source_file = file_of("pkg/a.go");
     g.add_edge(calls);
 
-    let out = generate(&g, &cluster(&g), "testroot", "");
+    let out = generate(&g, &cluster(&g), "testroot", "", &Corpus::default());
     assert!(
         out.contains("High ambiguity: 100% of edges are AMBIGUOUS."),
         "expected high-ambiguity warning, got:\n{out}"
@@ -136,14 +146,14 @@ fn test_generate_high_ambiguity_warning() {
 fn test_generate_over_budget_line() {
     let mut g = report_graph();
     let communities = cluster(&g);
-    let base = generate(&g, &communities, "testroot", "");
+    let base = generate(&g, &communities, "testroot", "", &Corpus::default());
     const LINE: &str = "- 2 file(s) skipped: parser made no progress (GRAPHIFY_PARSE_BUDGET)\n";
     assert!(
         !base.contains("skipped"),
         "report without stopped files mentions skipped files"
     );
     g.over_budget = 2;
-    let out = generate(&g, &communities, "testroot", "");
+    let out = generate(&g, &communities, "testroot", "", &Corpus::default());
     assert!(
         out.replacen(LINE, "", 1) == base,
         "report with 2 stopped files is not the base plus one line:\n{out}"
@@ -161,28 +171,28 @@ fn test_generate_over_budget_line() {
 #[test]
 fn test_report_contains_header() {
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("# Graph Report"));
 }
 
 #[test]
 fn test_report_contains_god_nodes() {
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("## God Nodes"));
 }
 
 #[test]
 fn test_report_contains_surprising_connections() {
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("## Surprising Connections"));
 }
 
 #[test]
 fn test_report_contains_communities() {
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("## Communities"));
 }
 
@@ -190,7 +200,7 @@ fn test_report_contains_communities() {
 fn test_report_contains_ambiguous_section() {
     let mut g = report_graph();
     g.add_edge(edge("a3", "b3", rel("uses"), Confidence::AMBIGUOUS));
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("## Ambiguous Edges"));
 }
 
@@ -203,7 +213,7 @@ fn test_report_shows_raw_cohesion_scores() {
         (0, ["fa", "a1", "a2", "a3"].map(String::from).to_vec()),
         (1, ["fb", "b1", "b2", "b3"].map(String::from).to_vec()),
     ]);
-    let report = generate(&g, &communities, "./project", "");
+    let report = generate(&g, &communities, "./project", "", &Corpus::default());
     assert!(report.contains("Cohesion:"));
     assert!(!report.contains("✓"));
     assert!(!report.contains("⚠"));
@@ -213,7 +223,7 @@ fn test_report_shows_raw_cohesion_scores() {
 fn test_import_cycles_section_present_for_code_corpus() {
     // #1657: the fixture is a code corpus, so the Import Cycles section shows.
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(report.contains("## Import Cycles"));
 }
 
@@ -221,7 +231,7 @@ fn test_import_cycles_section_present_for_code_corpus() {
 fn test_report_omits_unclassified_line_when_none() {
     // Backward compatible: no unclassified files, no new line.
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(!report.contains("Unclassified:"));
 }
 
@@ -230,6 +240,75 @@ fn test_report_work_memory_section_absent_without_overlay() {
     // No learning input => no section (without the python test's `before == empty` half: Go's
     // `Generate` has no `learning` argument).
     let g = report_graph();
-    let report = generate(&g, &cluster(&g), "./project", "");
+    let report = generate(&g, &cluster(&g), "./project", "", &Corpus::default());
     assert!(!report.contains("## Work-memory lessons"));
+}
+
+/// #373: upstream's Corpus Check sits before the Summary; the size warning replaces the verdict.
+#[test]
+fn test_report_corpus_check() {
+    let g = report_graph();
+    let mut corpus = Corpus {
+        files: 12,
+        words: 61_234,
+        unclassified: BTreeMap::from([(".lean".to_string(), 3), (".zz".to_string(), 1)]),
+        unclassified_warning: Some("most is missing".to_string()),
+    };
+    let report = generate(&g, &cluster(&g), "r", "", &corpus);
+    assert!(
+        report.contains("## Corpus Check\n- 12 files · ~61,234 words\n- Verdict: corpus is large enough that graph structure adds value.\n- Unclassified: 4 file(s) not represented in the graph (top: .lean 3, .zz 1)\n- WARNING: most is missing\n\n## Summary"),
+        "{report}"
+    );
+    corpus.words = 900;
+    let report = generate(&g, &cluster(&g), "r", "", &corpus);
+    assert!(report.contains("- Corpus is ~900 words - fits in a single context window."));
+    assert!(!report.contains("Verdict:"));
+}
+
+/// #373: the questions close the report, AMBIGUOUS ones apart; an empty graph says why not.
+#[test]
+fn test_report_suggested_questions() {
+    let mut g = report_graph();
+    g.add_edge(edge("a3", "b3", rel("uses"), Confidence::AMBIGUOUS));
+    let report = generate(&g, &cluster(&g), "r", "", &Corpus::default());
+    let (_, tail) = report.split_once("## Suggested Questions\n").unwrap();
+    let (main, low) = tail.split_once("### Low-confidence Hints\n").unwrap();
+    assert!(main.contains("- **Why does `a1()` connect"), "{report}");
+    assert!(!main.contains("exact relationship"), "{report}");
+    assert!(
+        low.contains("- **What is the exact relationship between `a3()` and `b3()`?**\n"),
+        "{report}"
+    );
+    let empty = generate(&Graph::new(), &BTreeMap::new(), "r", "", &Corpus::default());
+    assert!(empty.contains("## Suggested Questions\n_Not enough signal"));
+}
+
+/// A file name's extension cannot add a heading or an escape to the report.
+#[test]
+fn test_report_corpus_check_sanitizes_extensions() {
+    let corpus = Corpus {
+        files: 12,
+        words: 61_234,
+        unclassified: BTreeMap::from([(".zz\n\n## summary\u{1b}[31m".to_string(), 1)]),
+        unclassified_warning: None,
+    };
+    let report = generate(&Graph::new(), &BTreeMap::new(), "r", "", &corpus);
+    assert!(report.contains("(top: .zz## summary[31m 1)\n"), "{report}");
+}
+
+/// Knowledge Gaps and the `isolated_nodes` question leave out the same nodes (D-469).
+#[test]
+fn test_report_knowledge_gaps_match_the_question() {
+    let mut g = report_graph();
+    let mut alias = node("alias", "Alias", "pkg/a.go");
+    alias.source_location = "L5".to_string();
+    g.add_node(alias);
+    g.add_edge(edge(
+        "fa",
+        "alias",
+        Relation::CONTAINS,
+        Confidence::EXTRACTED,
+    ));
+    let report = generate(&g, &cluster(&g), "r", "", &Corpus::default());
+    assert!(!report.contains("isolated node(s)"), "{report}");
 }

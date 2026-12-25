@@ -22,6 +22,20 @@ fn test_out_fp_changes_with_binary() {
     );
 }
 
+// An ignore rule moves a file out of `unclassified` only, and the report names that count.
+#[test]
+fn test_out_fp_changes_with_unclassified() {
+    let root = TempDir::new();
+    let r = root.path().to_str().expect("UTF-8 temp path");
+    let mut walk = WalkReport::default();
+    let a = out_fp_with("bin", r, &walk, "c", "");
+    walk.unclassified.insert(".lean".to_string(), 1);
+    assert!(
+        out_fp_with("bin", r, &walk, "c", "") != a,
+        "fingerprint ignores unclassified files"
+    );
+}
+
 #[test]
 fn test_sig_of_sees_replaced_file() {
     let dir = TempDir::new();

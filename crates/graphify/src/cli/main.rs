@@ -447,6 +447,19 @@ impl Drop for BigHeld<'_> {
     }
 }
 
+/// Upstream `count_words`: the whitespace-separated words of a file, counted in place.
+fn count_words(mut b: &[u8]) -> i64 {
+    let (mut words, mut in_word) = (0, false);
+    while !b.is_empty() {
+        let (r, size) = gostd::utf8::decode_rune(b);
+        b = &b[size..];
+        let space = gostd::unicode::is_space(r);
+        words += i64::from(!space && !in_word);
+        in_word = !space;
+    }
+    words
+}
+
 /// Go `os.ReadFile` with Go's error text (`open <path>: ...` or `read <path>: ...`).
 fn read_file(p: &Path) -> io::Result<Vec<u8>> {
     let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
@@ -501,12 +514,19 @@ pub(crate) fn assemble_with(
         let raw_key = raw.get(key);
         let (ps, ps_ok) = match raw_key {
             Some(_) => (&no_stat, false),
-            None => prev_stat.get(key).map_or((&no_stat, false), |p| (p, true)),
+            // An entry with no word count is read again, to count it.
+            None => prev_stat
+                .get(key)
+                .map_or((&no_stat, false), |p| (p, p.words.is_some())),
         };
         let path = root.join(raw_key.map_or(Path::new(key), PathBuf::as_path));
-        let Some((h, stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
+        let Some((h, mut stat, src)) = cache::hash_file(&path, ps, ps_ok) else {
             return Slot::Skipped(format!("  warning: skipped {key}\n"));
         };
+        // Counted from the bytes just read; a file the stat fastpath skipped keeps its count.
+        if let Some(b) = &src {
+            stat.words = Some(count_words(b));
+        }
         // A XAML result also reads the C# files of its project (`xaml::deps_digest`).
         let deps = extract::deps_digest(key);
         let h = if deps.is_empty() {
@@ -816,7 +836,15 @@ pub(crate) fn write_outputs(
     let (mut res, md) = thread::scope(|s| {
         let md = thread::Builder::new()
             .stack_size(STACK_BYTES)
-            .spawn_scoped(s, || report::generate(&g, &communities, root, &commit))
+            .spawn_scoped(s, || {
+                let corpus = report::Corpus {
+                    files: files.len(),
+                    words: new_stat.values().filter_map(|e| e.words).sum::<i64>() as usize,
+                    unclassified: walk.unclassified.clone(),
+                    unclassified_warning: walk.unclassified_warning(),
+                };
+                report::generate(&g, &communities, root, &commit, &corpus)
+            })
             .unwrap_or_else(|e| panic!("start the report thread: {e}"));
         let res = export::to_json(
             &g,
@@ -923,19 +951,8 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
             rep.skipped
         )?;
     }
-    let seen = rep.files.len() as i64 + rep.unclassified;
-    if rep.unclassified >= UNCLASSIFIED_WARN_MIN_FILES && rep.unclassified * 5 >= seen {
-        // Python `round`: half to even.
-        let q = rep.unclassified * 100;
-        let (mut pct, r) = (q / seen, q % seen);
-        if r * 2 > seen || (r * 2 == seen && pct % 2 == 1) {
-            pct += 1;
-        }
-        w!(
-            stderr,
-            "[graphify] warning: {} of {seen} files seen ({pct}%) have no supported extractor and are missing from this graph entirely. It may look complete while representing only part of the codebase.\n",
-            rep.unclassified
-        )?;
+    if let Some(warning) = rep.unclassified_warning() {
+        w!(stderr, "[graphify] warning: {warning}\n")?;
     }
     if !rep.ignored.is_empty() {
         let mut ignored: Vec<&str> = rep.ignored.iter().map(String::as_str).collect();
@@ -954,9 +971,6 @@ fn warn_walk_report(rep: &WalkReport, stderr: Out<'_>) -> Result<(), Error> {
     }
     Ok(())
 }
-
-/// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
-const UNCLASSIFIED_WARN_MIN_FILES: i64 = 20;
 
 /// The error of a walk that found nothing.
 fn no_files(root: &str) -> Error {
