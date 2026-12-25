@@ -273,7 +273,6 @@ fn test_build_drops_inferred_calls_to_an_unknown_extension() {
             edge("py", "bare", Relation::CALLS, Confidence::INFERRED),
             edge("py", "x2", Relation::CALLS, Confidence::EXTRACTED),
         ],
-        ..Extraction::default()
     };
     let g = build(ext);
     assert_eq!(g.num_edges(), 4);
