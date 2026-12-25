@@ -704,7 +704,7 @@ impl Builder {
                             recv = operand.to_string();
                         }
                         if recv.starts_with("super<") {
-                            recv.retain(|c| !c.is_whitespace());
+                            recv.retain(|c| !gostd::unicode::is_space(c));
                         }
                         // graphify-rs-0gc.91 (D-105): a receiver with a declared type binds as
                         // that type.
