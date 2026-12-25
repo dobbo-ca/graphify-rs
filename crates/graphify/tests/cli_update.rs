@@ -113,6 +113,12 @@ fn test_update_rejects_unknown_option_and_export_takes_graph() {
         two.stderr,
         "error: update accepts at most one path argument\n"
     );
+    // #842: no semantic stage runs, so the flags that ask for one are refused.
+    for flag in ["--semantic", "--backend", "--backend=bedrock"] {
+        let r = run_in(r, &["update", ".", flag], &[]);
+        assert_eq!(r.code, Some(2), "{flag}");
+        assert!(r.stderr.contains("runs no semantic stage"), "{}", r.stderr);
+    }
     ok_in(r, &["update", ".", "--force", "--no-cluster"], &[]);
 
     let other = TempDir::new();
