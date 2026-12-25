@@ -96,13 +96,12 @@ pub(crate) const PY_PROP_RECV: &str = "\x00pr:";
 /// binds it to that class's method or to nothing.
 pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 
-/// D-235: the mark on a receiver whose first name the function around the call binds without a
-/// type, or to a module by `import m`: it is not the class of that name.
+/// D-235: the mark on a field of `self`, or on a receiver whose first name an `import m` in the
+/// function around the call binds: it is not the class of that name.
 pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
 
 /// D-236: the mark on an untouched, unannotated parameter of a pytest test or fixture; the
-/// resolver binds it through the class the visible fixture of that name gives, else by name as
-/// before.
+/// resolver binds it through the class the visible fixture of that name gives, or to nothing.
 pub(crate) const PY_FIXTURE_RECV: &str = "\x00fx:";
 
 /// Go `pyScope`: the function or class the pyCalls walk is inside. A class adds to the ids
@@ -1116,7 +1115,10 @@ impl<'t> Py<'t> {
                 if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
                     let at = py_chain(&parent, &c.caller)
                         .find_map(|s| typed_in.get(&(s.to_string(), recv.clone())));
-                    let mut vals = at.into_iter().flatten().map(|at| imported(at, t, is_bound(t, c.at)));
+                    let mut vals = at
+                        .into_iter()
+                        .flatten()
+                        .map(|at| imported(at, t, is_bound(t, c.at)));
                     let val = vals.next();
                     // Two bindings that read two classes of the name: which one is unknown.
                     if val.as_ref().is_some_and(|v| vals.any(|o| o != *v)) {

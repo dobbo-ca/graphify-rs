@@ -5736,7 +5736,7 @@ impl<'a> Binder<'a, '_> {
                 if local_recv {
                     c.recv.drain(..PY_LOCAL_RECV.len());
                 }
-                // D-236: a parameter a fixture may fill; a local to everything else here.
+                // D-236: a parameter a fixture may fill.
                 let mut fixture = String::new();
                 if c.recv.starts_with(PY_FIXTURE_RECV) {
                     c.recv.drain(..PY_FIXTURE_RECV.len());
