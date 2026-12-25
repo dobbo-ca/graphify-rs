@@ -572,6 +572,7 @@ impl Builder {
             return;
         };
         let mut seen = HashSet::new();
+        let before = self.res.type_refs.len();
         for i in 0..mods.named_child_count() {
             let Some(a) = mods.named_child(i) else {
                 continue;
@@ -601,6 +602,9 @@ impl Builder {
                     self.kt_class_literals(id, args, &mut seen, src);
                 }
             }
+        }
+        for r in &mut self.res.type_refs[before..] {
+            r.context = "attribute".into();
         }
     }
 

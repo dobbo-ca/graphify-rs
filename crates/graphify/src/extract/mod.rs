@@ -9,7 +9,7 @@ mod bash;
 pub(crate) mod builder;
 mod c;
 mod cargo;
-mod cobol;
+pub(crate) mod cobol;
 mod component;
 mod cpp;
 mod cpp_blank;

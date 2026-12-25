@@ -310,6 +310,8 @@ impl<'a> JsMods<'a> {
                 if im.export && id.is_empty() {
                     e.target = make_id(&[file]).into();
                     e.relation = Relation::RE_EXPORTS;
+                    // upstream: `export` to a file, `re-export` to a name (`link_context`)
+                    e.context = "export";
                 } else if im.export {
                     e.relation = Relation::RE_EXPORTS;
                 }
@@ -344,6 +346,7 @@ impl<'a> JsMods<'a> {
                     confidence: Confidence::EXTRACTED,
                     source_file: of(&im.file),
                     source_location: im.loc,
+                    context: "export",
                     ..Edge::default()
                 });
             }

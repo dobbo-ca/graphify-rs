@@ -542,9 +542,22 @@ impl Sv<'_> {
         self.edge(src, &tgt, relation, ln);
     }
 
-    fn refs(&mut self, src: &str, ty: &str, skip: &[String], ln: i64) {
-        for (name, _) in collect_type_refs(ty, false, skip) {
+    /// `references` edges to the types of `ty`; `ctx` says where it is written.
+    fn refs(&mut self, src: &str, ty: &str, ctx: &'static str, skip: &[String], ln: i64) {
+        for (name, generic) in collect_type_refs(ty, false, skip) {
+            let before = self.b.res.edges.len();
             self.edge_to(src, &name, Relation::REFERENCES, ln);
+            let Some(new) = self.b.res.edges.get(before) else {
+                continue;
+            };
+            let (target, context) = (new.target, if generic { "generic_arg" } else { ctx });
+            // the pair takes the last context, as upstream overwrites it
+            let own = self.b.res.edges.iter_mut().rev();
+            for e in own.take_while(|e| e.source == src) {
+                if e.target == target {
+                    e.context = context;
+                }
+            }
         }
     }
 
@@ -553,7 +566,7 @@ impl Sv<'_> {
             if let Some(m) = PARAM_RE.find_string_submatch(p)
                 && let Some(Some(ty)) = m.get(1)
             {
-                self.refs(src, ty, skip, ln);
+                self.refs(src, ty, "parameter_type", skip, ln);
             }
         }
     }
@@ -625,7 +638,7 @@ impl Builder {
             for f in FIELD_RE.find_all_submatch_index(no_methods.as_bytes(), -1) {
                 let Some((a, z)) = f[1] else { continue };
                 let fl = ln + nl(&no_methods[..a]);
-                sv.refs(&class_id, &no_methods[a..z], &type_params, fl);
+                sv.refs(&class_id, &no_methods[a..z], "field", &type_params, fl);
             }
             for f in FUNC_RE.find_all_submatch_index(body.as_bytes(), -1) {
                 let g = |i: usize| f[i].map_or("", |(a, z)| &body[a..z]);
@@ -634,7 +647,7 @@ impl Builder {
                 sv.add_node(&id, g(2), fl);
                 sv.edge(&class_id, &id, Relation::METHOD, fl);
                 sv.def(&id, g(2), true);
-                sv.refs(&id, g(1), &type_params, fl);
+                sv.refs(&id, g(1), "return_type", &type_params, fl);
                 sv.params(&id, g(3), &type_params, fl);
             }
             for t in TASK_RE.find_all_submatch_index(body.as_bytes(), -1) {

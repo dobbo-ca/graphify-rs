@@ -7,6 +7,7 @@ use crate::export::{Error, to_json};
 use crate::model::{Graph, Text};
 
 mod callflow;
+mod edge_context;
 mod export;
 mod formats;
 mod html;

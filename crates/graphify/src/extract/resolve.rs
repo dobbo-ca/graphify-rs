@@ -246,6 +246,10 @@ struct ImpRec<'r> {
     deferred: bool,
     /// A line of its own, where the import's is not the edge's (D-181 Rust `use` groups).
     loc: Option<Loc>,
+    /// The last statement that names the target is an `export ... from` (upstream `context`).
+    reexport: bool,
+    /// A Python from-import of a submodule file (upstream `context` `submodule_import`).
+    submodule: bool,
 }
 
 /// Go `extract.ResolveParts`: [`resolve`] without the join, the parts in the order `resolve`
@@ -1961,7 +1965,13 @@ fn resolve_all(
                 confidence,
                 source_file: file_of(&t.file),
                 source_location: t.loc,
-                context: context_of(&t.context),
+                // upstream: the heritage of a JS/TS type that resolves to a node is `type`
+                context: if js && bound && matches!(t.relation.as_str(), "inherits" | "implements")
+                {
+                    "type"
+                } else {
+                    context_of(&t.context)
+                },
                 ..Edge::default()
             });
         }
@@ -2523,6 +2533,12 @@ fn resolve_all(
             if relation == Relation::DYNAMIC_IMPORT {
                 edge.source_location = Loc::default(); // upstream writes none
             }
+            if e.reexport && super::jsmodules::js_like(&e.imp.file) {
+                edge.context = "re-export";
+            }
+            if e.submodule {
+                edge.context = "submodule_import";
+            }
             edge.set_type_only(e.type_only);
             edge.set_deferred(e.deferred);
             part.push(edge);
@@ -2889,7 +2905,7 @@ fn import_edges<'r>(
                     {
                         let e = &mut parts[i as usize / IMP_PART][i as usize % IMP_PART];
                         // import() site wins
-                        (e.deferred, e.imp, e.type_only) = (true, im, false);
+                        (e.deferred, e.imp, e.type_only, e.reexport) = (true, im, false, false);
                         continue;
                     }
                     push(
@@ -2897,6 +2913,8 @@ fn import_edges<'r>(
                         &mut n,
                         ImpRec {
                             imp: im,
+                            reexport: im.export,
+                            submodule: false,
                             tgt: t,
                             rel: relation,
                             type_only: false,
@@ -2924,10 +2942,19 @@ fn import_edges<'r>(
                 if dyn_seen.contains(&(im.file_id.clone(), tid.clone(), Relation::IMPORTS_FROM)) {
                     continue;
                 }
+                let submodule = im.from_import && im.file.ends_with(".py") && {
+                    let m = (target.strip_suffix("/__init__.py"))
+                        .or_else(|| target.strip_suffix(".py"));
+                    m.is_some_and(|m| im.names.iter().any(|n| path::base(m) == *n))
+                        && *target != resolve_py_module(&im.file, &im.spec, corpus)
+                };
                 let ekey = (u64::from(src) << 32) | u64::from(tnum);
                 if let Some(&i) = imp_edge.get(&ekey) {
+                    let rec = &mut parts[i as usize / IMP_PART][i as usize % IMP_PART];
+                    rec.reexport = im.export;
+                    rec.submodule |= submodule;
                     if !im.type_only {
-                        parts[i as usize / IMP_PART][i as usize % IMP_PART].type_only = false;
+                        rec.type_only = false;
                     }
                     continue;
                 }
@@ -2937,6 +2964,8 @@ fn import_edges<'r>(
                     &mut n,
                     ImpRec {
                         imp: im,
+                        reexport: im.export,
+                        submodule,
                         tgt: tid,
                         // D-134: a resolved C include is `imports`, as upstream; so is a Lua
                         // `require` (#788).
@@ -2975,6 +3004,8 @@ fn import_edges<'r>(
                         &mut n,
                         ImpRec {
                             imp: im,
+                            reexport: im.export,
+                            submodule: false,
                             tgt: dep,
                             rel: relation,
                             type_only: im.type_only,
@@ -3028,6 +3059,8 @@ fn import_edges<'r>(
                 &mut n,
                 ImpRec {
                     imp: im,
+                    reexport: im.export,
+                    submodule: false,
                     tgt: dep,
                     rel: if go_ext {
                         Relation::IMPORTS_FROM
@@ -7102,6 +7135,10 @@ impl<'a> Binder<'a, '_> {
                         },
                     );
                 }
+                // upstream writes `macro_argument_call` for a target in the caller's file only
+                let macro_arg = macro_arg && text(id_file, &tgt) == r.file;
+                // a zig call into another file is `call`; `link_context` gives the others none
+                let zig_cross = r.file.ends_with(".zig") && text(id_file, &tgt) != r.file;
                 add(
                     &mut edges,
                     Edge {
@@ -7111,6 +7148,19 @@ impl<'a> Binder<'a, '_> {
                         confidence: conf,
                         source_file: rf,
                         source_location: c.loc,
+                        context: if prop {
+                            "property_read"
+                        } else if ind && r.file.ends_with(".go") {
+                            "argument"
+                        } else if ind {
+                            "collection"
+                        } else if macro_arg {
+                            "macro_argument_call"
+                        } else if zig_cross || super::cobol::is_cobol(&r.file) {
+                            "call" // a COBOL `CALL`; a `PERFORM` has none (`link_context`)
+                        } else {
+                            ""
+                        },
                         confidence_score: score,
                         ..Edge::default()
                     },

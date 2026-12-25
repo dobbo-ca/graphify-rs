@@ -67,23 +67,25 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
             ..Node::default()
         });
     };
-    let mut add_edge = |res: &mut Result, src_id: &str, tgt_id: &str, relation: &str| {
-        if src_id.is_empty() || tgt_id.is_empty() || src_id == tgt_id {
-            return;
-        }
-        if !seen_edge.insert(format!("{src_id}\x00{tgt_id}\x00{relation}")) {
-            return;
-        }
-        res.edges.push(Edge {
-            source: src_id.into(),
-            target: tgt_id.into(),
-            relation: relation_of(relation),
-            confidence: Confidence::EXTRACTED,
-            source_file: rel_f,
-            source_location: line(1),
-            ..Edge::default()
-        });
-    };
+    let mut add_edge =
+        |res: &mut Result, src_id: &str, tgt_id: &str, relation: &str, context: &'static str| {
+            if src_id.is_empty() || tgt_id.is_empty() || src_id == tgt_id {
+                return;
+            }
+            if !seen_edge.insert(format!("{src_id}\x00{tgt_id}\x00{relation}")) {
+                return;
+            }
+            res.edges.push(Edge {
+                source: src_id.into(),
+                target: tgt_id.into(),
+                relation: relation_of(relation),
+                confidence: Confidence::EXTRACTED,
+                source_file: rel_f,
+                source_location: line(1),
+                context,
+                ..Edge::default()
+            });
+        };
 
     // Stable iteration: JSON object order is non-deterministic, so sort names (Go `sortedKeys`:
     // the map's keys without "", sorted; a BTreeMap is).
@@ -98,26 +100,26 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
         server_count += 1;
         let server_id = make_id(&[stem, "mcp_server", name]);
         add_node(&mut res, &server_id, name);
-        add_edge(&mut res, &file_id, &server_id, "contains");
+        add_edge(&mut res, &file_id, &server_id, "contains", "");
 
         let cmd = trim_space(&spec.command);
         if !cmd.is_empty() {
             let cmd_id = make_id(&["mcp_command", cmd]);
             add_node(&mut res, &cmd_id, cmd);
-            add_edge(&mut res, &server_id, &cmd_id, "references");
+            add_edge(&mut res, &server_id, &cmd_id, "references", "command");
         }
         let pkg = detect_package_from_args(&spec.args);
         if !pkg.is_empty() {
             let pkg_id = make_id(&["mcp_package", &pkg]);
             add_node(&mut res, &pkg_id, &pkg);
-            add_edge(&mut res, &server_id, &pkg_id, "references");
+            add_edge(&mut res, &server_id, &pkg_id, "references", "package");
         }
         // ONLY env var KEYS: values may hold secrets and are never read. Go ranges the map
         // (`mcpconfig.go:113`, random order); the keys are sorted here (D-001).
         for env_name in spec.env.keys().filter(|k| !k.is_empty()) {
             let env_id = make_id(&["env_var", env_name]);
             add_node(&mut res, &env_id, env_name);
-            add_edge(&mut res, &server_id, &env_id, "requires_env");
+            add_edge(&mut res, &server_id, &env_id, "requires_env", "");
         }
     }
     res

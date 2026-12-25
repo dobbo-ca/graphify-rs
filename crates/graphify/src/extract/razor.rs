@@ -160,6 +160,9 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
                         r.node(&bare, token, "code", "", Loc::default());
                         r.seen.insert(bare.clone(), bare.clone());
                     });
+                    if let Some(e) = r.res.edges.last_mut() {
+                        e.context = "field";
+                    }
                 }
             }
         } else if let Some(m) = INHERITS.find_string_submatch(l) {

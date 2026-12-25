@@ -324,6 +324,15 @@ impl Cob {
         id.to_string()
     }
 
+    /// A `calls` edge with upstream's `context` (`go_to`, `perform_range`).
+    fn jump(&mut self, from: &str, to: &str, ln: usize, context: &'static str) {
+        let before = self.b.res.edges.len();
+        self.edge(from, to, Relation::CALLS, ln);
+        for e in &mut self.b.res.edges[before..] {
+            e.context = context;
+        }
+    }
+
     fn edge(&mut self, from: &str, to: &str, rel: Relation, ln: usize) {
         if from.is_empty() || to.is_empty() || from == to {
             return;
@@ -543,7 +552,7 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
     // After the PERFORMs, so that a paragraph that both performs and jumps keeps its PERFORM edge.
     for (caller, program, name, ln) in go_tos {
         if let Some(t) = paragraphs.get(&(program, to_lower(&name))).cloned() {
-            c.edge(&caller, &t, Relation::CALLS, ln);
+            c.jump(&caller, &t, ln, "go_to");
         }
     }
     for (caller, program, first, last, ln) in ranges {
@@ -570,10 +579,18 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
         for p in &ids[start + 1..=end] {
-            c.edge(&caller, p, Relation::CALLS, ln);
+            c.jump(&caller, p, ln, "perform_range");
         }
     }
     Some(c.b.res)
+}
+
+/// A COBOL program or copybook.
+pub(crate) fn is_cobol(file: &str) -> bool {
+    matches!(
+        to_lower(gostd::path::ext(file)).as_str(),
+        ".cbl" | ".cob" | ".cobol" | ".cpy"
+    )
 }
 
 /// Upstream `resolve_cobol_copybook_performs`: a `PERFORM` that names no paragraph of its own
@@ -585,12 +602,7 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
     let cobol: Vec<&Result> = results
         .iter()
         .map(|r| &**r)
-        .filter(|r| {
-            matches!(
-                to_lower(gostd::path::ext(&r.file)).as_str(),
-                ".cbl" | ".cob" | ".cobol" | ".cpy"
-            )
-        })
+        .filter(|r| is_cobol(&r.file))
         .collect();
     if cobol.is_empty() {
         return Vec::new();
@@ -696,6 +708,7 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
                     confidence_score: 1.0,
                     source_file: file_of(&r.file),
                     source_location: line(n),
+                    context: "copybook_perform",
                     ..Edge::default()
                 });
             }

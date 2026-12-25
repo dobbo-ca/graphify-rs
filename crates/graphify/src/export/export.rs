@@ -644,13 +644,31 @@ pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
     }
 }
 
-/// The `context` upstream writes on an edge, where the relation alone gives it (#487).
-/// A `references` edge has its own from extraction (`extract/type_context.rs`).
-fn link_context(relation: &str) -> &'static str {
+/// The `context` upstream writes on an edge, where the relation and the language of the source
+/// file give it (#487). Any other comes from extraction.
+fn link_context(relation: &str, file: &str) -> &'static str {
+    let ext = &file
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()[..];
+    let cobol = crate::extract::cobol::is_cobol(file);
     match relation {
-        "calls" => "call",
+        // upstream's zig and razor extractors write none, nor its zig and verilog imports, a
+        // COBOL `PERFORM` or `COPY`, or a .NET project file's references
+        "calls" if cobol || matches!(ext, "zig" | "razor" | "cshtml") => "",
+        "imports_from" if cobol || matches!(ext, "zig" | "v" | "sv" | "vh" | "svh") => "",
+        "imports" if matches!(ext, "csproj" | "fsproj" | "vbproj" | "sln" | "slnx") => "",
+        "calls" | "dispatches_to" => "call",
         "imports" | "imports_from" => "import",
-        "re_exports" => "export",
+        // a Python package re-exports modules, which are files
+        "re_exports" if ext == "py" => "export",
+        "re_exports" => "re-export",
+        "crate_depends_on" => "cargo_dependency",
+        "mixes_in" if matches!(ext, "rb" | "rake") => "mixin",
+        "extends" if ext == "json" => "import",
+        // a member of a C++ class, a C# property or indexer
+        "defines" if ext == "cs" || crate::langfamily::of(file) == "native" => "field",
         _ => "",
     }
 }
@@ -668,7 +686,7 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         confidence: e.confidence.as_str().to_string(),
         context: Context(
             match e.context {
-                "" => link_context(e.relation.as_str()),
+                "" => link_context(e.relation.as_str(), e.source_file.as_str()),
                 c => c,
             }
             .to_string(),
