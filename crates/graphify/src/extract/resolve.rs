@@ -503,7 +503,18 @@ fn resolve_all(
     if let Some(fixed) = java_without_later(results, &jlater) {
         return resolve_all(&fixed, files, workers);
     }
-    let mut corpus: Corpus = files.iter().cloned().collect();
+    // D-480: a `.css` file that gave no node is no import target.
+    let is_css = |f: &str| gostd::strings::to_lower(f).ends_with(".css");
+    let css: HashSet<&str> = results
+        .iter()
+        .filter(|r| is_css(&r.file))
+        .map(|r| r.file.as_str())
+        .collect();
+    let mut corpus: Corpus = files
+        .iter()
+        .filter(|f| !is_css(f) || css.contains(f.as_str()))
+        .cloned()
+        .collect();
     for line in results.iter().flat_map(|r| &r.js_workspaces) {
         corpus.workspaces.add(line);
     }

@@ -723,6 +723,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".cbl" | ".cob" | ".cobol" | ".cpy" => super::cobol::extract_cobol(rel, src),
         ".groovy" | ".gradle" => super::groovy::extract_groovy(rel, src),
         ".cs" => super::csharp::extract_csharp(rel, src),
+        ".css" => super::css::extract_css(rel, raw),
         ".rb" | ".rake" => super::ruby::extract_ruby(rel, src),
         ".php" | ".phtml" => super::php::extract_php(rel, src),
         ".sh" | ".bash" => super::bash::extract_bash(rel, src),

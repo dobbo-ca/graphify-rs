@@ -225,6 +225,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".luau",
     ".zig",
     ".swift",
+    ".css",
     ".md",
     ".mdx",
     ".qmd",
@@ -1059,6 +1060,7 @@ pub struct WalkReport {
     /// (D-119), by lowercased extension. Drives the unclassified warning and the report's
     /// Corpus Check; the `skipped` note stays Go's.
     pub unclassified: BTreeMap<String, i64>,
+    pub theme: std::collections::BTreeSet<(String, String)>,
 }
 
 /// Upstream `UNCLASSIFIED_WARN_MIN_FILES`: the fewest unclassified files that earn the warning.
@@ -1222,7 +1224,9 @@ pub(super) fn collect_files_report_in(
         Walk::Continue
     };
     let linked = linked_memory(root, &real_root, env);
-    Ok(walk_tree_in(root, workers, env, linked.as_deref(), &f))
+    let mut rep = walk_tree_in(root, workers, env, linked.as_deref(), &f);
+    rep.theme = crate::extract::theme_state(root, &rep.files);
+    Ok(rep)
 }
 
 /// Go `walkNode`: what one directory adds to the walk: its own files and diagnostics, and its
