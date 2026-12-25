@@ -1437,6 +1437,15 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             continue;
         }
         match a {
+            // #842: `update` replays the semantic cache and calls no model. Taking the flags
+            // and exiting 0 reads as a stage that ran.
+            _ if cmd == "update"
+                && (a == "--semantic" || a == "--backend" || a.starts_with("--backend=")) =>
+            {
+                let why = "update runs no semantic stage; use `graphify build --semantic`";
+                w!(stderr, "error: unknown update option: {a} ({why})\n")?;
+                return Err(Error::Exit(2));
+            }
             "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--no-dedup"
             | "--semantic" => {}
             "--backend" => i += 1,
