@@ -10583,7 +10583,7 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
         return from.to_string();
     }
     if found.is_empty() {
-        return resolve_py_src_namespace(&rel, corpus);
+        return resolve_py_packaged(&rel, corpus);
     }
     found
 }
@@ -10811,20 +10811,19 @@ const PY_STDLIB: &[&str] = &[
     "zoneinfo",
 ];
 
-/// A PEP 420 namespace module under a `src/` root (upstream eaa4aba, #4929): `a/b.py` is
-/// `<...>/src/a/b.py` with `src` the nearest `src` directory and no `__init__.py` beside the
-/// file. Binds only when exactly one file, regular-package copies included, holds it.
-fn resolve_py_src_namespace(rel: &str, corpus: &Corpus) -> String {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if parts.len() < 2 || PY_STDLIB.contains(&parts[0]) {
-        return String::new();
-    }
-    // A `src` inside the module path means the nearest `src` is not the one before it.
-    if parts.contains(&"src") {
+/// The one file that is the module `rel` (`a/b`) by its `__init__.py` chain, wherever the package
+/// lies (upstream `_repoint_python_package_imports`, #905), or as a PEP 420 namespace module under
+/// a `src/` root (upstream eaa4aba, #4929): `<...>/src/a/b.py` with `src` the nearest `src`
+/// directory and no `__init__.py` beside the file.
+fn resolve_py_packaged(rel: &str, corpus: &Corpus) -> String {
+    if PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")) {
         return String::new();
     }
     match corpus.py_modules().get(rel).map(Vec::as_slice) {
-        Some([(f, true)]) => f.clone(),
+        Some([(f, false)]) => f.clone(),
+        // A loose `src/helpers.py` is no package. A `src` inside the module path means the nearest
+        // `src` is not the one before it.
+        Some([(f, true)]) if rel.contains('/') && !rel.split('/').any(|p| p == "src") => f.clone(),
         _ => String::new(),
     }
 }

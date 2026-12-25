@@ -378,15 +378,12 @@ fn test_type_checking_import_of_a_src_layout_has_no_edge() {
         "def h():\n    import pkg.tc\n    pkg.tc.f()\n",
     ] {
         let calls = |tc| {
-            let mut v = member_calls(&[
+            member_calls(&[
                 ("app/main.py", src),
                 ("src/pkg/__init__.py", ""),
                 ("src/pkg/impl.py", "def f():\n    pass\n"),
                 ("src/pkg/tc.py", tc),
-            ]);
-            // `q.f()` still names the external node of the import.
-            v.retain(|(_, file, _)| !file.is_empty());
-            v
+            ])
         };
         assert_eq!(calls(types), [], "{src}");
         let want = ("h()".into(), "src/pkg/impl.py".into(), "EXTRACTED".into());

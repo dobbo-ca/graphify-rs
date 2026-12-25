@@ -173,3 +173,28 @@ fn test_regular_package_copy_makes_namespace_module_ambiguous() {
         ext.edges
     );
 }
+
+/// #905: a regular package under `src/` is the module its `__init__.py` chain spells, so an import
+/// ends on its file and a call the module does not answer has no edge.
+#[test]
+fn test_import_of_a_regular_package_under_src_lands_on_its_file() {
+    for (import, relation, target) in [
+        ("import pkg.tc as q", Relation::IMPORTS_FROM, "tc.py"),
+        ("import pkg.tc", Relation::IMPORTS_FROM, "tc.py"),
+        ("from pkg.tc import x as q", Relation::IMPORTS_FROM, "tc.py"),
+        ("import pkg as q", Relation::IMPORTS_FROM, "__init__.py"),
+    ] {
+        let run = format!("{import}\n\n\ndef run():\n    q.f()\n    pkg.tc.f()\n");
+        let ext = resolve_py(&[
+            ("src/pkg/__init__.py", ""),
+            ("src/pkg/tc.py", "x = 1\n"),
+            ("app/main.py", &run),
+        ]);
+        assert_eq!(calls(&ext), [], "{import}");
+        let out: Vec<_> = (ext.edges.iter())
+            .filter(|e| e.source.contains("main") && e.relation != Relation::CONTAINS)
+            .map(|e| (e.relation, label(&ext, &e.target)))
+            .collect();
+        assert_eq!(out, [(relation, target.to_string())], "{import}");
+    }
+}
