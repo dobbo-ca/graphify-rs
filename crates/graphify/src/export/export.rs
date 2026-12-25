@@ -136,7 +136,7 @@ gostd::json_fields!(decode JsonNode, "export.jsonNode", {
     community_name => "community_name" omitempty,
     norm_label => "norm_label",
     computed_name => "computed_name" omitempty,
-    attributes => "attributes" omitempty,
+    attributes => "attributes" omitempty = crate::model::read_attributes,
 });
 
 /// Go `jsonLink` (`export.go:55`). `source_location` is the text of Go's `model.Loc`.

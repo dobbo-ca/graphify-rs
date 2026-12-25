@@ -189,6 +189,18 @@ gostd::json_fields!(Node, "query.Node", {
     repo => "repo",
 });
 
+/// A `source_location` of a node or link: a string, or a number as its text.
+fn read_location(d: &mut DecodeState<'_>, out: &mut String) -> Result<(), JsonError> {
+    let mut v = Value::default();
+    d.value(&mut v)?;
+    match &v {
+        Value::String(s) => out.clone_from(s),
+        Value::Number(n) => *out = n.to_string(),
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Go's struct decoding of `Node`, lenient where Python reads any JSON value (#910): a number is a
 /// `source_location`, a numeric string or whole float a `community`, and an attribute that is no
 /// string is its compact JSON text, a `null` one left out.
@@ -216,25 +228,15 @@ impl Unmarshal for Node {
             "community_name" => d.value(&mut self.community_name),
             "norm_label" => d.value(&mut self.norm_label),
             "computed_name" => d.value(&mut self.computed_name),
+            "source_location" => read_location(d, &mut self.source_location),
+            "attributes" => crate::model::read_attributes(d, &mut self.attributes),
             _ => {
                 let mut v = Value::default();
                 d.value(&mut v)?;
                 match (key, &v) {
-                    ("source_location", Value::String(s)) => self.source_location.clone_from(s),
-                    ("source_location", Value::Number(n)) => self.source_location = n.to_string(),
                     ("community", Value::String(s)) => self.community = s.parse().ok(),
                     ("community", Value::Number(n)) => {
                         self.community = (n.fract() == 0.0).then_some(*n as i64);
-                    }
-                    ("attributes", Value::Object(m)) => {
-                        for (k, v) in m {
-                            let text = match v {
-                                Value::Null => continue,
-                                Value::String(s) => s.clone(),
-                                v => crate::detect::go_lossy(&json::marshal(v)?),
-                            };
-                            self.attributes.insert(k.clone(), text);
-                        }
                     }
                     _ => {}
                 }
@@ -342,7 +344,7 @@ gostd::json_fields!(decode Link, "query.Link", {
     confidence => "confidence",
     confidence_score => "confidence_score",
     source_file => "source_file",
-    source_location => "source_location",
+    source_location => "source_location" = read_location,
     type_only => "type_only",
     deferred => "deferred",
     context => "context",

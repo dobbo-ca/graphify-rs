@@ -4,7 +4,8 @@ use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gostd::json::{
-    DecodeState, EncodeState, Error as JsonError, Marshal, Unmarshal, Value, write_field,
+    self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
+    write_field,
 };
 
 use super::Text;
@@ -62,6 +63,33 @@ impl Node {
     }
 }
 
+/// A graph.json node's `attributes`, lenient where Python reads any JSON value (#910): a value
+/// that is no string is its JSON text, compacted, with characters and digits as written; a `null`
+/// one is left out, as is an `attributes` that is no object.
+pub(crate) fn read_attributes(
+    d: &mut DecodeState<'_>,
+    out: &mut BTreeMap<String, String>,
+) -> Result<(), JsonError> {
+    let mut raw = RawMessage::default();
+    d.value(&mut raw)?;
+    if !raw.0.starts_with(b"{") {
+        return Ok(());
+    }
+    for (k, v) in json::unmarshal::<BTreeMap<String, RawMessage>>(&raw.0)? {
+        let text = match v.0.first() {
+            None | Some(b'n') => continue,
+            Some(b'"') => json::unmarshal(&v.0)?,
+            Some(_) => {
+                let mut c = Vec::new();
+                json::compact(&mut c, &v.0, false)?;
+                crate::detect::go_lossy(&c)
+            }
+        };
+        out.insert(k, text);
+    }
+    Ok(())
+}
+
 gostd::json_fields!(decode Node, "model.Node", {
     id => "id",
     label => "label",
@@ -69,7 +97,7 @@ gostd::json_fields!(decode Node, "model.Node", {
     source_file => "source_file",
     source_location => "source_location" omitempty,
     computed_name => "computed_name" omitempty,
-    attributes => "attributes" omitempty,
+    attributes => "attributes" omitempty = read_attributes,
 });
 
 /// Go `model.Edge`. The type-only and deferred flags live in bits 30 and 29 of

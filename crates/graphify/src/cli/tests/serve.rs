@@ -193,6 +193,16 @@ fn test_badly_typed_arguments() {
     };
     assert!(neighbors(s("1")).starts_with("Truncated: "));
     assert!(neighbors(n(0.0)).starts_with("Truncated: "));
+    // A huge number is no cap, not 1.
+    for huge in [n(9_223_372_036_854_775_807.0), n(1e30)] {
+        assert!(!neighbors(huge.clone()).starts_with("Truncated: "));
+        let out = srv.tool_shortest_path(&args(&[
+            ("source", s("authValidate")),
+            ("target", s("log")),
+            ("max_hops", huge),
+        ]));
+        assert!(out.starts_with("Shortest path ("), "{out}");
+    }
     for hops in [s("1"), n(0.0)] {
         let out = srv.tool_shortest_path(&args(&[
             ("source", s("authValidate")),
@@ -231,18 +241,47 @@ fn test_serve_ping() {
 fn test_get_node_attributes() {
     let srv = server_of(
         r#"{"nodes":[{"id":"a","label":"Alpha","source_location":7,"community":"1",
-  "attributes":{"params":["x"],"line_count":3,"gone":null,"doc":"é\n","definition_file":"a.c","definition_location":"L2"}}],
-  "links":[]}"#,
+  "attributes":{"params":["x"],"line_count":3,"gone":null,"doc":"é\n","definition_file":"a.c","definition_location":"L2","raw":[ "x<y&z>", 12345678901234567890 ]}},
+  {"id":"b","label":"Beta"}],
+  "links":[{"source":"a","target":"b","relation":"calls","source_location":12}]}"#,
     );
     let out = srv.tool_get_node(&args(&[("label", s("Alpha"))]));
     assert!(out.contains("  Source:  7\n"), "{out}");
     assert!(out.contains("  Community: 1\n"), "{out}");
     assert!(
         out.ends_with(
-            "\n  Attributes: {\"doc\": \"\\u00e9\\n\", \"line_count\": \"3\", \"params\": \"[\\\"x\\\"]\"}"
+            "\n  Attributes: {\"doc\": \"\\u00e9\\n\", \"line_count\": \"3\", \"params\": \"[\\\"x\\\"]\", \"raw\": \"[\\\"x<y&z>\\\",12345678901234567890]\"}"
         ),
         "{out}"
     );
+}
+
+// The questions resource skips a variable or field, as GRAPH_REPORT.md does.
+#[test]
+fn test_questions_skip_values() {
+    let srv = server_of(
+        r#"{"nodes":[{"id":"a","label":"alpha","source_file":"a.py","community":0},
+  {"id":"v","label":"MAX_SIZE","source_file":"a.py","community":0,"attributes":{"py_value":"var"}}],
+  "links":[{"source":"a","target":"v","relation":"contains","confidence":"EXTRACTED"}]}"#,
+    );
+    let out = srv.questions_text();
+    assert!(out.contains("`alpha`"), "{out}");
+    assert!(!out.contains("MAX_SIZE"), "{out}");
+}
+
+// #910: `export` and `cluster-only` also read a graph.json whose attribute is no string.
+#[test]
+fn test_export_reads_number_attribute() {
+    let doc = br#"{"nodes":[{"id":"a","label":"A","attributes":{"count":2}}],"links":[]}"#;
+    let stored = crate::cli::main::StoredGraph::read(doc).expect("cluster-only decoder");
+    assert_eq!(stored.nodes[0].attributes["count"], "2");
+    let dir = TempDir::new();
+    dir.write("graph.json", doc);
+    crate::export::dot_from_json(
+        Path::new(&dir.join("graph.json")),
+        Path::new(&dir.join("g.dot")),
+    )
+    .expect("export dot");
 }
 
 // #910: the six `graphify://` resources.

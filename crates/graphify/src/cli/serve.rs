@@ -898,8 +898,8 @@ impl McpServer {
         let (src, tgt) = (arg_string(args, "source"), arg_string(args, "target"));
         let undirected = matches!(args.get("undirected"), Some(Value::Bool(true)));
         // At least 1, as upstream: `path_edges` reads 0 as no cap.
-        let max_hops = match safe_int_arg(args, "max_hops", 8) {
-            Ok(n) => n.max(1),
+        let max_hops = match at_least_one(args, "max_hops", 8) {
+            Ok(n) => n,
             Err(e) => return e,
         };
         match query::path_edges(&self.ctx.g, src, tgt, max_hops, undirected) {
@@ -938,6 +938,7 @@ fn model_of(g: &query::Graph) -> model::Graph {
             file_type: (&n.file_type).into(),
             source_file: (&n.source_file).into(),
             source_location: (&n.source_location).into(),
+            attributes: n.attributes.clone(),
             ..Default::default()
         });
     }
@@ -1018,13 +1019,22 @@ fn s(v: &str) -> Value {
 
 /// Upstream's `token_budget` of `get_neighbors` and `get_community`: 2000 when absent, at least 1.
 fn arg_token_budget(args: &Args) -> Result<i64, String> {
-    safe_int_arg(args, "token_budget", 2000).map(|b| b.max(1))
+    at_least_one(args, "token_budget", 2000)
+}
+
+/// An integer argument raised to 1. A number past `i64` saturates, so a huge "unlimited" value
+/// does not become 1 as through `go_int`.
+fn at_least_one(args: &Args, key: &str, def: i64) -> Result<i64, String> {
+    match args.get(key) {
+        Some(Value::Number(v)) => Ok((*v as i64).max(1)),
+        _ => safe_int_arg(args, key, def).map(|n| n.max(1)),
+    }
 }
 
 /// Go `budgetLines`: `header` and the `items` that fit in about 3 characters per token, with a
 /// truncation notice first when some are cut.
 fn budget_lines(header: &str, items: &[String], token_budget: i64) -> String {
-    let char_budget = token_budget.wrapping_mul(3);
+    let char_budget = token_budget.saturating_mul(3);
     let (mut used, mut shown) = (header.len() as i64, items.len());
     for (i, l) in items.iter().enumerate() {
         used = used.wrapping_add(l.len() as i64 + 1);
