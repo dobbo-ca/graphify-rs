@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 
 use common::{TempDir, graphify, write};
+use gostd::strings::trim_space;
 
 /// Answers one request with no tool call and returns its body.
 fn serve_one(listener: &TcpListener) -> String {
@@ -15,12 +16,12 @@ fn serve_one(listener: &TcpListener) -> String {
     loop {
         let mut line = String::new();
         reader.read_line(&mut line).expect("header");
-        let line = line.trim_end().to_ascii_lowercase();
+        let line = trim_space(&line).to_ascii_lowercase();
         if line.is_empty() {
             break;
         }
         if let Some(v) = line.strip_prefix("content-length:") {
-            len = v.trim().parse().expect("length");
+            len = trim_space(v).parse().expect("length");
         }
     }
     let mut body = vec![0; len];
