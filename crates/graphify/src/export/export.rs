@@ -679,6 +679,17 @@ pub struct ShrinkGuard {
 }
 
 impl ShrinkGuard {
+    /// Upstream `watch._node_community_map`: the community id of each node on disk that has one.
+    pub fn communities(&self) -> BTreeMap<String, i64> {
+        self.nodes
+            .iter()
+            .filter_map(|n| match n.community {
+                Value::Number(c) => Some((n.id.clone(), c as i64)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Go `ShrinkGuard.Check` (`export.go:365`).
     ///
     /// `excluded` is what the walk pruned or ignored (D-122): a path, or a directory ending in

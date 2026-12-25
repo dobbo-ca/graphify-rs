@@ -787,11 +787,10 @@ pub(crate) fn write_outputs(
     };
     let force = force || env_force();
     let graph_path = join(&[&out_dir, "graph.json"]);
-    let guard = if force {
-        None
-    } else {
-        export::read_shrink_guard(Path::new(&graph_path))
-    };
+    // The graph.json on disk, for the shrink guard and for the ids `update` (`sem.keep`) keeps.
+    let old = (!force || sem.keep)
+        .then(|| export::read_shrink_guard(Path::new(&graph_path)))
+        .flatten();
     // Upstream carries the hyperedges of files this run does not re-read semantically.
     let mut carried = export::read_hyperedges(Path::new(&graph_path));
     let mut hyper = Hyper::default();
@@ -843,13 +842,21 @@ pub(crate) fn write_outputs(
     let communities = if no_cluster {
         BTreeMap::new()
     } else {
-        cluster::cluster_with(&g, knobs)
+        let mut communities = cluster::cluster_with(&g, knobs);
+        // Upstream `watch.py`: `update` keeps the community ids it had; `extract` does not.
+        if sem.keep
+            && let Some(old) = &old
+        {
+            communities = cluster::remap_to_previous(&communities, &old.communities());
+        }
+        communities
     };
     let commit = git_head(Path::new(root));
 
     // Anti-shrink guard first, before any output is written: on a refused shrink every output
     // is left as it is, so graphify-out stays consistent.
-    if let Some(guard) = &guard
+    if !force
+        && let Some(guard) = &old
         && let Err(e) = guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned])
     {
         drop_cache(&mut saved);
