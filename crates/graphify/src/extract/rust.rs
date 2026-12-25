@@ -355,8 +355,8 @@ fn rust_type_name(n: Option<Node<'_>>, src: &[u8]) -> String {
     name
 }
 
-/// Each leaf of a grouped `use` takes a copy of the path before its `{..}`. Past 256 bytes only
-/// its first segment (`crate`, `self`, `super`) and its last one are kept, around `?`, which names
+/// A `use` path is copied into each leaf of its `{..}` list and into each fact that names what it
+/// binds. Past 256 bytes only its first segment (`crate`, `self`, `super`, `std`, `core`, `alloc`) and its last one are kept, around `?`, which names
 /// no module: the copies then stay linear in the source.
 fn rs_head(head: String) -> String {
     if head.len() <= 256 {
@@ -365,7 +365,7 @@ fn rs_head(head: String) -> String {
     let first = head
         .split("::")
         .next()
-        .filter(|s| matches!(*s, "crate" | "self" | "super"));
+        .filter(|s| matches!(*s, "crate" | "self" | "super" | "std" | "core" | "alloc"));
     let last = head.rsplit("::").next().filter(|s| s.len() <= 64);
     [first, Some("?"), last]
         .into_iter()
@@ -391,7 +391,7 @@ fn crate_imports(
     let rooted = |path: &str| {
         prefix.is_some() || matches!(path.split("::").next(), Some("crate" | "self" | "super"))
     };
-    let hint = |path: &str| path.to_string();
+    let hint = |path: &str| rs_head(path.to_string());
     match n.kind() {
         "identifier" => {
             if let Some(pre) = prefix {
@@ -439,7 +439,11 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
         pre => format!("{pre}::{p}"),
     };
     let mut leaf = |bound: &str, path: &str| {
-        out.push((bound.to_string(), path.to_string(), bound.to_string()));
+        out.push((
+            bound.to_string(),
+            rs_head(path.to_string()),
+            bound.to_string(),
+        ));
     };
     match n.kind() {
         // `use a::b::{self}` binds `b`.
@@ -474,7 +478,7 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
             } else {
                 joined(path)
             };
-            out.push(("*".to_string(), path, String::new()));
+            out.push(("*".to_string(), rs_head(path), String::new()));
         }
         "scoped_use_list" => {
             let pre = n
@@ -2671,8 +2675,9 @@ impl Ex<'_> {
                                 .unwrap_or("");
                             let written = rust_type_name(Some(t), src);
                             // The body may bind the type name, or the type parameter, itself.
-                            let ups = climb_in(f, &outer, n);
+                            // Only for a `let`: the climb walks the siblings before the node.
                             if n.kind() == "let_declaration"
+                                && let ups = climb_in(f, &outer, n)
                                 && (rs_block_hides(&ups, t, src)
                                     || use_in_scope(&ups, bare, src)
                                     || use_in_scope(&ups, &written, src)

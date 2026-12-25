@@ -6661,3 +6661,17 @@ fn test_rust_associated_type_is_no_second_declaration() {
     assert!(call_files(&files, "IntoIter.own()").is_empty());
     assert_eq!(call_files(&files, "IntoIter.go()"), ["src/vec.rs"]);
 }
+
+/// #889: each field typed by a `use` with a long path took a copy of the path.
+#[test]
+fn test_rust_long_single_use_path_stays_linear() {
+    let fields: Vec<String> = (0..500).map(|i| format!("a{i}: P")).collect();
+    let src = format!(
+        "use crate::{}::P;\nstruct S {{ {} }}\n",
+        "a".repeat(10_000),
+        fields.join(", ")
+    );
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).expect("parses");
+    let kept: usize = r.rs_mods.iter().map(String::len).sum();
+    assert!(kept < 4 * src.len(), "{kept} bytes of facts");
+}
