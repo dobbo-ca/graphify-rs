@@ -3,6 +3,7 @@
 mod affected;
 mod ask;
 mod diff;
+mod global;
 mod merge;
 #[allow(clippy::module_inception)]
 mod query;
@@ -12,6 +13,7 @@ pub use affected::{AffectedOptions, AffectedResult, affected, affected_seeds};
 pub(crate) use ask::py_repr;
 pub use ask::{NO_SEED_MATCH, ask, ask_cli};
 pub use diff::{DiffEdge, DiffNode, DiffResult, diff};
+pub use global::{Added, Global, Merged, distinct_repo_tags, merge_graphs};
 pub use merge::merge;
 pub use query::{
     AmbiguousError, Context, ERR_NO_DIRECTED_PATH, Error, Explanation, Graph, GraphAttrs, Link,

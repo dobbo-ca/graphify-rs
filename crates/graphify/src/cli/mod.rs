@@ -16,6 +16,7 @@ mod clone;
 mod diagnose;
 mod githead;
 mod gitref;
+mod global;
 mod hook_guard;
 pub mod install;
 pub(crate) mod lookup;
@@ -165,6 +166,8 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"affected" => main::cmd_affected(rest, stdout, stderr),
         b"diff" => main::cmd_diff(rest, stdout, stderr),
         b"merge-driver" => main::cmd_merge_driver(rest, stdout, stderr),
+        b"merge-graphs" => global::cmd_merge_graphs(rest, stdout, stderr),
+        b"global" => global::cmd_global(rest, stdout, stderr),
         b"validate" => main::cmd_validate(rest, stdout, stderr),
         b"diagnose" => diagnose::cmd_diagnose(rest, stdout),
         b"benchmark" => diagnose::cmd_benchmark(rest, stdout),
@@ -232,6 +235,8 @@ usage:
   graphify affected [file...|-] nodes defined in changed files + their dependents [--depth N --relation R]
   graphify diff <old> <new>    node/edge delta between two graph.json snapshots
   graphify merge-driver <base> <current> <other>  git merge driver: union-merge two graph.json files
+  graphify merge-graphs <g1> <g2>... merge graph.json files of several repos into one, ids prefixed by repo [--out F --previous F]
+  graphify global <add|remove|list|path>  one graph of many repos in ~/.graphify (add <graph.json> [--as TAG])
   graphify validate            check graph.json for structural problems
   graphify diagnose multigraph report same-endpoint edge collapse risk [--graph path --json --max-examples N --directed|--undirected --extract-path path]
   graphify benchmark [graph.json]  token reduction of graph queries against reading the whole corpus

@@ -440,13 +440,17 @@ pub(super) fn write_json(
     w.write_all(&env[..at])?;
     w.write_all(b"\n  \"nodes\": ")?;
     let ids = g.node_ids();
+    let stubs = import_stubs(edges);
     write_chunks(w, ids.len(), workers, chunk, &|b, i| {
         let n = g.node(&ids[i]).expect("node of node_ids");
         let mut jn = to_json_node(n, &nc);
         if let Some(c) = jn.community {
             jn.community_name.clone_from(&names[&c]);
         }
-        append_json_node(b, &jn)
+        // Upstream `_mint_external_stub`, derived again on every write as there.
+        let stub =
+            jn.source_file.is_empty() && jn.file_type == "concept" && stubs.contains(n.id.as_str());
+        append_json_node(b, &jn, stub)
     })?;
     w.write_all(b",\n  \"links\": ")?;
     write_chunks(w, edges.len(), workers, chunk, &|b, i| {
@@ -455,6 +459,20 @@ pub(super) fn write_json(
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
     Ok(())
+}
+
+/// The targets of the relations upstream mints an external stub for (`_EXTERNAL_STUB_RELATIONS`).
+fn import_stubs(edges: &[Edge]) -> std::collections::HashSet<&str> {
+    edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.relation.as_str(),
+                "imports" | "imports_from" | "re_exports"
+            )
+        })
+        .map(|e| e.target.as_str())
+        .collect()
 }
 
 /// Upstream `build.has_parallel_links` for an undirected graph (graph.json always says
@@ -522,14 +540,18 @@ fn write_chunks(
 // links array; anything past the plain cases goes through gostd's json itself.
 // `test_write_json_matches_marshal_indent` holds them to the whole-document encoder.
 
-/// Go `appendJSONNode` (`export.go:217`).
-fn append_json_node(b: &mut Vec<u8>, n: &JsonNode) -> Result<(), JsonError> {
+/// Go `appendJSONNode` (`export.go:217`). `stub` adds upstream's `type` and `external` of an
+/// import stub (#789); no export reads them back, so [`JsonNode`] does not decode them.
+fn append_json_node(b: &mut Vec<u8>, n: &JsonNode, stub: bool) -> Result<(), JsonError> {
     b.extend_from_slice(b",\n    {\n      \"id\": ");
     append_json_string(b, &n.id);
     b.extend_from_slice(b",\n      \"label\": ");
     append_json_string(b, &n.label);
     b.extend_from_slice(b",\n      \"file_type\": ");
     append_json_string(b, &n.file_type);
+    if stub {
+        b.extend_from_slice(b",\n      \"type\": \"external\",\n      \"external\": true");
+    }
     b.extend_from_slice(b",\n      \"source_file\": ");
     append_json_string(b, &n.source_file);
     if !n.source_location.is_empty() {
