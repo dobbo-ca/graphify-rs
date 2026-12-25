@@ -5751,6 +5751,10 @@ impl<'a> Binder<'a, '_> {
                         self.open_super,
                         [self.nested, self.stubs],
                     );
+                    // D-364: a parameter is no module or class of its name.
+                    if fixture.is_empty() {
+                        continue;
+                    }
                 }
                 // D-235: a receiver typed by a class nested in the caller's.
                 let scoped = c.recv.strip_prefix(PY_NESTED_RECV).map(str::to_string);
@@ -6017,6 +6021,17 @@ impl<'a> Binder<'a, '_> {
                         if !tgt.is_empty() && self.py.objects.contains(&k2(&pkg, name)) {
                             continue;
                         }
+                    }
+                    // D-364: the receiver is the module at `spec`: a file of its name is another.
+                    if tgt.is_empty()
+                        && !from
+                        && !ind
+                        && typed.is_empty()
+                        && !c.recv.is_empty()
+                        && spec.rsplit('.').next() != Some(&c.recv)
+                        && !self.external.contains_key(&k2(&r.file, cm))
+                    {
+                        continue;
                     }
                     if !tgt.is_empty() {
                         // #679: a typed receiver is inferred, as by name.

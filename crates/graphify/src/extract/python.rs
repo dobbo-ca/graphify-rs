@@ -31,6 +31,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         let mut p = Py {
             b: Builder::new(rel),
             py_mods: py_modules(root, src),
+            py_paths: py_module_paths(root, src),
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
             py_bodies: Vec::new(),
@@ -136,6 +137,8 @@ struct Py<'t> {
     b: Builder,
     /// Go `pyMods`: `None` is Go's nil map (a star import).
     py_mods: Option<HashMap<String, PyImported>>,
+    /// D-364: the `import a.b` paths of the module.
+    py_paths: PyPaths,
     py_type_vars: HashSet<String>,
     py_own: HashSet<String>,
     py_bodies: Vec<PyBody<'t>>,
@@ -709,24 +712,8 @@ impl<'t> Py<'t> {
                     "as_pattern" | "except_clause" => {
                         py_plain_targets(c.child_by_field_name("alias"), src, &mut bound);
                     }
-                    "splat_pattern" => py_plain_targets(Some(c), src, &mut bound),
-                    // The N of `case [x] as N:` has no field.
-                    "case_pattern" => {
-                        for i in 0..c.named_child_count() {
-                            let Some(a) = c.named_child(i).filter(|a| a.kind() == "as_pattern")
-                            else {
-                                continue;
-                            };
-                            let last = a.named_child(a.named_child_count().saturating_sub(1));
-                            py_plain_targets(last, src, &mut bound);
-                        }
-                    }
-                    // `case N:` captures N; `case N.x:` and `case N():` read it.
-                    "dotted_name" if c.named_child_count() == 1 => {
-                        let kind = c.parent().map_or("", |p| p.kind());
-                        if matches!(kind, "case_pattern" | "keyword_pattern" | "dict_pattern") {
-                            py_plain_targets(c.named_child(0), src, &mut bound);
-                        }
+                    "splat_pattern" | "case_pattern" | "dotted_name" => {
+                        py_case_targets(c, src, &mut bound);
                     }
                     _ => {}
                 }
@@ -812,6 +799,8 @@ impl<'t> Py<'t> {
         let mut bscopes: Vec<(u32, u32)> = vec![(func.start_byte(), func.end_byte())];
         // function, name -> what an import inside it binds
         let mut mods: HashMap<(String, String), String> = HashMap::new();
+        // D-364: the `import a.b` paths of each function inside fn.
+        let mut paths: HashMap<String, PyPaths> = HashMap::new();
         // #679: (function, local) -> the function whose imports its class name is read with: a
         // parameter's annotation is read around the def, a return annotation in the module.
         let mut typed_in: HashMap<(String, String), Vec<String>> = HashMap::new();
@@ -878,6 +867,9 @@ impl<'t> Py<'t> {
                     mods.insert(key, val);
                 })
             {
+                if inn.id == inn.func {
+                    py_add_paths(c, src, paths.entry(inn.func.clone()).or_default());
+                }
                 return true;
             }
             while bscopes.len() > 1 && c.start_byte() >= bscopes[bscopes.len() - 1].1 {
@@ -1023,8 +1015,8 @@ impl<'t> Py<'t> {
         };
         // imported is what name names by an import no other binding hides: one inside the
         // caller or a function around it before one of the module.
-        let imported = |caller: &str, name: &str, at: u32| -> (String, bool) {
-            if is_bound(name, at) {
+        let imported = |caller: &str, name: &str, hidden: bool| -> (String, bool) {
+            if hidden {
                 return (String::new(), false);
             }
             for s in py_chain(&parent, caller) {
@@ -1041,7 +1033,8 @@ impl<'t> Py<'t> {
             (val, false)
         };
         let mut reads: HashSet<(String, String, String)> = HashSet::new();
-        let shadows = py_shadows(func, src);
+        let shadows = py_shadows(func, src, false);
+        let recv_shadows = py_shadows(func, src, true);
         'sites: for c in &sites {
             let n = self.b.res.calls.len();
             let mut modname;
@@ -1063,7 +1056,7 @@ impl<'t> Py<'t> {
                         continue 'sites;
                     }
                 }
-                let (val, in_fn) = imported(&c.caller, &c.callee, c.at);
+                let (val, in_fn) = imported(&c.caller, &c.callee, is_bound(&c.callee, c.at));
                 // A builtin names nothing of another file unless an import or a def of this
                 // file has its name. A star import can bind any name.
                 if val.is_empty()
@@ -1096,7 +1089,10 @@ impl<'t> Py<'t> {
                 if is_self_recv(&recv) && c.local {
                     continue;
                 }
-                let (val, in_fn) = imported(&c.caller, &recv, c.at);
+                // D-364: a local value, never the module or class of that name.
+                let first = recv.split('.').next().unwrap_or("").to_string();
+                let hidden = py_shadowed(&recv_shadows, &first, c.at as usize);
+                let (val, in_fn) = imported(&c.caller, &recv, hidden);
                 if c.prop && !val.is_empty() {
                     continue;
                 }
@@ -1107,7 +1103,12 @@ impl<'t> Py<'t> {
                     .and_then(|m| m.get(&recv))
                     .is_some_and(|m| m.once);
                 if !modname.is_empty()
-                    && (!ext || in_fn || !once || c.caller != caller_id || val.contains(':'))
+                    && (!ext
+                        || in_fn
+                        || !once
+                        || c.caller != caller_id
+                        || val.contains(':')
+                        || is_bound(&recv, c.at))
                 {
                     modname.push(':');
                 }
@@ -1115,7 +1116,7 @@ impl<'t> Py<'t> {
                 if let Some(t) = types.get(&recv).filter(|t| !t.is_empty()) {
                     let at = py_chain(&parent, &c.caller)
                         .find_map(|s| typed_in.get(&(s.to_string(), recv.clone())));
-                    let mut vals = at.into_iter().flatten().map(|at| imported(at, t, c.at));
+                    let mut vals = at.into_iter().flatten().map(|at| imported(at, t, is_bound(t, c.at)));
                     let val = vals.next();
                     // Two bindings that read two classes of the name: which one is unknown.
                     if val.as_ref().is_some_and(|v| vals.any(|o| o != *v)) {
@@ -1165,9 +1166,38 @@ impl<'t> Py<'t> {
                 {
                     recv.insert_str(0, PY_FIXTURE_RECV);
                 } else if !is_self_recv(&recv) {
-                    let first = recv.split('.').next().unwrap_or("");
-                    let (val, in_fn) = imported(&c.caller, first, c.at);
-                    if is_bound(first, c.at) || in_fn && !val.contains(':') {
+                    let own = is_self_recv(&first);
+                    if hidden && !own {
+                        continue;
+                    }
+                    let (val, in_fn) = imported(&c.caller, &first, own);
+                    let name = |s: &str| s.chars().all(|c| c == '_' || c.is_alphanumeric());
+                    if !own && recv.contains('.') && recv.split('.').all(name) {
+                        // `a.b.f()`: `a.b` is the path of an `import a.b`, or an attribute of
+                        // what `a` names. With no one binding of `a` it is neither.
+                        let scope = py_chain(&parent, &c.caller)
+                            .find(|s| mods.contains_key(&(s.to_string(), first.clone())))
+                            .and_then(|s| paths.get(s));
+                        let at = if in_fn { scope } else { Some(&self.py_paths) };
+                        let under = |p: &String| {
+                            let rest = recv.strip_prefix(p.as_str());
+                            rest.is_some_and(|r| r.starts_with('.'))
+                        };
+                        match at.and_then(|p| p.get(&first)).filter(|p| !p.0.is_empty()) {
+                            Some((_, true)) => continue,
+                            Some((p, _)) if p.contains(&recv) => modname = format!("{recv}:"),
+                            Some((p, _)) if p.iter().any(under) => {}
+                            Some(_) => continue,
+                            None if val.is_empty()
+                                && self.py_mods.is_some()
+                                && !self.py_own.contains(&first) =>
+                            {
+                                continue;
+                            }
+                            None => {}
+                        }
+                    }
+                    if own || in_fn && !val.contains(':') {
                         recv.insert_str(0, PY_LOCAL_RECV);
                     }
                 }
@@ -2034,6 +2064,31 @@ fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) 
     }
 }
 
+/// The names that `c`, a node of a `case` pattern, captures.
+fn py_case_targets(c: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
+    match c.kind() {
+        "splat_pattern" => py_plain_targets(Some(c), src, out),
+        // The N of `case [x] as N:` has no field.
+        "case_pattern" => {
+            for i in 0..c.named_child_count() {
+                let Some(a) = c.named_child(i).filter(|a| a.kind() == "as_pattern") else {
+                    continue;
+                };
+                let last = a.named_child(a.named_child_count().saturating_sub(1));
+                py_plain_targets(last, src, out);
+            }
+        }
+        // `case N:` captures N; `case N.x:` and `case N():` read it.
+        "dotted_name" if c.named_child_count() == 1 => {
+            let kind = c.parent().map_or("", |p| p.kind());
+            if matches!(kind, "case_pattern" | "keyword_pattern" | "dict_pattern") {
+                py_plain_targets(c.named_child(0), src, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// D-364: for one name, the byte ranges where a binding of it starts to decide what a bare call
 /// reads: `true`, a parameter or local that hides every definition; `false`, a def, import or
 /// `global` that the ordinary lookup reads.
@@ -2042,12 +2097,14 @@ type PyShadows = HashMap<String, Vec<(usize, usize, bool)>>;
 /// D-364 (#389, upstream #5418 for parameters): the ranges of every def, lambda and
 /// comprehension of `func`, in one walk. A parameter hides a name; so does a local or
 /// comprehension variable, unless an assignment takes it from that very name
-/// (`core = nx.core`). Defaults and decorators are outside the range of their def.
-fn py_shadows(func: Node<'_>, src: &[u8]) -> PyShadows {
+/// (`core = nx.core`). Defaults and decorators are outside the range of their def. With `recv` the
+/// name is the receiver of a member call (upstream #6163), which every local hides, a def and a
+/// `match` capture too.
+fn py_shadows(func: Node<'_>, src: &[u8], recv: bool) -> PyShadows {
     let mut out = PyShadows::new();
     super::builder::walk(Some(func), |c| {
         match c.kind() {
-            "function_definition" | "lambda" => py_scope_shadows(c, src, &mut out),
+            "function_definition" | "lambda" => py_scope_shadows(c, src, recv, &mut out),
             "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
@@ -2080,11 +2137,12 @@ fn py_shadows(func: Node<'_>, src: &[u8]) -> PyShadows {
 }
 
 /// The ranges of the def or lambda `scope`, over its body.
-fn py_scope_shadows(scope: Node<'_>, src: &[u8], out: &mut PyShadows) {
+fn py_scope_shadows(scope: Node<'_>, src: &[u8], recv: bool, out: &mut PyShadows) {
     let Some(body) = scope.child_by_field_name("body") else {
         return;
     };
     let (mut rebound, mut hidden, mut same) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut global = HashSet::new();
     if let Some(p) = scope.child_by_field_name("parameters") {
         py_bind(p, src, true, &mut hidden);
     }
@@ -2092,16 +2150,28 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], out: &mut PyShadows) {
     super::builder::walk(Some(body), |c| {
         let target = match c.kind() {
             "function_definition" | "class_definition" => {
-                py_plain_targets(c.child_by_field_name("name"), src, &mut rebound);
+                let names = if recv { &mut hidden } else { &mut rebound };
+                py_plain_targets(c.child_by_field_name("name"), src, names);
                 return false;
             }
-            "lambda"
-            | "list_comprehension"
+            "lambda" => return false,
+            // A `:=` in a comprehension binds in the function around it.
+            "list_comprehension"
             | "set_comprehension"
             | "dictionary_comprehension"
-            | "generator_expression" => return false,
+            | "generator_expression" => return recv,
+            "splat_pattern" | "case_pattern" | "dotted_name" if recv => {
+                py_case_targets(c, src, &mut hidden);
+                None
+            }
+            "delete_statement" if recv => {
+                for i in 0..c.named_child_count() {
+                    py_plain_targets(c.named_child(i), src, &mut hidden);
+                }
+                None
+            }
             "global_statement" => {
-                py_plain_targets(Some(c), src, &mut rebound);
+                py_plain_targets(Some(c), src, &mut global);
                 None
             }
             "import_statement" | "import_from_statement" => {
@@ -2136,8 +2206,13 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], out: &mut PyShadows) {
         true
     });
     let range = (body.start_byte() as usize, body.end_byte() as usize);
+    if recv {
+        hidden.retain(|n| !global.contains(n));
+        rebound.retain(|n| !hidden.contains(n));
+    }
+    rebound.extend(global);
     for n in &hidden {
-        if !rebound.contains(n) && (params.contains(n) || !same.contains(n)) {
+        if !rebound.contains(n) && (recv || params.contains(n) || !same.contains(n)) {
             out.entry(n.clone())
                 .or_default()
                 .push((range.0, range.1, true));
@@ -2738,6 +2813,52 @@ fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>>
     Some(mods)
 }
 
+/// D-364: a name to the paths of the unaliased `import a.b` that bind it, and whether something
+/// else binds it too.
+type PyPaths = HashMap<String, (HashSet<String>, bool)>;
+
+/// Adds what the import statement `st` binds to `out`.
+fn py_add_paths(st: Node<'_>, src: &[u8], out: &mut PyPaths) {
+    for i in 0..st.named_child_count() {
+        let Some(c) = st.named_child(i) else { continue };
+        if st.kind() == "import_statement" && c.kind() == "dotted_name" {
+            let path = node_text(c, src).into_owned();
+            let first = path.split('.').next().unwrap_or("").to_string();
+            out.entry(first).or_default().0.insert(path);
+        }
+    }
+    py_import_names(st, src, &mut |local, val| {
+        if !val.is_empty() && val != local {
+            out.entry(local.to_string()).or_default().1 = true;
+        }
+    });
+}
+
+/// The [`PyPaths`] of the module.
+fn py_module_paths(root: Node<'_>, src: &[u8]) -> PyPaths {
+    let mut out = PyPaths::new();
+    let mut bound: HashSet<String> = HashSet::new();
+    let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+    walk_kinds(Some(root), mask, |c| {
+        if matches!(c.kind(), "import_statement" | "import_from_statement") {
+            py_add_paths(c, src, &mut out);
+            return false;
+        }
+        // `a.b.x = 1` leaves `a` as it is.
+        let left = c.child_by_field_name("left").map_or("", |l| l.kind());
+        if matches!(left, "attribute" | "subscript") || c.kind() == "for_in_clause" {
+            return true;
+        }
+        py_except_none(c, src).is_none() && py_bind(c, src, false, &mut bound)
+    });
+    for n in &bound {
+        if let Some(p) = out.get_mut(n) {
+            p.1 = true;
+        }
+    }
+    out
+}
+
 /// What an import of the module binds a name to (`py_modules`).
 struct PyImported {
     /// As `py_import_names` gives it.
@@ -2887,7 +3008,21 @@ fn py_bind(c: Node<'_>, src: &[u8], deep: bool, bound: &mut HashSet<String>) -> 
             if !deep {
                 let mask = *PY_GLOBAL_KINDS.get().expect("register_kinds");
                 walk_kinds(Some(c), mask, |gv| {
-                    py_targets(Some(gv), src, bound);
+                    let mut names = HashSet::new();
+                    py_targets(Some(gv), src, &mut names);
+                    // A def that only reads the name binds nothing.
+                    let mut def = gv.parent();
+                    while let Some(d) = def.filter(|d| d.kind() != "function_definition") {
+                        def = d.parent();
+                    }
+                    if let Some(body) = def.and_then(|d| d.child_by_field_name("body")) {
+                        let mut own = HashSet::new();
+                        super::builder::walk(Some(body), |n| {
+                            n.kind() != "global_statement" && py_bind(n, src, false, &mut own)
+                        });
+                        names.retain(|n| own.contains(n));
+                    }
+                    bound.extend(names);
                     true
                 });
                 return false;
