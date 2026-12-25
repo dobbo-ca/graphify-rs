@@ -227,6 +227,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".swift",
     ".md",
     ".mdx",
+    ".qmd",
     ".markdown",
     ".skill",
     ".vue",
@@ -980,7 +981,7 @@ const SECRET_PRONE_DATA_EXTS: &[&str] = &[
 ];
 
 /// Go `documentExts`: supported extensions upstream classifies as documents, not code.
-const DOCUMENT_EXTS: &[&str] = &[".md", ".mdx", ".markdown", ".skill"];
+const DOCUMENT_EXTS: &[&str] = &[".md", ".mdx", ".qmd", ".markdown", ".skill"];
 
 /// Upstream `_GENERIC_KEYWORD_PATTERNS` without their lookarounds (D-222: Go has only the
 /// first).

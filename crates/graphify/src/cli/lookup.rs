@@ -170,7 +170,7 @@ impl Filter {
 }
 
 /// A node of a prose file: a Markdown heading or document, or a node of a `.md`, `.mdx`,
-/// `.markdown`, `.rst` or `.adoc` file. Other files that are not code (`.txt`, `.html`,
+/// `.qmd`, `.markdown`, `.rst` or `.adoc` file. Other files that are not code (`.txt`, `.html`,
 /// `package.json`) stay: upstream `DOC_EXTENSIONS` is wider, and this list is the prose that
 /// agents skip.
 pub(super) fn is_doc(n: &Node) -> bool {
@@ -180,7 +180,7 @@ pub(super) fn is_doc(n: &Node) -> bool {
     ) || n
         .source_file
         .rsplit_once('.')
-        .is_some_and(|(_, e)| matches!(e, "md" | "mdx" | "markdown" | "rst" | "adoc"))
+        .is_some_and(|(_, e)| matches!(e, "md" | "mdx" | "qmd" | "markdown" | "rst" | "adoc"))
 }
 
 /// Whether `cmd` takes the filter flags.

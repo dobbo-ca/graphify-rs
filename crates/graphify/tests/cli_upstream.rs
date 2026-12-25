@@ -139,6 +139,21 @@ fn test_export_refuses_a_graph_over_the_size_cap() {
     }
 }
 
+// #809: a `.qmd` (Quarto) file is read as Markdown: its headings and its links.
+#[test]
+fn test_qmd_is_markdown() {
+    let dir = TempDir::new();
+    dir.write("a.qmd", "# Intro\n\nSee [the other](b.qmd).\n");
+    dir.write("b.qmd", "# Other\n");
+    ok_in(dir.path(), &["build", "."], &[]);
+    let graph = read(&dir.join("graphify-out/graph.json"));
+    for id in ["\"a_intro\"", "\"b_other\""] {
+        assert!(graph.contains(id), "{id}: {graph}");
+    }
+    let r = ok_in(dir.path(), &["explain", "a.qmd"], &[]);
+    assert!(r.stdout.contains("b.qmd"), "{}", r.stdout);
+}
+
 #[test]
 fn test_missing_graph_fails() {
     // test_query_missing_graph_fails, test_path_missing_graph_fails,
