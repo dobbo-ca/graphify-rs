@@ -1917,17 +1917,15 @@ const SENSITIVE_HOLDS: &[(&str, &str, bool)] = &[
         ".Ssh/x.py",
         true,
     ),
+    (
+        "test_sensitive_design_token_source_files_indexed",
+        "app/lib/theme/shell_tokens.dart",
+        false,
+    ),
 ];
 
 /// The `_is_sensitive` cases where upstream asserts the opposite, with Go's value.
 const SENSITIVE_PINNED: &[(&str, &str, bool)] = &[
-    // D-222: Rust collects no `.dart`, so it is no source file here and the `tokens` keyword
-    // drops it; upstream (a Dart extractor) keeps it. Either way it is not extracted.
-    (
-        "test_sensitive_design_token_source_files_indexed",
-        "app/lib/theme/shell_tokens.dart",
-        true,
-    ),
     // pins Go v0.12.0 (false: no .npmrc, .pypirc or secring rule); upstream 0.9.107 emits true -> P3
     (
         "test_sensitive_filter_still_excludes_real_secrets",

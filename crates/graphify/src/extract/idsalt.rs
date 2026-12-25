@@ -99,12 +99,22 @@ pub(crate) fn salt_file_collisions<'a>(
         .filter(|n| n.file_type == "code" && !markdown(n) && pages.contains(n.id.as_str()))
         .map(|n| n.id.as_str())
         .collect();
+    // D-482: a Dart concept node (`cartprovider`, `route_home`) has no file prefix in its id, so
+    // neither a page nor a heading may take it.
+    let concepts: HashSet<&str> = results
+        .iter()
+        .filter(|r| gostd::filepath::ext(&r.file).eq_ignore_ascii_case(".dart"))
+        .flat_map(|r| &r.nodes)
+        .filter(|n| n.file_type == "concept")
+        .map(|n| n.id.as_str())
+        .collect();
     let mut md_owner: HashMap<&str, usize> = HashMap::new();
     for (i, r) in results.iter().enumerate() {
         for n in r.nodes.iter().filter(markdown) {
             let id = n.id.as_str();
             if md_owner.entry(id).or_insert(i) != &i
                 || code_files.contains(id)
+                || concepts.contains(id)
                 || (!n.is_heading() && symbols.contains(id))
             {
                 renames.push((i, &n.id, salt_id(&n.id, &n.source_file)));

@@ -382,8 +382,12 @@ pub(crate) fn bind_csharp(
 /// family or a `.cs` file (`is_csharp_scoped_edge`). A stub no edge names any more is dropped.
 /// ponytail: a type-like node of a case-insensitive language and a unique top-level function are
 /// no candidates (upstream's two fallbacks).
+/// The same pass binds the bare-name stubs of Dart files (`dart.rs`).
 pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
-    let razor = |f: &str| matches!(gostd::filepath::ext(f), ".razor" | ".cshtml");
+    let razor = |f: &str| {
+        let ext = gostd::strings::to_lower(gostd::filepath::ext(f));
+        matches!(ext.as_str(), ".razor" | ".cshtml" | ".dart")
+    };
     let stubs: HashMap<&str, &str> = nodes
         .iter()
         .flatten()

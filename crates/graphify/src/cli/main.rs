@@ -758,9 +758,20 @@ pub(crate) fn write_outputs(
     // Taken now: the cache encode below takes new_cache.
     let skipped = skipped_files(files, &new_cache);
     let mut over_budget = 0;
+    let mut over_budget_dart = 0;
     for r in &results {
         if r.over_budget {
             over_budget += 1;
+            // D-482: the Dart limit is fixed, `GRAPHIFY_PARSE_BUDGET` does not lift it.
+            if gostd::filepath::ext(&r.file).eq_ignore_ascii_case(".dart") {
+                over_budget_dart += 1;
+                w!(
+                    stderr,
+                    "  warning: skipped {} (unclosed brackets past the Dart extractor's fixed limit)\n",
+                    r.file
+                )?;
+                continue;
+            }
             w!(
                 stderr,
                 "  warning: skipped {} (parser made no progress, GRAPHIFY_PARSE_BUDGET={}; 0 turns the limit off)\n",
@@ -840,6 +851,7 @@ pub(crate) fn write_outputs(
     let mut g = graph::build_parts(nodes, edges, workers);
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
+    g.over_budget_dart = over_budget_dart;
     carried.retain(|h| {
         let source = export::hyperedge_source(h);
         source.is_empty()

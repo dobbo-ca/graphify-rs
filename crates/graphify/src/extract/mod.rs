@@ -17,6 +17,7 @@ mod cpp_resolve;
 mod csharp;
 mod csharp_resolve;
 mod css;
+mod dart;
 mod dispatch;
 #[allow(clippy::module_inception)]
 mod extract;

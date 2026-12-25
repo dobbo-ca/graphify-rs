@@ -292,6 +292,8 @@ pub struct Graph {
     pub unclassified: BTreeMap<String, i64>,
     /// Go `Graph.OverBudget`: files whose parse the budget stopped.
     pub over_budget: i64,
+    /// The `.dart` files among [`Graph::over_budget`]: their limit is fixed (D-482).
+    pub over_budget_dart: i64,
     /// Upstream `G.graph["hyperedges"]`: objects whose `nodes` are node ids (#444).
     pub hyperedges: Vec<Value>,
 }
