@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
-use gostd::strings::{fields, to_lower};
+use gostd::strings::{fields, to_lower, trim_space};
 
 use super::query::{AmbiguousError, Error, Graph, Link, Node, ambiguous};
 use crate::security::sanitize_label;
@@ -190,7 +190,7 @@ fn ask_inner(
             ", matched 0 edges"
         };
         let mut names = Vec::new();
-        for r in relations.iter().map(|r| fold(r.trim())) {
+        for r in relations.iter().map(|r| fold(trim_space(r))) {
             let name = context_alias(&r).to_string();
             if !name.is_empty() && !names.contains(&name) {
                 names.push(name);
@@ -842,7 +842,7 @@ fn context_alias(value: &str) -> &str {
 /// for all links.
 fn relation_set(relations: &[String]) -> Option<BTreeSet<String>> {
     let mut want = BTreeSet::new();
-    for r in relations.iter().map(|r| fold(r.trim())) {
+    for r in relations.iter().map(|r| fold(trim_space(r))) {
         if !r.is_empty() {
             want.insert(context_alias(&r).to_string());
             want.insert(r);
@@ -874,7 +874,7 @@ fn infer_context(question: &str) -> Vec<&'static str> {
     ];
     hints
         .iter()
-        .filter(|(_, h)| h.iter().any(|w| words.iter().any(|x| *x == *w)))
+        .filter(|(_, h)| h.iter().any(|w| words.contains(w)))
         .map(|(name, _)| *name)
         .collect()
 }

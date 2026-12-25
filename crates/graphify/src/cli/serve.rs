@@ -351,7 +351,7 @@ impl McpServer {
                 .collect(),
             Some(_) => None,
         };
-        let Some(seeds) = seeds.filter(|s| s.iter().all(|s| !s.trim().is_empty())) else {
+        let Some(seeds) = seeds.filter(|s| s.iter().all(|s| !trim_space(s).is_empty())) else {
             return "error: seeds must be a list of non-empty strings (node id, label or file path)"
                 .to_string();
         };
