@@ -642,11 +642,12 @@ fn split_words(g: &Graph, terms: &[String]) -> Vec<String> {
 /// the best node of each term is recorded; `None` scores as Go does.
 pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool)>) -> QueryScores {
     // Folded as the labels are (upstream `_score_query`).
+    let raw: Vec<String> = terms.iter().map(|t| fold(t)).collect();
     let mut seen = HashSet::new();
-    let terms: Vec<String> = terms
+    let terms: Vec<String> = raw
         .iter()
-        .map(|t| fold(t))
-        .filter(|t| seen.insert(t.clone()))
+        .filter(|t| seen.insert(t.as_str()))
+        .cloned()
         .collect();
     let terms = terms.as_slice();
     let idf = compute_idf(g, terms);
@@ -672,7 +673,7 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
     // as (spaced, fused, weight). From the terms as typed: no pair skips a repeated word.
     let mut pairs: Vec<(String, String, f64)> = Vec::new();
     if query.is_some() {
-        for w in terms.windows(2) {
+        for w in raw.windows(2) {
             let (spaced, fused) = (format!("{} {}", w[0], w[1]), w.concat());
             if !pairs.iter().any(|p| p.0 == spaced) {
                 pairs.push((

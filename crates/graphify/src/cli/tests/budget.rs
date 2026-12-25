@@ -56,7 +56,16 @@ fn test_parse_budget_same_at_any_gomaxprocs() {
             "GOMAXPROCS {procs}: stderr = {stderr:?}, want s.jl then t.jl"
         );
         let r = root.path().to_str().expect("UTF-8 temp path");
-        let got = (graph.replace(r, ""), report.replace(r, ""));
+        // the report's header names the root's basename (D-631), which differs for each run
+        let name = root
+            .path()
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("name");
+        let got = (
+            graph.replace(r, ""),
+            report.replace(r, "").replace(name, ""),
+        );
         match &want {
             None => want = Some(got),
             Some(w) => assert!(

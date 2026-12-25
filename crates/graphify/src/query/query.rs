@@ -219,6 +219,8 @@ impl Unmarshal for Node {
             "norm_label",
             "computed_name",
             "attributes",
+            "partial_extraction",
+            "repo",
         ];
         d.read_struct(&keys, |d, key| match key {
             "id" => d.value(&mut self.id),
@@ -228,6 +230,8 @@ impl Unmarshal for Node {
             "community_name" => d.value(&mut self.community_name),
             "norm_label" => d.value(&mut self.norm_label),
             "computed_name" => d.value(&mut self.computed_name),
+            "partial_extraction" => d.value(&mut self.partial_extraction),
+            "repo" => d.value(&mut self.repo),
             "source_location" => read_location(d, &mut self.source_location),
             "attributes" => crate::model::read_attributes(d, &mut self.attributes),
             _ => {

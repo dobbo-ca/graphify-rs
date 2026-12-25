@@ -38,7 +38,7 @@ fn test_parse_budget_end_to_end() {
     let (_, stderr, graph, report) = run_out(&root, "build", "65536");
     assert_eq!(stderr, BUDGET_WARNING, "build: stderr");
     assert!(
-        report.contains("communities\n- ") && report.contains(BUDGET_LINE),
+        report.contains(&format!("AMBIGUOUS\n{BUDGET_LINE}")),
         "build: report lacks {BUDGET_LINE:?}:\n{report}"
     );
     for want in [r#""label":"A()""#, r#""label":"B()""#, r#""label":"s.jl""#] {
