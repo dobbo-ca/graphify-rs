@@ -511,6 +511,8 @@ pub struct Result {
     /// D-236 (#345): the pytest fixtures of a Python module, as `id\tname\tType` (`Type` as
     /// written, empty when unknown).
     pub py_fixtures: Vec<String>,
+    /// #861: the ids of the module-level Python classes whose name the module may bind again.
+    pub py_rebound: Vec<String>,
     /// D-193: what a Pascal file leaves to the corpus (`pascal.rs`), as `u\tmodule id\tline\tunit`
     /// (a `uses` entry), `b\tclass id\tline\tbase` (a base class declared elsewhere) and
     /// `c\tcaller id\tline\tcallee` (a call the file cannot place).
@@ -588,6 +590,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     cpp_types => "CppTypes" omitempty,
     py_props => "PyProps" omitempty,
     py_fixtures => "PyFixtures" omitempty,
+    py_rebound => "PyRebound" omitempty,
     pas => "Pas" omitempty,
     over_budget => "OverBudget" omitempty,
     plain_c => "PlainC" omitempty,

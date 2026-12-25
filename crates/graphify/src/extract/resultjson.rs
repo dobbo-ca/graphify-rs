@@ -223,6 +223,7 @@ impl Result {
             (r#","CsNested":"#, &self.cs_nested),
             (r#","PyProps":"#, &self.py_props),
             (r#","PyFixtures":"#, &self.py_fixtures),
+            (r#","PyRebound":"#, &self.py_rebound),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
             (r#","JsWorkspaces":"#, &self.js_workspaces),

@@ -27,8 +27,8 @@ use super::extract::{
     CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
     PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
-use super::idsalt::FileIds;
 use super::golang::{GO_CALLED, GO_STORED_RECV};
+use super::idsalt::FileIds;
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
     java_type_path, java_without_later, resolve_java_chains,
@@ -2425,6 +2425,10 @@ fn resolve_all(
         .iter()
         .flat_map(|r| r.py_props.iter().map(String::as_str))
         .collect();
+    let py_rebound: HashSet<&str> = results
+        .iter()
+        .flat_map(|r| r.py_rebound.iter().map(String::as_str))
+        .collect();
     // D-373, D-419: what a function returns; empty for two Rust ones of one id (under `cfg`)
     // that return different types.
     let mut returns: HashMap<&str, &str> = HashMap::new();
@@ -2434,6 +2438,10 @@ fn resolve_all(
                 if **e.get() != *d.returns {
                     e.insert("");
                 }
+            }
+            // An unknown type first is a different one too.
+            e if d.file.ends_with(".rs") => {
+                e.insert_entry(&d.returns);
             }
             e if !d.returns.is_empty() => {
                 e.insert_entry(&d.returns);
@@ -2498,6 +2506,7 @@ fn resolve_all(
         arities: &arities,
         py_fixtures: &py_fixtures,
         py_props: &py_props,
+        py_rebound: &py_rebound,
         abs_go: &abs_go,
         go_fields: &go_fields,
         go_types: &go_types,
@@ -5609,6 +5618,8 @@ struct Binder<'a, 'j> {
     jm: &'a Mutex<JsMods<'j>>,
     /// The ids of every Python `@property` of the corpus.
     py_props: &'a HashSet<&'a str>,
+    /// #861: see `Result::py_rebound`.
+    py_rebound: &'a HashSet<&'a str>,
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
 }
 
@@ -5935,7 +5946,14 @@ impl<'a> Binder<'a, '_> {
 
     /// D-261: the method `callee` of the Go variable `name` that a call in r names: of the type
     /// `typ`, or of the package variable's when that is empty; else "".
-    fn go_var_method(&self, r: &Result, name: &str, typ: &str, callee: &str) -> String {
+    fn go_var_method(
+        &self,
+        r: &Result,
+        name: &str,
+        typ: &str,
+        callee: &str,
+        seen: &mut HashMap<String, String>,
+    ) -> String {
         let (mut dir, mut pkg) = (path::dir(&r.file), r.go_pkg.clone());
         let mut typ = if typ.is_empty() {
             text(self.go_vars, &format!("{dir}\0{pkg}\0{name}"))
@@ -5963,7 +5981,7 @@ impl<'a> Binder<'a, '_> {
             };
             (typ, dir, pkg) = hit;
         }
-        self.go_method(typ, GoScope::Dir(dir, pkg), callee)
+        self.go_method(typ, GoScope::Dir(dir, pkg), callee, seen)
     }
 
     /// The package at the import path p.
@@ -6002,8 +6020,22 @@ impl<'a> Binder<'a, '_> {
     /// The method `callee` that a value of the type `typ` of the scope has: the one the type
     /// declares or (#867, upstream #6031) the one that the shallowest embedded types declare, by
     /// Go's selector rule; else "". A field of the name hides it, as does a type of the corpus that
-    /// is not known nearer than it.
-    fn go_method(&self, typ: &str, scope: GoScope, callee: &str) -> String {
+    /// is not known nearer than it. `seen` has the answers so far: many calls name one method.
+    fn go_method(
+        &self,
+        typ: &str,
+        scope: GoScope,
+        callee: &str,
+        seen: &mut HashMap<String, String>,
+    ) -> String {
+        let key = format!("{callee}\0{typ}\0{}", scope.key());
+        (seen.entry(key))
+            .or_insert_with(|| self.go_promoted(typ, scope, callee))
+            .clone()
+    }
+
+    /// See [`Self::go_method`].
+    fn go_promoted(&self, typ: &str, scope: GoScope, callee: &str) -> String {
         let (typ, scope) = self.go_named(typ, scope);
         let mut level = vec![(typ, scope)];
         let mut seen: HashSet<String> = HashSet::new();
@@ -6112,6 +6144,7 @@ impl<'a> Binder<'a, '_> {
         let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::new();
         let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
         let mut csm = CsMemo::default();
+        let mut go_seen: HashMap<String, String> = HashMap::new();
         for r in results {
             let rf = file_of(&r.file);
             let java = r.file.ends_with(".java");
@@ -6216,7 +6249,12 @@ impl<'a> Binder<'a, '_> {
                     c.recv.drain(..PY_FIXTURE_RECV.len());
                     local_recv = true;
                     let class = if made {
-                        self.py.class_of(r, &c.recv)
+                        let class = self.py.class_of(r, &c.recv);
+                        // Its module may bind the name to something else.
+                        if self.py_rebound.contains(class.as_str()) {
+                            continue;
+                        }
+                        class
                     } else {
                         self.py_fixture(r, &c.caller_id, &c.recv)
                     };
@@ -7720,7 +7758,7 @@ impl<'a> Binder<'a, '_> {
                     // A name alone does not make `x.f` a method value.
                     && (tgt.is_empty() || ind)
                 {
-                    let target = self.go_var_method(r, &c.recv, t, &c.callee);
+                    let target = self.go_var_method(r, &c.recv, t, &c.callee, &mut go_seen);
                     if !target.is_empty() && target != c.caller_id {
                         late.push(Edge {
                             source: c.caller_id.into(),
@@ -7776,7 +7814,9 @@ impl<'a> Binder<'a, '_> {
                         }
                         None => None,
                     };
-                    tgt = at.map_or_else(String::new, |(t, at)| self.go_method(t, at, &c.callee));
+                    tgt = at.map_or_else(String::new, |(t, at)| {
+                        self.go_method(t, at, &c.callee, &mut go_seen)
+                    });
                 }
                 // #442: a function that calls itself keeps the edge, where upstream does.
                 // An overload that calls its name calls another signature.

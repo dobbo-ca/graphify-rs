@@ -31,11 +31,13 @@ use crate::model::{Confidence, Edge, Loc, PY_VALUE, Relation, rel};
 pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::python::language(), |root| {
         let (py_singletons, py_objects) = py_singletons(root, src);
+        let bindings = py_module_bindings(root, src);
         let mut p = Py {
             b: Builder::new(rel),
             py_mods: py_modules(root, src),
             py_paths: py_module_paths(root, src),
-            py_lost: py_lost_imports(root, src),
+            py_lost: py_lost_imports(&bindings),
+            py_rebound: py_rebound_classes(root, src, &bindings),
             py_renamed: py_renamed(root, src),
             py_type_vars: py_type_var_names(root, src),
             py_own: HashSet::new(),
@@ -73,6 +75,11 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         for a in &p.b.res.import_aliases {
             if !a.in_func {
                 p.py_own.insert(a.local.clone());
+            }
+        }
+        for d in &p.b.res.defs {
+            if !d.nested && p.py_rebound.contains(&*d.name) && d.id == p.b.id(&[&d.name]) {
+                p.b.res.py_rebound.push(d.id.to_string());
             }
         }
         let dyn_ = py_dynamic(root, src);
@@ -150,6 +157,8 @@ struct Py<'t> {
     py_paths: PyPaths,
     /// D-366: (start of an import, name) -> the `lost` of its alias, when not 0.
     py_lost: HashMap<(u32, String), u32>,
+    /// #861: see [`py_rebound_classes`].
+    py_rebound: HashSet<String>,
     /// D-366: an imported name -> the name or dotted name the module binds it to later.
     py_renamed: HashMap<String, String>,
     py_type_vars: HashSet<String>,
@@ -1120,6 +1129,7 @@ impl<'t> Py<'t> {
                         val.contains(':')
                     } else {
                         !hidden
+                            && !self.py_rebound.contains(first)
                             && (!val.is_empty()
                                 || self.py_mods.is_none()
                                 || self.py_own.contains(first)
@@ -2997,6 +3007,7 @@ struct PyPlace {
 struct PyBinding {
     at: u32,
     import: bool,
+    class: bool,
     place: Rc<PyPlace>,
 }
 
@@ -3044,6 +3055,7 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
             out.entry(name).or_default().push(PyBinding {
                 at: n.start_byte(),
                 import,
+                class: n.kind() == "class_definition",
                 place: Rc::clone(&place),
             });
         }
@@ -3108,9 +3120,10 @@ impl PyCount {
 
 /// D-366 (upstream `_python_import_stays_bound`): each import of the module that is not what
 /// leaves its name bound, as `ImportAlias::lost`.
-fn py_lost_imports(root: Node<'_>, src: &[u8]) -> HashMap<(u32, String), u32> {
+fn py_lost_imports(bindings: &HashMap<String, Vec<PyBinding>>) -> HashMap<(u32, String), u32> {
     let mut out = HashMap::new();
-    for (name, mut all) in py_module_bindings(root, src) {
+    for (name, all) in bindings {
+        let mut all: Vec<&PyBinding> = all.iter().collect();
         if !all.iter().any(|b| b.import) {
             continue;
         }
@@ -3166,6 +3179,35 @@ fn py_lost_imports(root: Node<'_>, src: &[u8]) -> HashMap<(u32, String), u32> {
                     in_all.entry(*st).or_default().add(b);
                 }
             }
+        }
+    }
+    out
+}
+
+/// #861: the names that may not be the class of that name when a function runs: a function binds the
+/// name as a `global`, or the module binds it to a class and to something else, and does not end
+/// with the class.
+fn py_rebound_classes(
+    root: Node<'_>,
+    src: &[u8],
+    bindings: &HashMap<String, Vec<PyBinding>>,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mask = *PY_BIND_KINDS.get().expect("register_kinds");
+    walk_kinds(Some(root), mask, |c| {
+        let def = matches!(c.kind(), "function_definition" | "class_definition");
+        if def {
+            py_global_binds(c, src, &mut out);
+        }
+        !def
+    });
+    for (name, all) in bindings {
+        let last = all.iter().max_by_key(|b| b.at);
+        if all.iter().any(|b| b.class)
+            && !all.iter().all(|b| b.class)
+            && !last.is_some_and(|b| b.class && b.place.parts.is_empty())
+        {
+            out.insert(name.clone());
         }
     }
     out

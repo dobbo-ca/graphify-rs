@@ -85,6 +85,35 @@ fn a_call_on_what_a_factory_returns_binds_to_the_returned_type() {
 }
 
 #[test]
+fn a_factory_that_a_block_hides_or_that_gives_a_future_makes_no_edge() {
+    let types = "pub struct A;\npub struct B;\nimpl A { pub fn m(&self) {} pub async fn open() -> A { A } }\nimpl B { pub fn m(&self) {} }\nfn mk() -> A { A }\nfn other() -> B { B }\npub async fn load() -> A { A }\n";
+    for (body, want) in [
+        ("fn u() { mk().m(); }", &["u() -> A.m() EXTRACTED"][..]),
+        ("fn u() { const mk: fn() -> B = other; mk().m(); }", &[]),
+        ("fn u() { static mk: fn() -> B = other; mk().m(); }", &[]),
+        ("fn u() { extern \"C\" { fn mk() -> B; } mk().m(); }", &[]),
+        ("fn u() { { let mk = other; mk().m(); } }", &[]),
+        (
+            "fn u() { { let mk = other; } mk().m(); }",
+            &["u() -> A.m() EXTRACTED"],
+        ),
+        ("fn u() { A::open().m(); load().m(); }", &[]),
+        // In both orders.
+        (
+            "#[cfg(a)]\nfn p() -> Option<B> { None }\n#[cfg(b)]\nfn p() -> A { A }\nfn u() { p().m(); }",
+            &[],
+        ),
+        (
+            "#[cfg(b)]\nfn p() -> A { A }\n#[cfg(a)]\nfn p() -> Option<B> { None }\nfn u() { p().m(); }",
+            &[],
+        ),
+    ] {
+        let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+        assert_eq!(got, want, "{body}");
+    }
+}
+
+#[test]
 fn a_factory_that_is_not_certain_makes_no_edge() {
     let a = "pub struct Item;\nimpl Item {\n pub fn build_a() -> Self { Item }\n pub fn only_a(&self) {}\n pub fn shared(&self) {}\n}\npub fn make_result() -> Result<Item, ()> { Ok(Item) }\npub fn make_item() -> Item { Item }\n";
     let b = "pub struct Item;\nimpl Item {\n pub fn make_b() -> Self { Item }\n pub fn shared(&self) {}\n}\n";

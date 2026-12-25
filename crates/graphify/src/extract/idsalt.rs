@@ -507,6 +507,7 @@ fn rename(r: &mut Result, old: &str, new: &str) {
     };
     r.call_text.iter_mut().for_each(fix);
     r.rust_only.iter_mut().for_each(fix);
+    r.py_rebound.iter_mut().for_each(fix);
     r.rb_classes.iter_mut().for_each(fix);
     for m in &mut r.mod_refs {
         fix(&mut m.from_id);

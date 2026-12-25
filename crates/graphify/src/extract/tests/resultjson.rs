@@ -236,6 +236,7 @@ fn full() -> Result {
         cpp_types: vec![s(23)],
         py_props: Vec::new(),
         py_fixtures: Vec::new(),
+        py_rebound: vec!["m_c".to_string()],
         jl_base: vec!["length".to_string()],
         path_refs: vec!["a.sh".to_string()],
         razor_injects: vec!["1 Svc App.Data".to_string()],

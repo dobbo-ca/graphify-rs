@@ -137,6 +137,48 @@ fn test_an_unproven_constructor_receiver_gets_no_edge() {
     }
 }
 
+#[test]
+fn test_a_class_name_that_the_module_binds_again_gets_no_edge() {
+    let class = "class Cls:\n    def m(self):\n        pass\n";
+    let run = "def r():\n    return Cls().m()\n";
+    let hits = |srcs: &[(&str, &str)]| {
+        let ext = extract(srcs);
+        let is_m =
+            |e: &&crate::model::Edge| e.relation == Relation::CALLS && e.target.ends_with("_cls_m");
+        ext.edges.iter().filter(is_m).count()
+    };
+    for again in [
+        "class Other:\n    def m(self):\n        pass\nCls = Other\n",
+        "Cls = make()\n",
+        "for Cls in [1]:\n    pass\n",
+        "from ext import Cls\n",
+        "def Cls():\n    return 3\n",
+        "def wrap():\n    global Cls\n    Cls = make()\n",
+        "if X:\n    Cls = make()\n",
+        "del Cls\n",
+    ] {
+        let module = format!("{class}{again}");
+        assert_eq!(hits(&[("a.py", &format!("{module}{run}"))]), 0, "{again}");
+        // Nor through an import of the name.
+        let caller = format!("from a import Cls\n{run}");
+        assert_eq!(hits(&[("a.py", &module), ("b.py", &caller)]), 0, "{again}");
+    }
+    let wrap = "from a import Cls, make\ndef wrap():\n    global Cls\n    Cls = make()\n";
+    assert_eq!(
+        hits(&[("a.py", class), ("b.py", &format!("{wrap}{run}"))]),
+        0
+    );
+    // The class is what the name ends with.
+    for module in [
+        format!("Cls = None\n{class}"),
+        format!("{class}{class}"),
+        format!("{class}def other():\n    Cls = 1\n"),
+        format!("{class}def other():\n    global Cls\n    print(Cls)\n"),
+    ] {
+        assert_eq!(hits(&[("a.py", &format!("{module}{run}"))]), 1, "{module}");
+    }
+}
+
 /// The locations of the node `label` of `m.py` and of the edge from its owner.
 fn located(src: &str, label: &str) -> (String, String) {
     let ext = extract(&[("m.py", src)]);

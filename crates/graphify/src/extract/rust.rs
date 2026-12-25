@@ -950,6 +950,14 @@ fn rs_block_names(a: Node<'_>, src: &[u8]) -> HashSet<String> {
     out
 }
 
+/// Whether the function `f` is an `async fn`.
+fn rs_is_async(f: Node<'_>, src: &[u8]) -> bool {
+    (0..f.child_count())
+        .filter_map(|i| f.child(i))
+        .filter(|c| c.kind() == "function_modifiers")
+        .any(|m| node_text(m, src).split_whitespace().any(|w| w == "async"))
+}
+
 /// Whether every segment of the path is `crate`, `self` or `super`.
 pub(crate) fn rs_root_path(path: &str) -> bool {
     path.split("::")
@@ -1323,15 +1331,21 @@ fn rust_bound(
     false
 }
 
-/// Each name that a `let` or a nested `fn` of the block `a` binds, to the byte it is bound from.
+/// Each name that a `let`, a constant, a nested `fn` or one of an `extern` block of the block `a` binds, to the byte it is bound from.
 fn rust_block_binds(a: Node<'_>, src: &[u8]) -> HashMap<String, u32> {
     let mut out = HashMap::new();
     let mut items = Vec::new();
     a.children(&mut items);
     for s in items {
         match s.kind() {
-            "function_item" => {
+            "function_item" | "const_item" | "static_item" => {
                 out.insert(field_text(s, "name", src).into_owned(), 0);
+            }
+            "foreign_mod_item" => {
+                if let Some(b) = s.child_by_field_name("body") {
+                    let items = (0..b.named_child_count()).filter_map(|i| b.named_child(i));
+                    out.extend(items.map(|x| (field_text(x, "name", src).into_owned(), 0)));
+                }
             }
             "let_declaration" => {
                 rust_pat_any(s.child_by_field_name("pattern"), src, &mut |b| {
@@ -2819,24 +2833,23 @@ impl Ex<'_> {
             rs_mark(rs_wrappers(written, src), &key)
         };
         let outer = climb(f);
-        // Whether the body, around `n`, may bind the name of the type `t` itself, or it is a type
+        // Whether the body, at a node with the climb `ups`, may bind the name of the type `t` itself, or it is a type
         // parameter that shares its name with a type. `bare` is the name in its key `ty`.
-        let hides = |n: Node<'_>, t: Node<'_>, ty: &str, written: &str| {
+        let hides = |ups: &[Node<'t>], t: Node<'_>, ty: &str, written: &str| {
             let bare = ty
                 .rsplit(['\x01', '\x02', '\x0e', '\x0f'])
                 .next()
                 .unwrap_or("");
-            let ups = climb_in(f, &outer, n);
-            rs_block_hides(&ups, t, src, &self.block_names)
-                || use_in_scope(&ups, bare, src, &self.uses_in)
-                || use_in_scope(&ups, written, src, &self.uses_in)
+            rs_block_hides(ups, t, src, &self.block_names)
+                || use_in_scope(ups, bare, src, &self.uses_in)
+                || use_in_scope(ups, written, src, &self.uses_in)
                 || bounds.contains_key(written) && self.type_decls.contains_key(written)
                 || !decls.contains(bare)
                     && !rs_unmark(ty).1.starts_with('*')
                     && self.type_decls.contains_key(bare)
         };
-        // The key of the type written `t`, in the body at `at` or in the signature.
-        let key_at = |mut t: Node<'t>, at: Option<Node<'t>>| -> String {
+        // The key of the type written `t`, in the body at the climb `at` or in the signature.
+        let key_at = |mut t: Node<'t>, at: Option<&[Node<'t>]>| -> String {
             // `&mut T`, not `&mut &T`: `&mut self` takes it as it is.
             let by_mut = t
                 .child_by_field_name("type")
@@ -2857,8 +2870,7 @@ impl Ex<'_> {
                 t = own;
             }
             let mut ty = type_of(t);
-            // Only in the body: the climb walks the siblings before the node.
-            if at.is_some_and(|n| hides(n, t, &ty, &rust_type_name(Some(t), src))) {
+            if at.is_some_and(|ups| hides(ups, t, &ty, &rust_type_name(Some(t), src))) {
                 ty.clear();
             }
             // `\x08`: written `&mut`.
@@ -2867,15 +2879,15 @@ impl Ex<'_> {
             }
             ty
         };
-        // What the call of `callee` makes, as [`RS_MADE`]: `Foo::new`, `crate::a::Foo::new`,
+        // What the call of `callee`, at the climb `ups`, makes, as [`RS_MADE`]: `Foo::new`, `crate::a::Foo::new`,
         // `Self::new` or a free `make_foo`.
-        let made_by = |callee: Node<'t>| -> Option<String> {
+        let made_by = |callee: Node<'t>, ups: &[Node<'t>]| -> Option<String> {
             let name = node_text(callee, src);
             if callee.kind() == "identifier" {
-                let ups = climb_in(f, &outer, callee);
-                if mods_in(&ups) > 0
-                    || use_in_scope(&ups, &name, src, &self.uses_in)
-                    || rust_bound(callee, &ups, &name, src, &mut self.bound_in.borrow_mut())
+                let bound_in = &mut self.bound_in.borrow_mut();
+                if mods_in(ups) > 0
+                    || use_in_scope(ups, &name, src, &self.uses_in)
+                    || rust_bound(ups[0], &ups[1..], &name, src, bound_in)
                 {
                     return None;
                 }
@@ -2897,7 +2909,7 @@ impl Ex<'_> {
                     || head == "Self"
                     || bounds.contains_key(head)
                     || written.contains(['<', ' ', '\n'])
-                    || hides(callee, t, ty, ty)
+                    || hides(ups, t, ty, ty)
                 {
                     return None;
                 }
@@ -2909,7 +2921,7 @@ impl Ex<'_> {
                     return None;
                 }
                 let key = self.type_key(written.to_string(), scope, mod_depth(f));
-                if hides(callee, t, &key, &written) {
+                if hides(ups, t, &key, &written) {
                     return None;
                 }
                 key
@@ -2921,7 +2933,12 @@ impl Ex<'_> {
         let mut rest = Vec::new();
         let mut hidden = Vec::new();
         let mut made = Vec::new();
+        // The node in work and those around it, down from `f`.
+        let mut path: Vec<Node<'t>> = Vec::new();
         walk(Some(f), |n| {
+            while path.pop_if(|p| p.end_byte() <= n.start_byte()).is_some() {}
+            path.push(n);
+            let ups = || -> Vec<Node<'t>> { path.iter().rev().chain(&outer).copied().collect() };
             match n.kind() {
                 "function_item" => return n == f,
                 "field_expression" => {
@@ -2929,15 +2946,14 @@ impl Ex<'_> {
                         let x = rs_bare_value(value);
                         let ty = match x.kind() {
                             "struct_expression" => x.child_by_field_name("name").map(|t| {
-                                let ty = key_at(t, Some(x));
+                                let ty = key_at(t, Some(&ups()));
                                 match ty.is_empty() {
                                     true => "\x02".to_string(),
                                     false => ty,
                                 }
                             }),
-                            "call_expression" => {
-                                x.child_by_field_name("function").and_then(made_by)
-                            }
+                            "call_expression" => (x.child_by_field_name("function"))
+                                .and_then(|callee| made_by(callee, &ups())),
                             _ => None,
                         };
                         made.extend(ty.map(|ty| (format!("@{}", value.end_byte()), ty)));
@@ -2951,7 +2967,8 @@ impl Ex<'_> {
                     ) {
                         // `let x: _` writes no type.
                         (Some(p), Some(t)) if node_text(t, src) != "_" => {
-                            let ty = key_at(t, (n.kind() == "let_declaration").then_some(n));
+                            let at = (n.kind() == "let_declaration").then(ups);
+                            let ty = key_at(t, at.as_deref());
                             // `\x02`: a written type that does not bind, or two of them.
                             let p = node_text(p, src);
                             let at = out
@@ -3009,6 +3026,8 @@ impl Ex<'_> {
             if !matches!(&*ty, "" | "\x02")
                 && !ty.starts_with('\x07')
                 && (item.is_some() || mod_depth(f) == 0)
+                // The call of an `async fn` makes a future.
+                && !rs_is_async(f, src)
             {
                 out.insert("->".to_string(), ty);
             }
