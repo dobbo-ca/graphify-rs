@@ -66,7 +66,10 @@ pub(crate) fn salt_file_collisions<'a>(
         for n in r
             .nodes
             .iter()
-            .filter(|n| super::resolve::is_markdown(&n.source_file))
+            // A `.skill` page too (#791); it is no link target, so `is_markdown` leaves it out.
+            .filter(|n| {
+                super::resolve::is_markdown(&n.source_file) || n.source_file.ends_with(".skill")
+            })
         {
             if md_owner.entry(&n.id).or_insert(i) != &i {
                 renames.push((i, &n.id, salt_id(&n.id, &n.source_file)));

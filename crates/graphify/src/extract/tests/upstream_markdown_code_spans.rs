@@ -1106,3 +1106,17 @@ fn test_reference_definition_by_root_path_is_no_evidence() {
             .contains(&r.def("web/charts.js", "token"))
     );
 }
+
+// #791: `deploy.md` and `deploy.skill` are two pages, not one node.
+#[test]
+fn test_skill_and_md_of_one_name_are_two_pages() {
+    let r = run(&[
+        ("ops/deploy.md", "# Deploy\n"),
+        ("ops/deploy.skill", "# Deploy\n"),
+    ]);
+    let ids: Vec<_> = (r.ext.nodes.iter())
+        .filter(|n| n.label.starts_with("deploy."))
+        .map(|n| (&n.label, &n.id))
+        .collect();
+    assert!(ids.len() == 2 && ids[0].1 != ids[1].1, "{:?}", r.ext.nodes);
+}
