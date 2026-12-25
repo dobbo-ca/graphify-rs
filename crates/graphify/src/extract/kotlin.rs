@@ -116,8 +116,8 @@ impl Builder {
                 let id = self.child_id(o.id, &name);
                 self.add_node(&id, &name, line(n));
                 self.res.edges.push(Edge {
-                    source: o.id.to_string(),
-                    target: id.clone(),
+                    source: o.id.into(),
+                    target: (&id).into(),
                     relation: Relation::CONTAINS,
                     confidence: Confidence::EXTRACTED,
                     source_file: self.src,
@@ -125,9 +125,9 @@ impl Builder {
                     ..Edge::default()
                 });
                 self.res.defs.push(Def {
-                    id: id.clone(),
-                    name: name.clone(),
-                    file: self.file.clone(),
+                    id: (&id).into(),
+                    name: (&name).into(),
+                    file: (&self.file).into(),
                     ..Def::default()
                 });
                 id
@@ -254,8 +254,8 @@ impl Builder {
         let id = self.child_id(owner_id, &name);
         self.add_node(&id, &name, line(n));
         self.res.edges.push(Edge {
-            source: owner_id.to_string(),
-            target: id.clone(),
+            source: owner_id.into(),
+            target: (&id).into(),
             relation: Relation::CONTAINS,
             confidence: Confidence::EXTRACTED,
             source_file: self.src,

@@ -680,10 +680,10 @@ fn resolve_all(
                 .collect();
             for e in r.edges.iter().filter(|e| e.relation == Relation::CONTAINS) {
                 if let Some(l) = label.get(e.target.as_str()).filter(|l| !l.ends_with(')'))
-                    && !id_file.contains_key(&e.target)
+                    && !id_file.contains_key(e.target.as_str())
                 {
                     let v = java_types.entry(format!("{}\0{l}", e.source)).or_default();
-                    v.push(e.target.clone());
+                    v.push(e.target.to_string());
                 }
             }
         }
@@ -1202,7 +1202,7 @@ fn resolve_all(
                     };
                 }
                 if !id.is_empty() {
-                    m.entry(t.from_id.clone()).or_default().push(id);
+                    m.entry(t.from_id.to_string()).or_default().push(id);
                 }
             }
         }
@@ -1378,7 +1378,7 @@ fn resolve_all(
             let self_ref = c_fam && t.stub && !std_ref && make_id(&[&t.file, &t.name]) == t.from_id;
             // graphify-rs-0gc.24: a type the file imports by its full name.
             // D-394: only a nested Kotlin type looks at the types that qualify a name.
-            let kt_in = is_kotlin(&t.file) && nested.contains(&t.from_id);
+            let kt_in = is_kotlin(&t.file) && nested.contains(t.from_id.as_str());
             let bare = t.qual.is_empty() || is_kotlin(&t.file) && !kt_in;
             let jvm_id = if bare && !t.deco && is_jvm(&t.file) {
                 jvm_imp.get(&k2(&t.file, &t.name))
@@ -1952,11 +1952,11 @@ fn resolve_all(
         let bases = kt_bases.get_or_init(kt_bases_of);
         for r in results.iter().filter(|r| r.file.ends_with(".java")) {
             for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
-                if let Some(b) = bases.get(&t.from_id) {
-                    kt_supers.to_mut().insert(t.from_id.clone(), b.clone());
+                if let Some(b) = bases.get(t.from_id.as_str()) {
+                    kt_supers.to_mut().insert(t.from_id.to_string(), b.clone());
                 } else {
-                    kt_supers.to_mut().remove(&t.from_id);
-                    kt_open.to_mut().insert(t.from_id.clone());
+                    kt_supers.to_mut().remove(t.from_id.as_str());
+                    kt_open.to_mut().insert(t.from_id.to_string());
                 }
             }
         }
