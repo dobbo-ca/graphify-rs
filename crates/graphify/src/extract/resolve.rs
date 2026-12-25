@@ -1147,6 +1147,67 @@ fn resolve_all(
             id
         }
     };
+    let kt_bases_of = || {
+        let mut m: HashMap<String, Vec<String>> = HashMap::new();
+        let mut in_java: HashMap<&str, Vec<String>> = HashMap::new();
+        for (k, v) in &java_types {
+            let name = k.split('\0').nth(1).unwrap_or_default();
+            in_java.entry(name).or_default().extend_from_slice(v);
+        }
+        for r in results.iter().filter(|r| is_jvm(&r.file)) {
+            let tagged = |tag| r.java_ovl.iter().filter_map(move |s| s.strip_prefix(tag));
+            let wild: Vec<&str> = tagged("w ").collect();
+            // A Java base has no qualifier in its reference.
+            let paths: HashMap<&str, &str> =
+                tagged("q ").filter_map(|s| s.split_once(' ')).collect();
+            let imported = |n: &str| kt_import(n, r, &fqn, true, kt_member).is_some();
+            let top = |n: &str| {
+                let id = kt_top_type(n, r, &fqn, &id_file, kt_member);
+                if !id.is_empty() || wild.is_empty() || imported(n) {
+                    return id;
+                }
+                let all: Vec<String> = (wild.iter())
+                    .map(|w| jvm_type(&format!("{w}.{n}"), &fqn, kt_member))
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                unique(&all, |_| true)
+            };
+            for (i, t) in r.type_refs.iter().enumerate() {
+                if t.relation != "inherits" {
+                    continue;
+                }
+                let path = match paths.get(i.to_string().as_str()) {
+                    Some(p) => (*p).to_string(),
+                    None => [t.qual.as_str(), &t.name].join("."),
+                };
+                let path = path.trim_start_matches('.');
+                let mut id = kt_path(path, &t.from_id, &owner, kt_member, top);
+                let root = path.split('.').next().unwrap_or_default();
+                if id.is_empty() && !imported(root) {
+                    id = if path.contains('.') {
+                        // `pkg.Type`; the Kotlin extractor drops a package.
+                        if is_kotlin(&r.file) || kt_upper(root) {
+                            continue;
+                        }
+                        jvm_type(path, &fqn, kt_member)
+                    } else if is_kotlin(&r.file) {
+                        // A wildcard import leaves only the name.
+                        unique(ids(&global, path), is_type)
+                    } else if wild.is_empty() {
+                        // A Java name that nothing imports: a member type of a base.
+                        let all = in_java.get(path);
+                        unique(all.map_or(&[][..], Vec::as_slice), |_| true)
+                    } else {
+                        id
+                    };
+                }
+                if !id.is_empty() {
+                    m.entry(t.from_id.clone()).or_default().push(id);
+                }
+            }
+        }
+        m
+    };
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
@@ -1330,38 +1391,7 @@ fn resolve_all(
             // leaves a bare name to the binding by name.
             let kt_base = kt_in && !is_ref;
             let kt_type = if kt_in {
-                let bases = kt_bases.get_or_init(|| {
-                    let mut m: HashMap<String, Vec<String>> = HashMap::new();
-                    let mut in_java: HashMap<&str, Vec<String>> = HashMap::new();
-                    for (k, v) in &java_types {
-                        let name = k.split('\0').nth(1).unwrap_or_default();
-                        in_java.entry(name).or_default().extend_from_slice(v);
-                    }
-                    for r in results.iter().filter(|r| is_jvm(&r.file)) {
-                        for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
-                            let path = [t.qual.as_str(), &t.name].join(".");
-                            let path = path.trim_start_matches('.');
-                            let top = |n: &str| kt_top_type(n, r, &fqn, &id_file, kt_member);
-                            let mut id = kt_path(path, &t.from_id, &owner, kt_member, top);
-                            // A wildcard import leaves only the name.
-                            if id.is_empty()
-                                && t.qual.is_empty()
-                                && kt_import(&t.name, r, &fqn, true, kt_member).is_none()
-                            {
-                                id = unique(ids(&global, &t.name), is_type);
-                                // A Java base is recorded without its qualifier (`Box.Item`).
-                                if id.is_empty() && !is_kotlin(&r.file) {
-                                    let all = in_java.get(t.name.as_str());
-                                    id = unique(all.map_or(&[][..], Vec::as_slice), |_| true);
-                                }
-                            }
-                            if !id.is_empty() {
-                                m.entry(t.from_id.clone()).or_default().push(id);
-                            }
-                        }
-                    }
-                    m
-                });
+                let bases = kt_bases.get_or_init(kt_bases_of);
                 // The member types of a type, inherited ones too.
                 let none = HashSet::new();
                 let on = |k: &str, n: &str| {
@@ -1915,6 +1945,22 @@ fn resolve_all(
             bs.push(base);
         }
     }
+    // D-394: the bases that the calls of nested Kotlin types follow: a Java one only when its name
+    // as written is that type, else it is outside the corpus.
+    let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
+    if (results.iter()).any(|r| is_kotlin(&r.file) && r.defs.iter().any(|d| d.nested)) {
+        let bases = kt_bases.get_or_init(kt_bases_of);
+        for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+            for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
+                if let Some(b) = bases.get(&t.from_id) {
+                    kt_supers.to_mut().insert(t.from_id.clone(), b.clone());
+                } else {
+                    kt_supers.to_mut().remove(&t.from_id);
+                    kt_open.to_mut().insert(t.from_id.clone());
+                }
+            }
+        }
+    }
     let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
     for (from, used) in trait_list {
         php_traits.entry(from).or_default().push(used);
@@ -2209,6 +2255,8 @@ fn resolve_all(
         typed_methods: &typed_methods,
         supers: &supers,
         open_super: &open_super,
+        kt_supers: &kt_supers,
+        kt_open: &kt_open,
         imp_targets: &imp_targets,
         go_dots: &go_dots,
         external: &external,
@@ -4582,6 +4630,9 @@ struct Binder<'a, 'j> {
     typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
+    /// D-394: the two for the calls of nested Kotlin types.
+    kt_supers: &'a HashMap<String, Vec<String>>,
+    kt_open: &'a HashSet<String>,
     imp_targets: &'a HashMap<String, Vec<Vec<String>>>,
     go_dots: &'a HashMap<&'a str, BTreeSet<String>>,
     external: &'a HashMap<Key2, bool>,
@@ -4726,7 +4777,7 @@ impl<'a> Binder<'a, '_> {
         }
         let sets = [self.nested, self.stubs];
         let on = |k: &str, n: &str, sup, fits: &dyn Fn(&str) -> bool| {
-            let (supers, open) = (self.supers, self.open_super);
+            let (supers, open) = (self.kt_supers, self.kt_open);
             self_target_where(k, n, sup, self.methods, supers, open, sets, fits)
         };
         let nested = self.nested.contains(caller);
@@ -4737,8 +4788,8 @@ impl<'a> Binder<'a, '_> {
                 .then(|| on(caller, name, recv == "super", &|_| true));
         }
         let declared = |k: &str, n: &str| {
-            let (methods, supers) = (self.typed_methods, self.supers);
-            self_target(k, n, false, methods, supers, self.open_super, sets)
+            let (methods, supers) = (self.typed_methods, self.kt_supers);
+            self_target(k, n, false, methods, supers, self.kt_open, sets)
         };
         if recv.is_empty() {
             // Only an `inner class` sees the instance of the type around it, and a companion `fun`
@@ -4757,7 +4808,7 @@ impl<'a> Binder<'a, '_> {
                 if !tgt.is_empty() || seen.get() {
                     return (nested || self.nested.contains(&tgt)).then_some(tgt);
                 }
-                if open_jvm_chain(k, self.supers, self.open_super).is_some() {
+                if open_jvm_chain(k, self.kt_supers, self.kt_open).is_some() {
                     break;
                 }
                 reach &= !is_type(k) || self.kt_inner.contains(k);
@@ -4771,8 +4822,8 @@ impl<'a> Binder<'a, '_> {
             if !id.is_empty() || self.java_types.is_empty() {
                 return id;
             }
-            let (java, supers) = (self.java_types, self.supers);
-            self_target(k, n, false, java, supers, self.open_super, sets)
+            let (java, supers) = (self.java_types, self.kt_supers);
+            self_target(k, n, false, java, supers, self.kt_open, sets)
         };
         let declared = |k: &str, n: &str| or_java(declared(k, n), k, n);
         let types = |k: &str, n: &str| or_java(member(k, n), k, n);
@@ -8728,6 +8779,24 @@ fn kt_top_type(
         return kt_import(name, r, fqn, true, on).unwrap_or_default();
     }
     unique(all, |_| true)
+}
+
+/// D-394: the type of the full name `path` (`pkg.Box.Item`): the longest prefix that is a top-level
+/// type of the corpus, then its members (`on`); or "".
+fn jvm_type(
+    path: &str,
+    fqn: &HashMap<String, Vec<String>>,
+    on: impl Fn(&str, &str) -> String,
+) -> String {
+    let ends = path.rmatch_indices('.').map(|(i, _)| i);
+    let top = std::iter::once(path.len())
+        .chain(ends)
+        .map(|at| (at, ids(fqn, &path[..at])))
+        .find(|(_, all)| !all.is_empty());
+    match top {
+        Some((at, [id])) => (path[at..].split('.').skip(1)).fold(id.clone(), |t, s| on(&t, s)),
+        _ => String::new(),
+    }
 }
 
 /// D-394: what the import of `name` in the Kotlin file `r` names: a top-level type, or a member

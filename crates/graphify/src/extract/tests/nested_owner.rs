@@ -1083,6 +1083,64 @@ fn test_kotlin_nested_reference_to_a_type_of_a_farther_java_base() {
     assert!(!got.iter().any(|e| e.ends_with("top_item")), "{got:?}");
 }
 
+/// #433 (D-394): a Java base outside the corpus is no lone type of its name: a base written with a
+/// qualifier or imported is the one it names, or none.
+#[test]
+fn test_kotlin_a_java_base_outside_the_corpus_is_no_namesake() {
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let user = "package p\nclass K : JSub() {\n class In {\n  fun f(i: Item) {\n   i.size()\n  }\n }\n class Own : Item()\n}\n";
+    let edges = |adapter: &str, sub: &str| {
+        let srcs = [
+            ("Adapter.java", adapter),
+            ("JSub.java", sub),
+            ("Item.kt", item),
+            ("Use.kt", user),
+        ];
+        let mut got = kt_edges(&srcs, &["calls", "references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_"));
+        got
+    };
+    let top = "package x;\npublic class Adapter {\n public static class Item {\n  public void size() {}\n }\n}\n";
+    let inner = "package x;\npublic class Box {\n public static class Adapter {\n  public static class Item {\n   public void size() {}\n  }\n }\n}\n";
+    // Two `Item.size`: the call to a top-level type binds by name, so to none.
+    let right = set(&[
+        "use_kt_k_in_f references item_kt_item",
+        "use_kt_k_own inherits item_kt_item",
+    ]);
+    for (adapter, sub) in [
+        (
+            top,
+            "import w.RecyclerView; class JSub extends RecyclerView.Adapter<X> {}",
+        ),
+        (top, "class JSub extends w.RecyclerView<X>.Adapter {}"),
+        (top, "import w.Adapter; class JSub extends Adapter {}"),
+        (top, "import w.*; class JSub extends Adapter {}"),
+        (
+            inner,
+            "import w.RecyclerView; class JSub extends RecyclerView.Adapter {}",
+        ),
+        (inner, "import w.*; class JSub extends Adapter {}"),
+    ] {
+        assert_eq!(
+            edges(adapter, &format!("package p;\n{sub}\n")),
+            right,
+            "{sub}"
+        );
+    }
+    // The one it names is followed.
+    for (adapter, sub) in [
+        (top, "class JSub extends x.Adapter<X> {}"),
+        (top, "import x.*; class JSub extends Adapter {}"),
+        (inner, "import x.Box; class JSub extends Box.Adapter {}"),
+        (inner, "import x.*; class JSub extends Box.Adapter {}"),
+        (inner, "class JSub extends x.Box.Adapter {}"),
+        (inner, "import x.Box.*; class JSub extends Adapter {}"),
+    ] {
+        let got = edges(adapter, &format!("package p;\n{sub}\n"));
+        assert!(!got.iter().any(|e| e.contains(" item_kt")), "{sub} {got:?}");
+    }
+}
+
 /// #433 (D-394): below 64 levels a nested type has a node only for the calls of its initializers,
 /// as before, so the ids do not grow with the depth (38 s at 10,000 levels).
 #[test]

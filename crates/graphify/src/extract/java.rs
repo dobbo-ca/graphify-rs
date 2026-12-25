@@ -1251,7 +1251,21 @@ fn java_base(
     skip: &HashSet<String>,
     src: &[u8],
 ) {
-    let name = base_type_name(&node_text(t, src));
+    let text = node_text(t, src);
+    let name = base_type_name(&text);
+    // D-394: `q index path` keeps a base written `Outer<T>.Inner` or `pkg.Type`, without its type
+    // arguments, for the nested Kotlin types below it.
+    let mut depth = 0;
+    let path: String = (text.chars())
+        .filter(|c| {
+            depth += i32::from(*c == '<') - i32::from(*c == '>');
+            depth == 0 && *c != '>' && !gostd::unicode::is_space(*c)
+        })
+        .collect();
+    if relation == "inherits" && path.contains('.') {
+        let at = b.res.type_refs.len();
+        b.res.java_ovl.push(format!("q {at} {path}"));
+    }
     if java_builtin().contains(name.as_str()) {
         b.type_ref(type_id, &name, relation, line(t));
     } else {
