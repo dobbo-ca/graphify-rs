@@ -599,7 +599,15 @@ fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Resu
 
 /// The one node `name` resolves to: a miss is exit 4, a tie exit 3.
 fn resolve_one<'a>(v: &View<'a>, stderr: Out<'_>, name: &str) -> Result<&'a Node, Error> {
-    let nodes = resolve(v, name);
+    one_of(v, stderr, name, resolve(v, name))
+}
+
+fn one_of<'a>(
+    v: &View<'a>,
+    stderr: Out<'_>,
+    name: &str,
+    nodes: Vec<&'a Node>,
+) -> Result<&'a Node, Error> {
     match nodes.as_slice() {
         [] => not_found(v, stderr, name).map(|()| unreachable!()),
         [n] => Ok(n),
@@ -956,8 +964,50 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
     Ok(())
 }
 
+/// `hits` without the nodes that make no tie for `tests` (D-080): a constructor beside its own
+/// type, whose members count anyway, and a field that nothing calls beside a function.
+fn testable<'a>(v: &View<'a>, mut hits: Vec<&'a Node>) -> Vec<&'a Node> {
+    if hits.len() < 2 {
+        return hits;
+    }
+    let ids: HashSet<&str> = hits.iter().map(|n| n.id.as_str()).collect();
+    let callable = |id: &str| v.by_id.get(id).is_some_and(|n| n.label.ends_with(')'));
+    let any_callable = ids.iter().any(|id| callable(id));
+    let (mut drop, mut keep) = (HashSet::new(), HashSet::new());
+    for l in &v.g.links {
+        let (from, to) = (l.source.as_str(), l.target.as_str());
+        match l.relation.as_str() {
+            // Only a member's label has a dot: `foo()` in a namespace `foo` is no constructor.
+            "method" | "contains"
+                if ids.contains(from)
+                    && ids.contains(to)
+                    && !callable(from)
+                    && callable(to)
+                    && symbol(&v.by_id[to].label).contains('.') =>
+            {
+                drop.insert(to);
+            }
+            "defines" if any_callable && ids.contains(to) && !callable(to) => {
+                drop.insert(to);
+            }
+            _ => {}
+        }
+        // What is called, or has members of its own, is no field.
+        if is_call(l) {
+            keep.insert(to);
+        } else if matches!(l.relation.as_str(), "method" | "contains" | "defines") {
+            keep.insert(from);
+        }
+    }
+    hits.retain(|n| {
+        let id = n.id.as_str();
+        !drop.contains(id) || (!callable(id) && keep.contains(id))
+    });
+    hits
+}
+
 fn tests(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let node = resolve_one(v, stderr, name)?;
+    let node = one_of(v, stderr, name, testable(v, resolve(v, name)))?;
     // Tests call a type's members far more often than the type (upstream #6183). A file holds
     // unrelated symbols, so its members never count.
     let mut ids: HashSet<&str> = HashSet::from([node.id.as_str()]);
