@@ -46,13 +46,18 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
         let (Some(s), Some(t)) = (node(&e.source), node(&e.target)) else {
             continue; // a dangling edge to an external or stdlib node: expected
         };
-        let cross = || {
-            langfamily::cross(&s.source_file, &t.source_file)
-                && !langfamily::component(&s.source_file)
-                && !langfamily::component(&t.source_file)
+        let component =
+            || langfamily::component(&s.source_file) || langfamily::component(&t.source_file);
+        let cross = || langfamily::cross(&s.source_file, &t.source_file) && !component();
+        // Upstream `build.py`: an INFERRED call also goes when one family is unknown.
+        let call_cross = || {
+            has_ext(&s.source_file)
+                && has_ext(&t.source_file)
+                && langfamily::of(&s.source_file) != langfamily::of(&t.source_file)
+                && !component()
         };
         let phantom = match e.relation {
-            Relation::CALLS => e.confidence == Confidence::INFERRED && cross(),
+            Relation::CALLS => e.confidence == Confidence::INFERRED && call_cross(),
             // The same guard for EXTRACTED imports and references: an unresolved `import time`
             // must not bind by bare stem onto a `time.ts` across a language boundary (#1749).
             // A non-code endpoint has no family, so config/manifest/md -> code edges stay.
@@ -68,6 +73,13 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
     g.add_edges_at(edges, &order, &src, &tgt);
     disambiguate_file_labels(&mut g);
     g
+}
+
+/// Whether `file` has an extension, as Python `Path.suffix` reads it (`.env` has none).
+fn has_ext(file: &str) -> bool {
+    let name = file.rsplit('/').next().unwrap_or(file);
+    let ext = gostd::filepath::ext(name);
+    !ext.is_empty() && ext.len() < name.len()
 }
 
 /// Upstream `build._is_file_node_label` (0.9.126 `build.py:1030-1041`): the label is the bare
