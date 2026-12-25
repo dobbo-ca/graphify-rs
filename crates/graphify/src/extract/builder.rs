@@ -709,6 +709,31 @@ pub(crate) fn walk<'t>(n: Option<Node<'t>>, f: impl FnMut(Node<'t>) -> bool) {
     }
 }
 
+/// The nodes above `n`, the nearest first.
+pub(crate) fn climb(n: Node<'_>) -> Vec<Node<'_>> {
+    std::iter::successors(n.parent(), |p| p.parent()).collect()
+}
+
+/// [`climb`] for a node `n` in `top`, where `outer` is the climb of `top`. It is one walk down
+/// from `top`: `Node::parent` walks down from the root of the file for each step (#371).
+pub(crate) fn climb_in<'t>(top: Node<'t>, outer: &[Node<'t>], n: Node<'t>) -> Vec<Node<'t>> {
+    let mut ups = Vec::new();
+    let mut cur = top.walk();
+    while cur.node() != n {
+        ups.push(cur.node());
+        let mut more = cur.goto_first_child();
+        while more && cur.node().end_byte() < n.end_byte() {
+            more = cur.goto_next_sibling();
+        }
+        if !more {
+            return climb(n);
+        }
+    }
+    ups.reverse();
+    ups.extend_from_slice(outer);
+    ups
+}
+
 /// Go `walkKinds`: [`walk`] that calls `f` only for kinds in `mask` (from the language's
 /// `register_kinds`, named before any parse).
 pub(crate) fn walk_kinds<'t>(n: Option<Node<'t>>, mask: u32, f: impl FnMut(Node<'t>) -> bool) {
