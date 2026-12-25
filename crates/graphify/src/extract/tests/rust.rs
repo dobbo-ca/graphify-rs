@@ -6373,3 +6373,20 @@ fn test_rust_type_binds_through_a_lib_path_of_its_own() {
         );
     }
 }
+
+// D-412 (#751): a `parking_lot` guard is read through as the `std` one is.
+#[test]
+fn test_rust_parking_lot_guard_is_read_through() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    for app in [
+        "use crate::db::Pg;\nuse parking_lot::MutexGuard;\nfn go(g: MutexGuard<'_, Pg>) { g.flush(); }\n",
+        "use crate::db::Pg;\nfn go(g: parking_lot::RwLockReadGuard<'_, Pg>) { g.flush(); }\n",
+    ] {
+        let files = [lib, db, ("src/app.rs", app)];
+        assert_eq!(call_files(&files, "go()"), ["src/db.rs"], "{app}");
+    }
+}

@@ -1293,7 +1293,8 @@ fn field_type_name(
                             .split("::")
                             .next(),
                         Some("std" | "alloc" | "core")
-                    ) =>
+                    ) || node_text(base.child_by_field_name("path")?, src) == "parking_lot"
+                        && rs_lot_guard(&field_text(base, "name", src)) =>
                 {
                     field_text(base, "name", src)
                 }
@@ -1432,6 +1433,11 @@ pub(crate) const RS_DEREF_TYPES: [&str; 10] = [
     "Cow",
     "LazyLock",
 ];
+
+/// Whether `name` is a lock guard that `parking_lot` shares with `std`.
+fn rs_lot_guard(name: &str) -> bool {
+    matches!(name, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard")
+}
 
 /// What is behind the `&` or the pointer of [`RS_DEREF_TYPES`] that `t` is.
 fn rs_behind<'t>(t: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
@@ -2136,7 +2142,9 @@ impl Ex<'_> {
                         },
                         // A crate of the corpus by its name, or one outside it. A std name
                         // keeps what the extractor knows of it (`Arc`, `Debug`).
+                        // A `parking_lot` guard derefs as the `std` one and has no method.
                         None if rs_std_path(&path)
+                            || path == "parking_lot" && name == orig && rs_lot_guard(&orig)
                             || name == orig
                                 && (rust_builtin(&name)
                                     || RS_PLAIN_BOUNDS.contains(&name.as_str())) =>
