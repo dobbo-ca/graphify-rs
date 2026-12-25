@@ -27,6 +27,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("cpp_resolve", include_str!("../cpp_resolve.rs")),
     ("csharp_resolve", include_str!("../csharp_resolve.rs")),
     ("dart", include_str!("../dart.rs")),
+    ("powershell", include_str!("../powershell.rs")),
     ("dispatch", include_str!("../dispatch.rs")),
     ("extract", include_str!("../extract.rs")),
     ("golang", include_str!("../golang.rs")),

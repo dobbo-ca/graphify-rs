@@ -48,6 +48,7 @@ mod pascal;
 mod pascal_forms;
 mod pascal_resolve;
 mod php;
+mod powershell;
 mod python;
 mod razor;
 mod resolve;

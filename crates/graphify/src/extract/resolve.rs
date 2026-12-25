@@ -3755,6 +3755,7 @@ fn upstream_imports(
                 .unwrap_or_default(),
         ),
         ".py" => py_external(im, corpus),
+        ".ps1" | ".psm1" | ".psd1" => one(Relation::IMPORTS_FROM, &im.spec),
         ".rs" => one(Relation::IMPORTS_FROM, &im.spec),
         // An empty `up`: a `require` outside a declarator, which upstream drops.
         _ if plain_js(&im.file) && im.up.is_empty() => js_ref_id(&im.spec)
@@ -12021,6 +12022,8 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
+        // A module name, never a path: upstream resolves none to a file.
+        _ if langfamily::of(from) == "powershell" => {}
         // D-238: a shell `source` (`from_import`) of a bare name (`up` is the name) or of a `$VAR`
         // path (`up` is empty) names the file beside the script, when there is one.
         ".sh" | ".bash" | ""

@@ -787,6 +787,8 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".kt" | ".kts" => super::kotlin::extract_kotlin(rel, src),
         ".lua" | ".luau" | ".toc" => super::lua::extract_lua(rel, src),
         ".zig" => super::zig::extract_zig(rel, src),
+        ".ps1" | ".psm1" => super::powershell::extract_powershell(rel, src),
+        ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".swift" => super::swift::extract_swift(rel, src),
         // The file's own bytes, decoded as upstream decodes them (the cp1252 fallback).
         ".dart" => Some(super::dart::extract_dart(rel, raw)),
