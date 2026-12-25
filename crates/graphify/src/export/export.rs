@@ -512,8 +512,8 @@ fn write_chunks(
     enc: &ChunkEncoder<'_>,
 ) -> Result<(), Error> {
     if n == 0 {
-        // The whole-document encoder saw a nil slice here.
-        w.write_all(b"null")?;
+        // D-327: an empty list, as upstream writes; Go writes its nil slice as `null`.
+        w.write_all(b"[]")?;
         return Ok(());
     }
     let workers = workers.max(1);

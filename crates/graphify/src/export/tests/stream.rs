@@ -33,9 +33,9 @@ fn whole_json(g: &Graph, communities: &BTreeMap<i64, Vec<Text>>, commit: &str) -
             jn
         })
         .collect();
-    out.nodes = (!nodes.is_empty()).then_some(nodes);
+    out.nodes = Some(nodes);
     let links: Vec<_> = g.edges().iter().map(to_json_link).collect();
-    out.links = (!links.is_empty()).then_some(links);
+    out.links = Some(links);
     gostd::json::marshal_indent(&out, "", "  ").expect("MarshalIndent")
 }
 

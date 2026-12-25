@@ -246,3 +246,14 @@ fn test_merge_hyperedges_reads_every_slot_or_fails() {
         assert_eq!(fs::read_to_string(&current).expect("read"), text);
     }
 }
+
+// D-327: a list with nothing in it is `[]`, which the Python readers need.
+#[test]
+fn test_merge_driver_writes_empty_lists() {
+    let doc = r#"{"directed":false,"multigraph":false,"graph":{},"nodes":[],"links":[]}"#;
+    let (_c, current) = write_file(doc);
+    let (_o, other) = write_file(doc);
+    merge(Path::new(""), &current, &other).unwrap_or_else(|e| panic!("{e}"));
+    let out = fs::read_to_string(&current).expect("read");
+    assert!(out.contains(r#""nodes":[],"links":[]"#), "{out}");
+}
