@@ -4784,6 +4784,19 @@ impl<'a> Binder<'a, '_> {
                 {
                     continue;
                 }
+                // D-369: a class typed by an import inside a function, from a module no file of
+                // the corpus is, is no class of the corpus.
+                if tgt.is_empty()
+                    && !typed.is_empty()
+                    && r.file.ends_with(".py")
+                    && let Some((spec, _)) = cm.strip_suffix(':').unwrap_or(cm).split_once(':')
+                    && !spec.starts_with('.')
+                    && resolve_py_module(&r.file, spec, corpus).is_empty()
+                    && !(ids(self.global, &typed).iter())
+                        .any(|id| py_file_is_module(text(id_file, id), spec))
+                {
+                    continue;
+                }
                 // D-240: a receiver that a workspace import names, or types, is that declaration,
                 // when the declaration has the member; else it binds as it did.
                 if tgt.is_empty() && !c.recv.is_empty() {

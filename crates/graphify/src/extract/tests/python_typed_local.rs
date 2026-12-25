@@ -123,6 +123,30 @@ fn test_self_field_reads_the_import_of_its_method() {
             "{class}"
         );
     }
+    // One class under a module import and a lazy one.
+    for class in [
+        "    def __init__(self, k: K = None):\n        self.k = k\n    def ensure(self):\n        from b import K\n        self.k = K()\n    def go(self):\n        self.k.inst()\n",
+        "    def __init__(self, k: K = None):\n        from b import K\n        if k is None:\n            k = K()\n        self.k = k\n    def go(self):\n        self.k.inst()\n",
+        "    def set(self):\n        self.k = K()\n    def reset(self):\n        from b import K\n        self.k = K()\n    def go(self):\n        self.k.inst()\n",
+    ] {
+        assert_eq!(
+            typed(A, &format!("class Z:\n{class}")),
+            hit("b.py"),
+            "{class}"
+        );
+    }
+    // An external class is no class of the corpus.
+    for body in [
+        "class Z:\n    def go(self):\n        from redis import K\n        self.k = K()\n        self.k.inst()\n",
+        "def h():\n    from redis import K\n    k = K()\n    k.inst()\n",
+    ] {
+        let k = "class K:\n    def inst(self):\n        pass\n";
+        assert_eq!(
+            calls(&[("billing/client.py", k), ("main.py", body)]),
+            [],
+            "{body}"
+        );
+    }
     let two = "class Z:\n    def set(self):\n        from a import K\n        self.k = K()\n    def reset(self):\n        self.k = K()\n    def go(self):\n        self.k.inst()\n";
     assert_eq!(typed(A, two), []);
 }

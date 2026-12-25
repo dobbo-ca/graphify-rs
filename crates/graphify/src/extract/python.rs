@@ -6,6 +6,7 @@
 //! here they are the fields of [`Py`], beside a `Builder`.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -146,7 +147,7 @@ struct Py<'t> {
     /// #679: the module-level names bound once, to an object (`py_is_object`).
     py_objects: HashSet<String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
-    py_fields: HashMap<u32, PyFields>,
+    py_fields: HashMap<u32, Rc<PyFields>>,
     /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
     js_linked: HashSet<(String, String)>,
     /// D-202: inside an `ERROR` node.
@@ -2515,20 +2516,27 @@ impl Py<'_> {
     /// D-137: the `self.x` fields the methods of the class around `func` give one class each
     /// (an annotation, `Ctor()`, or a parameter an annotation types); `""` for a field they
     /// bind to anything else or to two classes. `func` outside a class has none.
-    fn py_class_fields(&mut self, func: Node<'_>, src: &[u8]) -> PyFields {
+    fn py_class_fields(&mut self, func: Node<'_>, src: &[u8]) -> Rc<PyFields> {
         let mut p = func.parent();
         while let Some(n) = p.filter(|n| n.kind() != "class_definition") {
             p = n.parent();
         }
         let Some(class) = p else {
-            return PyFields::default();
+            return Rc::default();
         };
         if let Some(f) = self.py_fields.get(&class.start_byte()) {
-            return f.clone();
+            return Rc::clone(f);
         }
         let mut fields: HashMap<String, String> = HashMap::new();
-        // #741: field -> what an import inside the method binds its class name to, "" for none.
-        let mut froms: HashMap<String, String> = HashMap::new();
+        // #741: field -> what its class name is read as
+        let mut froms: HashMap<String, PyRead> = HashMap::new();
+        // what the class name is read as outside the methods: the import of the module
+        let outer = |name: &str| PyRead {
+            val: (self.py_mods.as_ref().and_then(|m| m.get(name)))
+                .map(|m| m.val.clone())
+                .unwrap_or_default(),
+            inner: false,
+        };
         let body = class.child_by_field_name("body");
         for i in 0..body.map_or(0, |b| b.named_child_count()) {
             let Some(mut m) = body.and_then(|b| b.named_child(i)) else {
@@ -2547,9 +2555,15 @@ impl Py<'_> {
             let mut params: HashMap<String, String> = HashMap::new();
             let ret = |f: Node<'_>| py_call_ret(m, f, src, &self.py_scoped);
             let mods = py_body_imports(m, src);
-            let read = |name: &str| mods.get(name).cloned().unwrap_or_default();
-            // local -> what the body's imports bind its class name to, as `froms`
-            let mut locals: HashMap<String, String> = HashMap::new();
+            let read = |name: &str| match mods.get(name).filter(|v| v.contains(':')) {
+                Some(val) => PyRead {
+                    val: val.clone(),
+                    inner: true,
+                },
+                None => outer(name),
+            };
+            // local -> what its class name is read as
+            let mut locals: HashMap<String, PyRead> = HashMap::new();
             for part in ["parameters", "body"] {
                 super::builder::walk(m.child_by_field_name(part), |c| {
                     if matches!(
@@ -2561,19 +2575,15 @@ impl Py<'_> {
                     let named = py_local_typer(c, &mut params, src, &ret, &self.py_scoped);
                     if let Some((n, own)) = named {
                         let n = node_text(n, src).into_owned();
+                        let t = params.get(&n).cloned().unwrap_or_default();
                         // A parameter's annotation and a return annotation are read outside.
                         let from = if part == "body" && own {
-                            params.get(&n).map(|t| read(t)).unwrap_or_default()
+                            read(&t)
                         } else {
-                            String::new()
+                            outer(&t)
                         };
-                        match locals.get(&n) {
-                            Some(old) if *old != from => {
-                                params.insert(n, String::new());
-                            }
-                            _ => {
-                                locals.insert(n, from);
-                            }
+                        if !py_read_merge(&mut locals, &n, from) {
+                            params.insert(n, String::new());
                         }
                     }
                     true
@@ -2632,20 +2642,24 @@ impl Py<'_> {
                             None => read(&typ),
                         };
                         // Two methods that read two classes of the name: which one is unknown.
-                        let two = froms.get(&field).is_some_and(|old| *old != from);
-                        bind_type(&mut fields, &field, if two { "" } else { &typ });
-                        froms.insert(field, from);
+                        let one = py_read_merge(&mut froms, &field, from);
+                        bind_type(&mut fields, &field, if one { &typ } else { "" });
                     }
                 }
                 true
             });
         }
-        froms.retain(|_, from| from.contains(':'));
-        let fields = PyFields {
+        // A field also read through the module's import binds by that, as it did.
+        let froms = (froms.into_iter())
+            .filter(|(_, r)| r.inner)
+            .map(|(f, r)| (f, r.val))
+            .collect();
+        let fields = Rc::new(PyFields {
             types: fields,
             froms,
-        };
-        self.py_fields.insert(class.start_byte(), fields.clone());
+        });
+        self.py_fields
+            .insert(class.start_byte(), Rc::clone(&fields));
         fields
     }
 }
@@ -2791,12 +2805,40 @@ static PY_DEF_KINDS: OnceLock<u32> = OnceLock::new();
 static PY_DYN_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// The typed `self` fields of a class (D-137).
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct PyFields {
     /// field -> class, "" for two of them.
     types: HashMap<String, String>,
     /// #741: field -> the from-import inside a method that names its class.
     froms: HashMap<String, String>,
+}
+
+/// What a class name is read as where it is written.
+#[derive(Clone, Default)]
+struct PyRead {
+    /// What the import that reads it binds it to (`py_import_names`), "" for none.
+    val: String,
+    /// The import is inside the function.
+    inner: bool,
+}
+
+/// Adds the read of key; false when an earlier one reads another class. `.a` and `p.a` are one
+/// module.
+fn py_read_merge(reads: &mut HashMap<String, PyRead>, key: &str, read: PyRead) -> bool {
+    let class = |v: &str| {
+        let (module, name) = v.split_once(':').unwrap_or((v, ""));
+        (
+            module.rsplit('.').next().map(str::to_string),
+            name.to_string(),
+        )
+    };
+    let Some(old) = reads.get_mut(key) else {
+        reads.insert(key.to_string(), read);
+        return true;
+    };
+    let same = class(&old.val) == class(&read.val);
+    old.inner &= read.inner;
+    same
 }
 
 /// What the imports inside the body of func, not in a def or class of it, bind each name to; ""
