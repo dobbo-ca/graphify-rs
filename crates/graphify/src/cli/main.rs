@@ -2984,9 +2984,14 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
     ensure_graph(&graph, &names, stderr)?;
     let g = query_load(&graph)?;
     files = super::lookup::graph_files(&g, files);
+    let listed = files.len();
     for a in &names {
         // exit 3 ambiguous, 4 no match
         super::lookup::affected_seed(&g, a, &mut files, &mut seeds, stderr)?;
+    }
+    // A mistyped name beside one that matches would leave the report silently short.
+    for f in super::lookup::unknown_files(&g, &files[listed..]) {
+        w!(stderr, "not found: {f}\n")?;
     }
     if files.is_empty() && seeds.is_empty() {
         // Relative to the scan root, as `source_file` is: it may be below the git top.

@@ -493,8 +493,12 @@ fn sites(n: &Node) -> impl Iterator<Item = (&str, Option<u32>)> {
     std::iter::once((n.source_file.as_str(), node_line(n))).chain(def)
 }
 
-fn fmt_def(v: &View<'_>, file: &str, line: Option<u32>) -> String {
+/// A merged-graph node prints as `<repo>/<path>`, with no text: its file is in another tree.
+fn fmt_def(v: &View<'_>, n: &Node, file: &str, line: Option<u32>) -> String {
     let loc = fmt_loc(file, line);
+    if !n.repo.is_empty() {
+        return format!("{}/{loc}", n.repo);
+    }
     match v.text(file, line) {
         t if t.is_empty() => loc,
         t => format!("{loc}  {t}"),
@@ -685,7 +689,11 @@ fn ambiguous(v: &View<'_>, stderr: Out<'_>, name: &str, nodes: &[&Node]) -> Resu
         nodes.len()
     )?;
     for n in nodes {
-        w!(stderr, "  {}\n", fmt_def(v, &n.source_file, node_line(n)))?;
+        w!(
+            stderr,
+            "  {}\n",
+            fmt_def(v, n, &n.source_file, node_line(n))
+        )?;
     }
     Err(Error::Exit(EXIT_AMBIGUOUS))
 }
@@ -727,8 +735,14 @@ fn known_files(g: &Graph) -> HashSet<&str> {
 
 /// `f` as the graph spells it: as written, else relative to the working directory, else to the
 /// git top above `root` (what `git diff --name-only` prints). `None` when the graph has no such
-/// file.
+/// file. A `./` or `../` path from inside `root` names the working directory's file alone, also
+/// one the graph lacks: the same name elsewhere is another file.
 fn graph_file(known: &HashSet<&str>, root: &str, f: &str) -> Option<String> {
+    if (f.starts_with("./") || f.starts_with("../"))
+        && let Some(p) = below(root, Path::new("."), f)
+    {
+        return Some(p);
+    }
     let f = f.strip_prefix("./").unwrap_or(f);
     if known.contains(f) {
         return Some(f.to_string());
@@ -755,6 +769,18 @@ pub(super) fn graph_files(g: &Graph, files: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// The files of `files` that no node is of.
+pub(super) fn unknown_files<'a>(g: &Graph, files: &'a [String]) -> Vec<&'a String> {
+    let known = known_files(g);
+    files
+        .iter()
+        .filter(|f| {
+            let f = f.replace('\\', "/");
+            !known.contains(f.strip_prefix("./").unwrap_or(&f))
+        })
+        .collect()
+}
+
 /// One `affected` argument, added to `files` or `seeds`: a node id, then a file of the graph, then
 /// a path (has `/` or `\`, no `:`, so a deleted file is no symbol), then a symbol (D-047). A file
 /// on disk that no symbol answers to is still a file.
@@ -765,8 +791,21 @@ pub(super) fn affected_seed(
     seeds: &mut Vec<String>,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
-    if g.nodes.iter().any(|n| n.id == arg) {
-        seeds.push(arg.to_string());
+    if let Some(n) = g.nodes.iter().find(|n| n.id == arg) {
+        // The id of an external stub or a page is a bare word: a symbol of that name wins.
+        if !n.source_file.is_empty() && !is_file_node(n) {
+            seeds.push(arg.to_string());
+            return Ok(());
+        }
+        let mut err = Vec::new();
+        match resolve_seed(g, arg, &mut err) {
+            Ok(ids) => seeds.extend(ids),
+            Err(Error::Exit(EXIT_NOT_FOUND)) => seeds.push(arg.to_string()),
+            Err(e) => {
+                w!(stderr, "{}", go_lossy(&err))?;
+                return Err(e);
+            }
+        }
         return Ok(());
     }
     let root = source_root(&g.path.to_string_lossy());
@@ -778,11 +817,11 @@ pub(super) fn affected_seed(
         if held.len() > 1 {
             w!(
                 stderr,
-                "ambiguous: '{arg}' is a file of {} repos; retry with a node id:\n",
+                "ambiguous: '{arg}' is a file of {} repos; retry with one of:\n",
                 held.len()
             )?;
             for n in held {
-                w!(stderr, "  {}/{f}  id: {}\n", n.repo, n.id)?;
+                w!(stderr, "  {}/{f}\n", n.repo)?;
             }
             return Err(Error::Exit(EXIT_AMBIGUOUS));
         }
@@ -790,7 +829,7 @@ pub(super) fn affected_seed(
         return Ok(());
     }
     let in_repo: Vec<String> = (g.nodes.iter())
-        .filter(|n| !n.repo.is_empty() && format!("{}/{}", n.repo, n.source_file) == arg)
+        .filter(|n| !n.repo.is_empty() && sites(n).any(|(f, _)| format!("{}/{f}", n.repo) == arg))
         .map(|n| n.id.clone())
         .collect();
     if !in_repo.is_empty() {
@@ -840,7 +879,7 @@ fn resolve_seed(g: &Graph, name: &str, stderr: Out<'_>) -> Result<Vec<String>, E
         one.len()
     )?;
     for n in one {
-        let def = fmt_def(&v, &n.source_file, node_line(n));
+        let def = fmt_def(&v, n, &n.source_file, node_line(n));
         w!(stderr, "  {def}  id: {}\n", n.id)?;
     }
     Err(Error::Exit(EXIT_AMBIGUOUS))
@@ -868,7 +907,7 @@ fn def(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(),
     let mut files = BTreeSet::new();
     for n in nodes {
         for (file, line) in sites(n) {
-            w!(stdout, "{}\n", fmt_def(v, file, line))?;
+            w!(stdout, "{}\n", fmt_def(v, n, file, line))?;
             files.insert(file);
         }
     }
@@ -1075,7 +1114,15 @@ fn chain(
     }
     for l in path.iter().rev() {
         let line = line_of(&l.source_location);
-        let text = v.text(&l.source_file, line);
+        let merged = v
+            .by_id
+            .get(l.source.as_str())
+            .is_some_and(|n| !n.repo.is_empty());
+        let text = if merged {
+            String::new()
+        } else {
+            v.text(&l.source_file, line)
+        };
         let tail = if text.is_empty() {
             String::new()
         } else {
@@ -1208,9 +1255,10 @@ fn importers(v: &View<'_>, target: &str, stdout: Out<'_>, stderr: Out<'_>) -> Re
             .filter(|n| is_target(v, n, target, stems))
             .collect()
     };
-    // The exact file name wins; the stem counts only when no file has that name.
+    // The exact file name wins; the stem counts only when no file has that name. A symbol
+    // named `target` is no such file.
     let mut hits = targets(false);
-    if hits.iter().all(|n| n.source_file.is_empty()) {
+    if !hits.iter().any(|n| base_name(&n.source_file) == target) {
         hits = targets(true);
     }
     let mut ids: HashSet<&str> = hits.iter().map(|n| n.id.as_str()).collect();
@@ -1605,6 +1653,16 @@ fn decorated_start(lines: &[String], start: usize) -> usize {
 /// `show NAME`: the symbol's source, from its start line to its end line.
 fn show(v: &View<'_>, name: &str, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let mut node = resolve_one(v, stderr, name)?;
+    // Its `source_file` is in another repo's tree: the file of that path here is not it.
+    if !node.repo.is_empty() {
+        w!(
+            stderr,
+            "no source for {}: '{}' comes from a merged multi-repo graph. Read it from that repo's own graph.\n",
+            node.label,
+            node.repo
+        )?;
+        return Err(Error::Exit(EXIT_NOT_FOUND));
+    }
     // D-260: the body of a folded C++ member, unless `FILE:` names only its header.
     let at_def;
     if let Some((file, loc)) = node.definition()
