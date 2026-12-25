@@ -223,36 +223,7 @@ pub(super) fn cycles_report(
     top: i64,
     as_json: bool,
 ) -> Result<String, Error> {
-    let cycles = if top < 1 {
-        Vec::new()
-    } else {
-        let m = model_of(g);
-        // Two-file cycles first, as upstream: the capped analysis could otherwise fill with
-        // longer cycles before it reaches one.
-        let mut cycles = if max_len >= 2 {
-            analyze::import_cycles(&m, 2, top)
-        } else {
-            Vec::new()
-        };
-        if max_len > 2 {
-            cycles.extend(
-                analyze::import_cycles(&m, max_len, top)
-                    .into_iter()
-                    .filter(|c| c.files.len() > 2),
-            );
-        }
-        if max_len < 2 {
-            cycles = analyze::import_cycles(&m, max_len, top);
-        }
-        cycles.truncate(top as usize);
-        // Upstream shows each cycle from its smallest filename; the analysis starts at the largest.
-        for c in &mut cycles {
-            if let Some(at) = (0..c.files.len()).min_by_key(|&i| &c.files[i]) {
-                c.files.rotate_left(at);
-            }
-        }
-        cycles
-    };
+    let cycles = analyze::import_cycles(&model_of(g), max_len, top);
     if as_json {
         let recs: Vec<CycleRecord> = cycles
             .into_iter()

@@ -234,7 +234,8 @@ pub struct Cycle {
 
 /// Go `ImportCycles` (`analyze.go:176`): circular dependencies in the file-level import graph
 /// built from imports_from edges, at most `max_len` files long, deduplicated by rotation,
-/// shortest first, at most `top_n`.
+/// shortest first, at most `top_n`. As upstream, each length is searched in turn, so longer
+/// cycles never crowd out shorter ones, and each cycle starts at its smallest filename.
 ///
 /// Go ranges the map `raw` twice (to collect names, then to fill `adj`/`radj`); `raw` is a
 /// `BTreeMap` here. The names are sorted and deduplicated and each `adj` row is sorted, so only
@@ -282,100 +283,104 @@ pub fn import_cycles(g: &Graph, max_len: i64, top_n: i64) -> Vec<Cycle> {
     }
     let comp = scc(&adj);
 
-    let cap = top_n.wrapping_mul(10);
-    // Go `dfs` returns at once when this holds on entry; it is not re-checked inside the loop.
-    let stop = |path_len: usize, cycles: usize| path_len as i64 > max_len || cycles as i64 >= cap;
+    // No cycle is longer than its strongly connected component.
+    let mut size = vec![0i64; n];
+    for &c in &comp {
+        size[c as usize] += 1;
+    }
+    let longest = size.iter().copied().max().unwrap_or(0).min(max_len);
+
     let mut cycles: Vec<Cycle> = Vec::new();
     let mut visited = vec![false; n];
     let mut dist = vec![0usize; n]; // edges back to start, valid when stamp matches
     let mut stamp = vec![0usize; n];
+    let mut pass = 0;
     let mut queue: Vec<usize> = Vec::new();
     let mut path: Vec<usize> = Vec::new();
-    let mut s = 0;
-    while s < n && (cycles.len() as i64) < cap {
-        let start = s;
-        s += 1;
-        // Reverse BFS inside the start's component: a cycle never leaves it.
-        queue.clear();
-        queue.push(start);
-        stamp[start] = start + 1;
-        dist[start] = 0;
-        let mut h = 0;
-        while h < queue.len() {
-            let v = queue[h];
-            h += 1;
-            if dist[v] as i64 >= max_len {
+    let full = |found: usize| found as i64 >= top_n;
+    for len in 2..=longest {
+        for start in 0..n {
+            if full(cycles.len()) {
+                return cycles;
+            }
+            if size[comp[start] as usize] < len {
                 continue;
             }
-            for &u in &radj[v] {
-                if u < start && comp[u] == comp[start] && stamp[u] != start + 1 {
-                    stamp[u] = start + 1;
-                    dist[u] = dist[v] + 1;
-                    queue.push(u);
+            // Reverse BFS inside the start's component: a cycle never leaves it.
+            pass += 1;
+            queue.clear();
+            queue.push(start);
+            stamp[start] = pass;
+            dist[start] = 0;
+            let mut h = 0;
+            while h < queue.len() {
+                let v = queue[h];
+                h += 1;
+                if dist[v] as i64 >= len {
+                    continue;
+                }
+                for &u in &radj[v] {
+                    if u < start && comp[u] == comp[start] && stamp[u] != pass {
+                        stamp[u] = pass;
+                        dist[u] = dist[v] + 1;
+                        queue.push(u);
+                    }
                 }
             }
-        }
-        if queue.len() == 1 {
-            continue;
-        }
-        visited[start] = true;
-        path.clear();
-        path.push(start);
-        // Go's recursive `dfs(start)` run on an explicit stack of (node, next neighbour index)
-        // frames. A frame is pushed exactly where Go calls `dfs(nb)` and the entry check passes;
-        // when a frame is exhausted the parent un-marks it (`path.pop`, `visited = false`) just
-        // as Go does after the call returns. Neighbours are scanned in `adj` order, so cycles
-        // are found in Go's order.
-        let mut frames: Vec<(usize, usize)> = Vec::new();
-        if !stop(path.len(), cycles.len()) {
-            frames.push((start, 0));
-        }
-        while let Some(&(cur, i)) = frames.last() {
-            if i == adj[cur].len() {
-                frames.pop();
-                if !frames.is_empty() {
-                    path.pop();
-                    visited[cur] = false;
+            if queue.len() == 1 {
+                continue;
+            }
+            visited[start] = true;
+            path.clear();
+            path.push(start);
+            // Go's recursive `dfs(start)` run on an explicit stack of (node, next neighbour
+            // index) frames; when a frame is exhausted the parent un-marks it (`path.pop`,
+            // `visited = false`). Neighbours are scanned in `adj` order.
+            let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
+            while let Some(&(cur, i)) = frames.last() {
+                if full(cycles.len()) {
+                    return cycles;
                 }
-                continue;
-            }
-            if let Some(f) = frames.last_mut() {
-                f.1 += 1;
-            }
-            let nb = adj[cur][i];
-            if nb == start {
-                if path.len() >= 2 {
-                    cycles.push(Cycle {
-                        files: path.iter().map(|&p| names[p].to_string()).collect(),
-                    });
+                if i == adj[cur].len() {
+                    frames.pop();
+                    if !frames.is_empty() {
+                        path.pop();
+                        visited[cur] = false;
+                    }
+                    continue;
                 }
-                continue;
-            }
-            // The start is the largest file of its cycle, so each rotation is found once. Skip
-            // nodes that cannot close the cycle within maxLen.
-            if nb > start
-                || visited[nb]
-                || stamp[nb] != start + 1
-                || (path.len() + dist[nb]) as i64 > max_len
-            {
-                continue;
-            }
-            visited[nb] = true;
-            path.push(nb);
-            if stop(path.len(), cycles.len()) {
-                path.pop();
-                visited[nb] = false;
-            } else {
+                if let Some(f) = frames.last_mut() {
+                    f.1 += 1;
+                }
+                let nb = adj[cur][i];
+                if nb == start {
+                    if path.len() as i64 == len {
+                        let at = (0..path.len()).min_by_key(|&i| path[i]).unwrap_or(0);
+                        cycles.push(Cycle {
+                            files: path[at..]
+                                .iter()
+                                .chain(&path[..at])
+                                .map(|&p| names[p].to_string())
+                                .collect(),
+                        });
+                    }
+                    continue;
+                }
+                // The start is the largest file of its cycle, so each rotation is found once.
+                // Skip nodes that cannot close the cycle within len.
+                if nb > start
+                    || visited[nb]
+                    || stamp[nb] != pass
+                    || (path.len() + dist[nb]) as i64 > len
+                {
+                    continue;
+                }
+                visited[nb] = true;
+                path.push(nb);
                 frames.push((nb, 0));
             }
+            visited[start] = false;
         }
-        visited[start] = false;
-    }
-    // Go `sort.SliceStable` by length ascending (`analyze.go:277`).
-    cycles.sort_by_key(|c| c.files.len());
-    if cycles.len() as i64 > top_n {
-        // Go `cycles[:topN]` panics for a negative topN, which also leaves `cycles` empty.
-        cycles.truncate(top_n.max(0) as usize);
     }
     cycles
 }

@@ -18,7 +18,6 @@ struct Oracle {
     seen: BTreeSet<String>,
     cycles: Vec<Cycle>,
     max_len: i64,
-    top_n: i64,
 }
 
 impl Oracle {
@@ -29,7 +28,7 @@ impl Oracle {
         path: &mut Vec<String>,
         visited: &mut BTreeSet<String>,
     ) {
-        if path.len() as i64 > self.max_len || self.cycles.len() as i64 >= self.top_n * 10 {
+        if path.len() as i64 > self.max_len {
             return;
         }
         let mut nbrs = self.adj.get(cur).cloned().unwrap_or_default();
@@ -74,7 +73,6 @@ fn import_cycles_oracle(g: &Graph, max_len: i64, top_n: i64) -> Vec<Cycle> {
         seen: BTreeSet::new(),
         cycles: Vec::new(),
         max_len,
-        top_n,
     };
     for s in &starts {
         o.dfs(s, s, &mut vec![s.clone()], &mut BTreeSet::from([s.clone()]));
@@ -82,6 +80,10 @@ fn import_cycles_oracle(g: &Graph, max_len: i64, top_n: i64) -> Vec<Cycle> {
     let mut cycles = o.cycles;
     cycles.sort_by_key(|c| c.files.len());
     cycles.truncate(top_n as usize);
+    for c in &mut cycles {
+        let at = (0..c.files.len()).min_by_key(|&i| &c.files[i]).unwrap_or(0);
+        c.files.rotate_left(at);
+    }
     cycles
 }
 
@@ -142,20 +144,20 @@ fn test_import_cycles_pinned() {
             top_n: 20,
             want: &[],
         },
-        // A cycle starts at its largest file and walks the import direction.
+        // A cycle starts at its smallest file and walks the import direction.
         Case {
             name: "triangle",
             edges: &["a>b", "b>c", "c>a"],
             max_len: 5,
             top_n: 20,
-            want: &["c,a,b"],
+            want: &["a,b,c"],
         },
         Case {
             name: "disconnected components in start order",
             edges: &["y>x", "x>y", "b>a", "a>b"],
             max_len: 5,
             top_n: 20,
-            want: &["b,a", "y,x"],
+            want: &["a,b", "x,y"],
         },
         // Equal lengths keep discovery order: start ascending, then neighbour ascending.
         Case {
@@ -163,14 +165,14 @@ fn test_import_cycles_pinned() {
             edges: &["a>b", "b>a", "a>c", "c>a", "b>c", "c>b"],
             max_len: 5,
             top_n: 20,
-            want: &["b,a", "c,a", "c,b", "c,a,b", "c,b,a"],
+            want: &["a,b", "a,c", "b,c", "a,b,c", "a,c,b"],
         },
         Case {
             name: "shortest first",
             edges: &["a>b", "b>c", "c>a", "y>z", "z>y"],
             max_len: 5,
             top_n: 20,
-            want: &["z,y", "c,a,b"],
+            want: &["y,z", "a,b,c"],
         },
         Case {
             name: "length bound",
@@ -184,14 +186,14 @@ fn test_import_cycles_pinned() {
             edges: &["a>b", "b>c", "c>d", "d>a"],
             max_len: 4,
             top_n: 20,
-            want: &["d,a,b,c"],
+            want: &["a,b,c,d"],
         },
         Case {
             name: "topN cap",
             edges: &["a>b", "b>a", "a>c", "c>a", "b>c", "c>b"],
             max_len: 5,
             top_n: 2,
-            want: &["b,a", "c,a"],
+            want: &["a,b", "a,c"],
         },
     ];
     for tc in &CASES {
@@ -208,7 +210,7 @@ fn test_import_cycles_pinned() {
 }
 
 /// Random import graphs, sparse to complete, including several nodes per file, duplicate edges,
-/// non-import and type-only edges, and caps small enough to trip the topN*10 early exit.
+/// non-import and type-only edges, and caps small enough to trip the topN early exit.
 #[test]
 fn test_import_cycles_matches_oracle() {
     let (mut non_empty, mut capped) = (0, 0);
@@ -527,7 +529,7 @@ fn chain_graph(extra: &[(usize, usize)]) -> Graph {
 ///   reaches `max_len` files back (:259), with `nb <= start` (:242). Each start's only out-edge
 ///   goes to a larger file, except f99999 -> f00000, and f00000 is never stamped. No cycle.
 /// - That ring plus f99999 -> f99998: start f99999 has f99998 stamped at distance 1, walks
-///   f99999 -> f99998 -> f99999 and records `[f99999, f99998]` (:230-236); f99999 -> f00000 is
+///   f99999 -> f99998 -> f99999 and records `[f99998, f99999]` (:230-236); f99999 -> f00000 is
 ///   skipped (:242). Every other start's out-edge goes to a larger file. Exactly that cycle.
 /// - The plain chain with the same f99999 -> f99998 edge: the only component of two files is
 ///   f99998, f99999; the same single cycle.
@@ -552,12 +554,12 @@ fn test_deep_import_chain() {
         Case {
             name: "closed chain with a short cycle at the far end",
             extra: &[(CHAIN - 1, 0), (CHAIN - 1, CHAIN - 2)],
-            want: &[&[CHAIN - 1, CHAIN - 2]],
+            want: &[&[CHAIN - 2, CHAIN - 1]],
         },
         Case {
             name: "plain chain with a short cycle at the far end",
             extra: &[(CHAIN - 1, CHAIN - 2)],
-            want: &[&[CHAIN - 1, CHAIN - 2]],
+            want: &[&[CHAIN - 2, CHAIN - 1]],
         },
     ];
     for tc in &CASES {
@@ -572,4 +574,22 @@ fn test_deep_import_chain() {
             .collect();
         assert_eq!(got, want, "{}", tc.name);
     }
+}
+
+/// The cap counts each length in turn: many long cycles found first hide no short one.
+#[test]
+fn test_import_cycles_short_cycles_survive_many_long_ones() {
+    let mut edges = Vec::new();
+    for l in 0..5 {
+        for i in 0..3 {
+            for j in 0..3 {
+                edges.push(format!("a{l}{i}>a{}{j}", (l + 1) % 5));
+            }
+        }
+    }
+    edges.extend(["p>q", "q>p", "r>s", "s>t", "t>r"].map(String::from));
+    let g = import_graph(&edges.iter().map(String::as_str).collect::<Vec<_>>());
+    let got = cycle_strings(&import_cycles(&g, 5, 20));
+    assert_eq!(got.len(), 20);
+    assert_eq!(&got[..2], ["p,q", "r,s,t"]);
 }
