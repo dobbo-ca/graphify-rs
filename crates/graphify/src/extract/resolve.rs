@@ -8,7 +8,7 @@
 //! set).
 
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
 
@@ -1066,6 +1066,10 @@ fn resolve_all(
         .collect();
     let jm_lock = Mutex::new(jm);
     let jm = || jm_lock.lock().unwrap_or_else(PoisonError::into_inner);
+    // The types of each name with many definitions: with functions for a decorator or a supertype,
+    // and without.
+    type Tops<'a> = [OnceLock<(Vec<String>, Namesakes<'a>)>; 2];
+    let tops: HashMap<&str, Tops<'_>> = (many(&global)).map(|n| (n, Tops::default())).collect();
     let bind_refs = |r: &Result,
                      out: &mut TypeRefs,
                      go_targets: &mut HashMap<[String; 2], Vec<String>>,
@@ -1181,6 +1185,18 @@ fn resolve_all(
                 }
                 ids
             };
+            // The candidates of the corpus, when they are many.
+            let top = || {
+                let cells = tops.get(name.as_str()).filter(|_| {
+                    // A path or a C file narrows them further.
+                    !(c_fam || qual_files && !t.qual.is_empty())
+                })?;
+                Some(cells[usize::from(is_ref && !t.deco)].get_or_init(|| {
+                    let ids = cands(ids(&global, &name), &name);
+                    let s = Namesakes::new(&ids, &id_file, &quals);
+                    (ids, s)
+                }))
+            };
             let mut tgt = String::new();
             let mut stub_only = false;
             let mut go_ahead = false;
@@ -1265,9 +1281,14 @@ fn resolve_all(
                     ..Imp::default()
                 };
                 let files = import_targets(&im, &corpus, &go_pkgs, &go_mods, go_targets);
-                tgt = unique(&cands(ids(&global, &name), &name), |id| {
-                    contains(&files, text(&id_file, id))
-                });
+                tgt = if let Some((all, s)) = top() {
+                    let at = files.iter().filter_map(|f| s.file.get(f.as_str()));
+                    lone(all, at.flatten()).unwrap_or_default()
+                } else {
+                    unique(&cands(ids(&global, &name), &name), |id| {
+                        contains(&files, text(&id_file, id))
+                    })
+                };
                 stub_only = true;
             } else if std_ref || self_ref {
                 stub_only = true;
@@ -1454,7 +1475,11 @@ fn resolve_all(
                 }
             }
             if tgt.is_empty() && !js && !stub_only && !c_fam {
-                let all = cands(ids(&global, &name), &name);
+                let top = top();
+                let all = top.map_or_else(
+                    || Cow::Owned(cands(ids(&global, &name), &name)),
+                    |(all, _)| Cow::Borrowed(all.as_slice()),
+                );
                 // D-199: a Go type name binds only to the one type of the corpus (upstream
                 // `_rewire_unique_stub_nodes`); a sibling file of the package is no tie-break,
                 // unless the file has a method on the type, which gives it a node of its own
@@ -1469,6 +1494,8 @@ fn resolve_all(
                     } else {
                         unique(&all, |_| true)
                     }
+                } else if let Some((all, s)) = top {
+                    s.nearest(all, &t.file, &id_file, &imported, true)
                 } else {
                     disambiguate(&all, &t.file, &id_file, &imported)
                 };
@@ -1698,6 +1725,7 @@ fn resolve_all(
         }
         out
     }));
+    drop(tops);
     let mut supers: HashMap<String, Vec<String>> = HashMap::new();
     for (from, base, once) in super_list {
         // D-233: two halves of a partial type can name one base.
@@ -1948,7 +1976,16 @@ fn resolve_all(
         .iter()
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
         .collect();
+    let mut path_files: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in id_file.values().map(String::as_str).collect::<HashSet<_>>() {
+        for tok in path_tokens(f).collect::<HashSet<_>>() {
+            path_files.entry(tok).or_default().push(f);
+        }
+    }
     let binder = Binder {
+        namesakes: [&global_c, &global]
+            .map(|index| many(index).map(|n| (n, OnceLock::new())).collect()),
+        path_files,
         py_bases: &py_bases,
         anon: &anon,
         arities: &arities,
@@ -2006,6 +2043,7 @@ fn resolve_all(
         jm: &jm_lock,
     };
     let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
+    drop(binder);
     let mut jm = jm_lock
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4199,7 +4237,106 @@ fn anon_ids<'a>(results: &'a [Cow<'_, Result>]) -> HashSet<&'a str> {
 }
 
 /// What every call binding run reads (the closure `bind` of `resolve.go:675` captures these).
+/// The candidates of one name, by position, so that a call looks only at those that can win: a
+/// name such as `Get` has thousands (#371).
+#[derive(Default)]
+struct Namesakes<'a> {
+    file: HashMap<&'a str, Vec<u32>>,
+    dir: HashMap<String, Vec<u32>>,
+    family: HashMap<&'static str, Vec<u32>>,
+    /// [`QualSet::own`].
+    own: HashMap<&'a str, Vec<u32>>,
+}
+
+impl<'a> Namesakes<'a> {
+    fn new(
+        ids: &[String],
+        id_file: &'a HashMap<String, String>,
+        quals: &'a HashMap<String, QualSet>,
+    ) -> Self {
+        let mut s = Namesakes::default();
+        for (i, id) in (0..).zip(ids) {
+            let own = quals.get(id).map_or(&[][..], |q| &q.own);
+            for q in own {
+                s.own.entry(q).or_default().push(i);
+            }
+            s.file.entry(text(id_file, id)).or_default().push(i);
+        }
+        for (f, at) in &s.file {
+            s.dir.entry(path::dir(f)).or_default().extend(at);
+            let family = s.family.entry(langfamily::of(f)).or_default();
+            family.extend(at);
+        }
+        s
+    }
+
+    /// [`keep`] of the candidates `ids` at the positions `at`.
+    fn pick(
+        &self,
+        ids: &[String],
+        at: Option<&Vec<u32>>,
+        pred: impl Fn(&str) -> bool,
+    ) -> Vec<String> {
+        let ids = at.into_iter().flatten().map(|&i| &ids[i as usize]);
+        ids.filter(|id| pred(id)).cloned().collect()
+    }
+
+    /// The positions, in order, of the candidates that answer to the qualifier `q`: by a label or
+    /// an owner, and by the path of one of `files`.
+    fn named(&self, q: &str, files: &[&str]) -> Vec<u32> {
+        let mut at = self.own.get(q).cloned().unwrap_or_default();
+        at.extend(files.iter().filter_map(|f| self.file.get(f)).flatten());
+        at.sort();
+        at.dedup();
+        at
+    }
+
+    /// [`disambiguate`] of the candidates `ids`; without `foreign`, of those that are not of
+    /// another language family.
+    fn nearest(
+        &self,
+        ids: &[String],
+        caller_file: &str,
+        id_file: &HashMap<String, String>,
+        imported: &ImportedSet<'_>,
+        foreign: bool,
+    ) -> String {
+        let known = |f: &str| foreign || !langfamily::cross(caller_file, f);
+        let mut at = (self.family.values())
+            .filter(|at| known(text(id_file, &ids[at[0] as usize])))
+            .flatten();
+        match (at.next(), at.next()) {
+            (None, _) => return String::new(),
+            (Some(&i), None) => return ids[i as usize].clone(),
+            _ => {}
+        }
+        let files = imported.of(caller_file);
+        let at = files.iter().flat_map(|s| s.iter()).filter(|f| known(f));
+        lone(ids, at.filter_map(|f| self.file.get(f.as_str())).flatten())
+            .or_else(|| {
+                let at = self.dir.get(&path::dir(caller_file)).into_iter().flatten();
+                lone(ids, at.filter(|&&i| known(text(id_file, &ids[i as usize]))))
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// The names of `index` with so many definitions that a [`Namesakes`] pays.
+fn many(index: &HashMap<String, Vec<String>>) -> impl Iterator<Item = &str> {
+    (index.iter().filter(|(_, ids)| ids.len() >= 8)).map(|(name, _)| name.as_str())
+}
+
+/// The id at the one position in `at`, if it holds just one.
+fn lone<'p>(ids: &[String], mut at: impl Iterator<Item = &'p u32>) -> Option<String> {
+    let first = at.next()?;
+    at.next().is_none().then(|| ids[*first as usize].clone())
+}
+
 struct Binder<'a, 'j> {
+    /// The [`Namesakes`] of the names of `global_c` and `global` with many definitions.
+    namesakes: [HashMap<&'a str, OnceLock<Namesakes<'a>>>; 2],
+    /// Each token of the path of a file with a definition, to those files.
+    path_files: HashMap<&'a str, Vec<&'a str>>,
     /// D-361: (class, base) of each Python base the source names.
     py_bases: &'a HashSet<Key2>,
     /// D-242: the Java anonymous classes.
@@ -4266,6 +4403,15 @@ struct Binder<'a, 'j> {
 }
 
 impl<'a> Binder<'a, '_> {
+    /// The index of `all`, when that is every definition of `name` and they are many.
+    fn namesakes(&self, name: &str, all: &[String]) -> Option<&Namesakes<'a>> {
+        let i = [self.global_c, self.global]
+            .iter()
+            .position(|index| std::ptr::eq(ids(index, name), all))?;
+        let cell = self.namesakes[i].get(name)?;
+        Some(cell.get_or_init(|| Namesakes::new(all, self.id_file, self.quals)))
+    }
+
     /// D-361: whether every step from the class `cls` to the owner of `tgt` is a lone base that
     /// the source names. A method of `cls` itself takes no step: its confidence is #339's.
     fn py_named_chain(&self, cls: &str, tgt: &str) -> bool {
@@ -5485,6 +5631,11 @@ impl<'a> Binder<'a, '_> {
                                 .or_insert_with(|| {
                                     if q.is_empty() {
                                         Vec::new()
+                                    } else if let Some(s) = self.namesakes(&c.callee, &all) {
+                                        let files = (self.path_files.get(q))
+                                            .filter(|_| !js_caller)
+                                            .map_or(&[][..], Vec::as_slice);
+                                        s.pick(&all, Some(&s.named(q, files)), ok)
                                     } else {
                                         keep(&all, ok)
                                     }
@@ -5567,18 +5718,20 @@ impl<'a> Binder<'a, '_> {
                                 all = Cow::Owned(f);
                             }
                         } else {
-                            all = Cow::Borrowed(
-                                bare_rs
-                                    .entry(format!("{}\x00{}", c.callee, r.file))
-                                    .or_insert_with(|| {
-                                        let f = keep(&all, free);
-                                        // The call names the one free function of its own
-                                        // file; with none there, the old candidates stay.
-                                        let own = keep(&f, |id| text(id_file, id) == r.file);
-                                        if own.len() == 1 { own } else { all.to_vec() }
-                                    })
-                                    .as_slice(),
-                            );
+                            // The call names the one free function of its own file; with
+                            // none there, the old candidates stay.
+                            let own = bare_rs
+                                .entry(format!("{}\x00{}", c.callee, r.file))
+                                .or_insert_with(|| {
+                                    let own = |id: &str| text(id_file, id) == r.file && free(id);
+                                    match self.namesakes(&c.callee, &all) {
+                                        Some(s) => s.pick(&all, s.file.get(r.file.as_str()), own),
+                                        None => keep(&all, own),
+                                    }
+                                });
+                            if own.len() == 1 {
+                                all = Cow::Borrowed(own.as_slice());
+                            }
                         }
                     }
                     // D-127: a bare C# call picks among overloads by its argument count.
@@ -5589,7 +5742,10 @@ impl<'a> Binder<'a, '_> {
                         if let Some(k) = self.cs.by_arity(&here, n) {
                             here = Cow::Owned(k);
                         }
-                        if let Some(k) = self.cs.by_arity(&all, n) {
+                        // The one of the file binds: no need to look at the others.
+                        if (here.len() != 1 || is_new)
+                            && let Some(k) = self.cs.by_arity(&all, n)
+                        {
                             all = Cow::Owned(k);
                         }
                         // D-252: no method in the file, so the caller's own type, whose other
@@ -5724,6 +5880,11 @@ impl<'a> Binder<'a, '_> {
                         if tgt.is_empty() {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
+                    } else if tgt.is_empty()
+                        && c.recv.is_empty()
+                        && let Some(s) = self.namesakes(&c.callee, &all)
+                    {
+                        tgt = s.nearest(&all, &r.file, id_file, &imported, fam == "jsts");
                     } else if tgt.is_empty() {
                         let n = all.len();
                         all = Cow::Owned(keep(&all, |id| !foreign(id)));
@@ -6553,6 +6714,11 @@ fn qual_has(quals: &HashMap<String, QualSet>, id: &str, q: &str) -> bool {
     quals.get(id).is_some_and(|s| s.has(q))
 }
 
+/// The segments of a path, each with and without its extension.
+fn path_tokens(file: &str) -> impl Iterator<Item = &str> {
+    file.split('/').flat_map(|seg| [seg, no_ext(seg)])
+}
+
 /// Go `defQualifiers`: each code definition id to the tokens a qualified mention may cite it
 /// by: the labels of the nodes containing it and the segments of its source path.
 fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
@@ -6576,10 +6742,7 @@ fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<String, QualSet> {
             if path_toks.is_none() || d.file != file {
                 file = &d.file;
                 let mut s = HashSet::new();
-                for seg in d.file.split('/') {
-                    s.insert(seg.to_string());
-                    s.insert(no_ext(seg).to_string());
-                }
+                s.extend(path_tokens(&d.file).map(str::to_string));
                 path_toks = Some(Arc::new(s));
             }
             let mut toks = QualSet {
@@ -7625,20 +7788,24 @@ impl<'a> ImportedSet<'a> {
 
     /// Go `s.of(file)[t]`.
     fn has(&self, file: &str, t: &str) -> bool {
+        self.of(file).is_some_and(|s| s.contains(t))
+    }
+
+    /// Go `s.of(file)`.
+    fn of(&self, file: &str) -> Option<Ref<'_, HashSet<String>>> {
         // A Lua `require` brings no name into scope, and upstream takes call evidence from
         // `imports_from` only (`extract.py:14431`).
         if matches!(path::ext(file), ".lua" | ".luau") {
-            return false;
+            return None;
         }
-        let mut memo = self.memo.borrow_mut();
-        if memo.as_ref().is_none_or(|(f, _)| f != file) {
+        if (self.memo.borrow().as_ref()).is_none_or(|(f, _)| f != file) {
             let mut set = HashSet::new();
             for ts in self.targets.get(file).map_or(&[][..], Vec::as_slice) {
                 set.extend(ts.iter().cloned());
             }
-            *memo = Some((file.to_string(), set));
+            *self.memo.borrow_mut() = Some((file.to_string(), set));
         }
-        memo.as_ref().is_some_and(|(_, s)| s.contains(t))
+        Ref::filter_map(self.memo.borrow(), |m| m.as_ref().map(|(_, s)| s)).ok()
     }
 }
 

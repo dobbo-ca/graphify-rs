@@ -60,28 +60,28 @@ pub(crate) struct CppTypes {
     declared: HashSet<String>,
     /// The full paths of the inline namespaces.
     inline: HashSet<String>,
-    /// `(file, name)`: the file declares a namespace with `name` among its path.
-    ns_decl: HashSet<(String, String)>,
+    /// `name` to the files that declare a namespace with it among its path.
+    ns_decl: HashMap<String, Files>,
     /// Names known to be namespaces: declared, named by a `using` or an alias.
     namespaces: HashSet<String>,
-    /// `(file, scope, name as written, kind)` of a `using`: scope "" is the file level, a path
-    /// is the block of that namespace, `f:id` the body of a function; kind `d` is `using
-    /// namespace N;`, `f` is `using N::f;`.
-    usings: Vec<(String, String, String, String)>,
+    /// A file to the `(scope, name as written, kind)` of each `using` in it: scope "" is the file
+    /// level, a path is the block of that namespace, `f:id` the body of a function; kind `d` is
+    /// `using namespace N;`, `f` is `using N::f;`.
+    usings: HashMap<String, Vec<(String, String, String)>>,
     /// Alias to the target as written, of `namespace alias = a::b;`.
     aliases: HashMap<String, String>,
-    /// `(file, path, name)`: a function declared `static` at namespace scope in that file.
-    statics: HashSet<(String, String, String)>,
-    /// A file to itself and the files it includes, however far.
-    closure: HashMap<String, Vec<String>>,
+    /// `name` to the paths of the functions declared `static` at namespace scope, each with the
+    /// files that declare it.
+    statics: HashMap<String, HashMap<String, Files>>,
+    closure: Closure,
     /// `(class, member)` for each member node a class has: inline, declared or out of line.
     members: HashSet<(String, String)>,
     /// Out-of-line definitions that fold into their in-class declaration, as `(definition id,
     /// declaration id, definition file)`: see `prove_folds`.
     folds: Vec<(String, String, String)>,
-    /// D-150: `(forward declaration id, definition id)` of each class forward declaration the
+    /// D-150: the forward declaration id to the definition id of each class forward declaration the
     /// definition's file reaches through unconditional quoted includes: see `prove_forwards`.
-    forwards: Vec<(String, String)>,
+    forwards: HashMap<String, String>,
     /// #493: each nested class's owner path (`Left::Builder`) to its node ids.
     nested: HashMap<String, Vec<String>>,
     /// #493: `(class id, method name)` to the method nodes of a nested class.
@@ -230,7 +230,39 @@ fn anon(path: &str, file: &str) -> String {
     path.replace("@anon", &format!("@anon:{file}"))
 }
 
-/// Each file with the files its `#include "..."` lines name, however far.
+/// A file to itself and the files its `#include "..."` lines name, however far.
+#[derive(Default)]
+struct Closure {
+    number: HashMap<String, u32>,
+    /// The sorted numbers of the files each file reaches, by its number.
+    reach: Vec<Vec<u32>>,
+}
+
+/// Files by their number in a [`Closure`].
+type Files = HashSet<u32>;
+
+impl Closure {
+    /// Whether `from` is one of `to` or includes one.
+    fn has_any(&self, from: &str, to: &Files) -> bool {
+        let Some(reach) = self.number.get(from).map(|&n| &self.reach[n as usize]) else {
+            return false;
+        };
+        if to.len() < reach.len() {
+            to.iter().any(|n| reach.binary_search(n).is_ok())
+        } else {
+            reach.iter().any(|n| to.contains(n))
+        }
+    }
+
+    /// Whether `from` is `to` or includes it.
+    fn has(&self, from: &str, to: &str) -> bool {
+        let (Some(&from), Some(to)) = (self.number.get(from), self.number.get(to)) else {
+            return false;
+        };
+        self.reach[from as usize].binary_search(to).is_ok()
+    }
+}
+
 /// An include in `skip` (`(file, spec)`) is not followed. With `root`, one that names a file from
 /// the root of the corpus (`"table/block.h"`) is.
 // ponytail: only the folds pass `root`: for `visible` and `fn_kind` it could move a call edge.
@@ -238,8 +270,14 @@ fn include_closure(
     results: &[Cow<'_, Result>],
     skip: &HashSet<(&str, &str)>,
     root: bool,
-) -> HashMap<String, Vec<String>> {
-    let files: HashSet<&str> = results.iter().map(|r| r.file.as_str()).collect();
+) -> Closure {
+    let base = |f: &str| f.rsplit('/').next().unwrap_or_default().to_string();
+    let mut number: HashMap<String, u32> = HashMap::new();
+    let mut named: HashMap<String, Vec<(&str, u32)>> = HashMap::new();
+    for (i, r) in (0..).zip(results) {
+        number.insert(r.file.clone(), i);
+        named.entry(base(&r.file)).or_default().push((&r.file, i));
+    }
     let norm = |dir: &str, spec: &str| -> String {
         let mut out: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
         for c in spec.split('/') {
@@ -253,54 +291,57 @@ fn include_closure(
         }
         out.join("/")
     };
-    let mut direct: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut direct: Vec<Vec<u32>> = vec![Vec::new(); results.len()];
     for r in results {
         let dir = r.file.rsplit_once('/').map_or("", |(d, _)| d);
+        let out = &mut direct[number[&r.file] as usize];
         for i in r
             .imps
             .iter()
             .filter(|i| i.rel && !skip.contains(&(r.file.as_str(), i.spec.as_str())))
         {
-            let p = norm(dir, &i.spec);
-            let hit = if files.contains(p.as_str()) {
-                vec![p]
-            } else {
-                let tail = format!("/{}", i.spec.trim_start_matches("../"));
-                files
-                    .iter()
-                    .filter(|f| f.ends_with(&tail) || (root && **f == i.spec))
-                    .map(|f| f.to_string())
-                    .collect()
-            };
-            direct.entry(&r.file).or_default().extend(hit);
-        }
-    }
-    let mut out = HashMap::new();
-    for r in results {
-        let mut seen = vec![r.file.clone()];
-        let mut i = 0;
-        while i < seen.len() {
-            for n in direct.get(seen[i].as_str()).into_iter().flatten() {
-                if !seen.contains(n) {
-                    seen.push(n.clone());
-                }
+            if let Some(&n) = number.get(&norm(dir, &i.spec)) {
+                out.push(n);
+                continue;
             }
-            i += 1;
+            let tail = format!("/{}", i.spec.trim_start_matches("../"));
+            let of_name = named.get(&base(&i.spec)).into_iter().flatten();
+            out.extend(
+                of_name
+                    .filter(|(f, _)| f.ends_with(&tail) || (root && *f == i.spec))
+                    .map(|&(_, n)| n),
+            );
         }
-        out.insert(r.file.clone(), seen);
     }
-    out
+    // The file whose walk saw a file last.
+    let mut seen = vec![u32::MAX; results.len()];
+    let reach = (0..results.len())
+        .map(|from| {
+            let mut all = vec![from as u32];
+            seen[from] = from as u32;
+            let mut i = 0;
+            while i < all.len() {
+                for &n in &direct[all[i] as usize] {
+                    if seen[n as usize] != from as u32 {
+                        seen[n as usize] = from as u32;
+                        all.push(n);
+                    }
+                }
+                i += 1;
+            }
+            all.sort();
+            all.shrink_to_fit();
+            all
+        })
+        .collect();
+    Closure { number, reach }
 }
 
 /// D-150 (upstream dd8a314, #5117): a forward declaration `class N;` of a namespace path folds
 /// into the one definition of that path and name when the definition's file includes the
 /// forward's file (quoted includes, none under a preprocessor conditional). No node folds when
 /// the definition is not alone in the corpus: the declaration then stays a node of its own.
-fn prove_forwards(
-    closure: &HashMap<String, Vec<String>>,
-    fwds: &[Fact],
-    heads: &[Fact],
-) -> Vec<(String, String)> {
+fn prove_forwards(closure: &Closure, fwds: &[Fact], heads: &[Fact]) -> HashMap<String, String> {
     // A class id ignores the namespace: an id seen under two paths is not one class.
     let mut paths: HashMap<&str, &str> = HashMap::new();
     let mut mixed: HashSet<&str> = HashSet::new();
@@ -309,18 +350,20 @@ fn prove_forwards(
             mixed.insert(id);
         }
     }
-    let reach = |from: &str, to: &str| closure.get(from).is_some_and(|f| f.iter().any(|g| g == to));
-    let mut out = Vec::new();
+    let mut defs: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    for &(file, id, path, name, _) in heads {
+        defs.entry((path, name)).or_default().push((file, id));
+    }
+    let mut out = HashMap::new();
     for &(file, id, path, name, _) in fwds {
-        let mut hit = heads.iter().filter(|h| h.2 == path && h.3 == name);
-        let (Some(&(dfile, did, ..)), None) = (hit.next(), hit.next()) else {
+        let Some(&[(dfile, did)]) = defs.get(&(path, name)).map(Vec::as_slice) else {
             continue;
         };
         if mixed.contains(id) || mixed.contains(did) {
             continue;
         }
-        if dfile != file && (reach(dfile, file) || reach(file, dfile)) {
-            out.push((id.to_string(), did.to_string()));
+        if dfile != file && (closure.has(dfile, file) || closure.has(file, dfile)) {
+            out.insert(id.to_string(), did.to_string());
         }
     }
     out
@@ -341,6 +384,7 @@ impl CppTypes {
         // a class definition (`H`), and the `(file, spec)` includes under a conditional (`Z`).
         let (mut fwds, mut heads): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
         let mut cond: HashSet<(&str, &str)> = HashSet::new();
+        x.closure = include_closure(results, &HashSet::new(), false);
         for (file, e) in results
             .iter()
             .flat_map(|r| r.cpp_types.iter().map(move |e| (&r.file, e)))
@@ -427,12 +471,19 @@ impl CppTypes {
                         pre.push_str(part);
                         x.declared.insert(pre.clone());
                         x.namespaces.insert(part.to_string());
-                        x.ns_decl.insert((file.to_string(), part.to_string()));
+                        x.ns_decl
+                            .entry(part.to_string())
+                            .or_default()
+                            .insert(x.closure.number[file]);
                     }
                 }
                 ["T", path, name] => {
                     x.statics
-                        .insert((file.to_string(), anon(path, file), name.to_string()));
+                        .entry(name.to_string())
+                        .or_default()
+                        .entry(anon(path, file))
+                        .or_default()
+                        .insert(x.closure.number[file]);
                 }
                 ["I", path] => {
                     x.inline.insert(anon(path, file));
@@ -446,8 +497,11 @@ impl CppTypes {
                     } else {
                         anon(scope, file)
                     };
-                    x.usings
-                        .push((file.to_string(), scope, name.to_string(), kind.to_string()));
+                    x.usings.entry(file.to_string()).or_default().push((
+                        scope,
+                        name.to_string(),
+                        kind.to_string(),
+                    ));
                 }
                 ["A", alias, target] => {
                     x.namespaces.insert(alias.to_string());
@@ -480,7 +534,6 @@ impl CppTypes {
                 _ => {}
             }
         }
-        x.closure = include_closure(results, &HashSet::new(), false);
         if !x.class_of.is_empty() {
             for n in results.iter().flat_map(|r| &r.nodes) {
                 if let Some(c) = x.class_of.get(&n.id)
@@ -558,11 +611,9 @@ impl CppTypes {
     /// #493: the one method `name` of the nested class a qualified receiver type names
     /// (`Left::Builder`, or `ns::Left::Builder` with a namespace no node stands for).
     pub(crate) fn nested_method(&self, ty: &str, name: &str) -> Option<&str> {
-        let mut classes = self
-            .nested
-            .iter()
-            .filter(|(p, _)| ty == p.as_str() || ty.ends_with(&format!("::{p}")))
-            .flat_map(|(_, ids)| ids);
+        // `ty` and what follows each `::` of it.
+        let tails = std::iter::once(ty).chain(ty.match_indices("::").map(|(i, _)| &ty[i + 2..]));
+        let mut classes = tails.filter_map(|p| self.nested.get(p)).flatten();
         let class = classes.next()?;
         if classes.next().is_some() {
             return None;
@@ -611,7 +662,7 @@ impl CppTypes {
         decls: &[Fact],
         defs: &[MemberDef],
         bodies: &[(&str, &str)],
-        closure: &HashMap<String, Vec<String>>,
+        closure: &Closure,
     ) -> Vec<(String, String, String)> {
         // (class path, member) to the `(file, id, sig)` of its declarations or definitions.
         type Members<'a> = BTreeMap<(String, &'a str), Vec<(&'a str, &'a str, &'a str)>>;
@@ -628,9 +679,11 @@ impl CppTypes {
         }
         // File to the namespaces its file-level `using namespace` lines name.
         let mut using: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (file, scope, ns, kind) in &self.usings {
-            if scope.is_empty() && kind == "d" {
-                using.entry(file).or_default().push(ns);
+        for (file, usings) in &self.usings {
+            for (scope, ns, kind) in usings {
+                if scope.is_empty() && kind == "d" {
+                    using.entry(file).or_default().push(ns);
+                }
             }
         }
         let mut defined: Members = BTreeMap::new();
@@ -691,7 +744,7 @@ impl CppTypes {
                 && !did.is_empty()
                 && dfile != file
                 && classes.get(&key.0) == Some(&1)
-                && closure.get(&file).is_some_and(|f| f.contains(&dfile))
+                && closure.has(&file, &dfile)
             {
                 out.push((id, did, file));
             }
@@ -778,13 +831,12 @@ impl CppTypes {
 
     /// Whether `id` is a class forward declaration that folds into its definition.
     pub(crate) fn is_folded_forward(&self, id: &str) -> bool {
-        self.forwards.iter().any(|(f, _)| f == id)
+        self.forwards.contains_key(id)
     }
 
     /// Whether `from` is `to` or includes it, however far.
     pub(crate) fn reaches(&self, from: &str, to: &str) -> Option<bool> {
-        let all = self.closure.get(from)?;
-        all.iter().any(|g| g == to).then_some(true)
+        self.closure.has(from, to).then_some(true)
     }
 
     /// Whether `name` is a typedef of a tagged struct, union or enum anywhere.
@@ -857,12 +909,12 @@ impl CppTypes {
                 .contains(&(class.to_string(), name.to_string()))
     }
 
-    /// Whether the class `name` is defined in one of `files`.
-    fn class_in(&self, name: &str, files: &[String]) -> bool {
+    /// Whether the class `name` is defined in `file` or one it includes.
+    fn class_in(&self, name: &str, file: &str) -> bool {
         self.classes.get(name).is_some_and(|at| {
             at.iter().any(|a| {
                 a.rsplit_once(':')
-                    .is_some_and(|(f, _)| files.iter().any(|g| g == f))
+                    .is_some_and(|(f, _)| self.closure.has(file, f))
             })
         })
     }
@@ -882,11 +934,8 @@ impl CppTypes {
             };
         };
         let q = self.class_of.get(id).map_or(outer, String::as_str);
-        let files = self.closure.get(file).map_or(&[][..], Vec::as_slice);
-        let cls = self.class_in(q, files);
-        let ns = files
-            .iter()
-            .any(|f| self.ns_decl.contains(&(f.clone(), q.to_string())));
+        let cls = self.class_in(q, file);
+        let ns = (self.ns_decl.get(q)).is_some_and(|fs| self.closure.has_any(file, fs));
         match (cls, ns) {
             (false, true) => FnKind::Free,
             (true, false) => FnKind::Method,
@@ -923,11 +972,9 @@ impl CppTypes {
         // A function declared `static` and defined later without it keeps internal linkage, when
         // the declaration is in the definition's file or a file it includes.
         let mut raw = self.paths.get(cand).cloned().unwrap_or_default();
-        let files = self.closure.get(cand_file).map_or(&[][..], Vec::as_slice);
-        if files.iter().any(|f| {
-            self.statics
-                .contains(&(f.clone(), raw.clone(), callee.to_string()))
-        }) {
+        if (self.statics.get(callee).and_then(|paths| paths.get(&raw)))
+            .is_some_and(|fs| self.closure.has_any(cand_file, fs))
+        {
             if !raw.is_empty() {
                 raw.push_str("::");
             }
@@ -941,10 +988,7 @@ impl CppTypes {
         if pc.len() <= pk.len() && pk[..pc.len()] == pc[..] {
             return true;
         }
-        for (f, scope, written, kind) in &self.usings {
-            if f != file {
-                continue;
-            }
+        for (scope, written, kind) in self.usings.get(file).into_iter().flatten() {
             let base: Vec<String> = if scope.is_empty() {
                 Vec::new()
             } else if scope == &format!("f:{caller}") {

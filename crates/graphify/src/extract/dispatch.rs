@@ -229,6 +229,14 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
         Some(names)
     }
 
+    // The types that own a method of each name, in the order of `types`.
+    let mut owners: HashMap<&str, Vec<&Key>> = HashMap::new();
+    for (t, ms) in types.iter().filter(|(t, _)| !ifaces.contains_key(*t)) {
+        for name in ms.keys() {
+            owners.entry(name).or_default().push(t);
+        }
+    }
+
     let mut found: Vec<(&str, &str, f64)> = Vec::new();
     for (k, methods) in &own {
         let Some(needed) = required(k, &ifaces, &own, &mut Vec::new()).filter(|n| !n.is_empty())
@@ -238,14 +246,16 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
         let local = needed
             .iter()
             .any(|n| !n.starts_with(gostd::unicode::is_upper));
-        let impls: Vec<&Key> = types
+        // An implementer owns the rarest required name too.
+        let rarest = (needed.iter())
+            .map(|n| owners.get(n).map_or(&[][..], Vec::as_slice))
+            .min_by_key(|ts| ts.len())
+            .unwrap_or_default();
+        let impls: Vec<&Key> = rarest
             .iter()
-            .filter(|(t, ms)| {
-                !ifaces.contains_key(*t)
-                    && (!local || t.0 == k.0)
-                    && needed.iter().all(|n| ms.contains_key(n))
-            })
-            .map(|(t, _)| t)
+            .copied()
+            .filter(|t| (!local || t.0 == k.0) && needed.iter().all(|n| types[*t].contains_key(n)))
+            .take(GO_MAX_IMPLEMENTERS + 1)
             .collect();
         if impls.is_empty() || impls.len() > GO_MAX_IMPLEMENTERS {
             continue;
