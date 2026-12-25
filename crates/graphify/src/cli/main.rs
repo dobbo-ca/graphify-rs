@@ -1843,7 +1843,7 @@ struct AskRc {
 /// Upstream `paths.graph_root_for`: an absolute `.graphify_root` marker beside the graph that
 /// names an existing directory, else the graph's directory minus a trailing relative
 /// `GRAPHIFY_OUT` (default `graphify-out`), else the graph's own directory.
-fn graph_root_for(graph_path: &str) -> String {
+pub(super) fn graph_root_for(graph_path: &str) -> String {
     let gdir = dir(graph_path);
     let rec = read_root_marker(&join(&[&gdir, ROOT_FILE_NAME]));
     if is_abs(&rec)

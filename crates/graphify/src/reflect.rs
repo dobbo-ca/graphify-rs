@@ -165,7 +165,7 @@ fn load_docs(dir: &Path) -> Vec<Doc> {
 }
 
 /// Seconds since 1970 of an ISO date or datetime (no zone means UTC).
-fn parse_date(s: &str) -> Option<f64> {
+pub(crate) fn parse_date(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
         let t = s.get(r)?;
         t.bytes()
