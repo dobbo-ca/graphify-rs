@@ -5816,6 +5816,16 @@ impl<'a> Binder<'a, '_> {
                                             && path::base(&path::dir(f)) == spec)
                             });
                         }
+                        // D-364: so does `import a.b` of the one `a/b.py` off the import path (a
+                        // `src/` root).
+                        if tgt.is_empty()
+                            && spec.contains('.')
+                            && resolve_py_module(&r.file, spec, corpus).is_empty()
+                            && let Some(f) = py_module_off_path(spec, corpus)
+                        {
+                            let mut at = HashMap::from([(k2(&r.file, spec), f)]);
+                            tgt = self.py.symbol(&r.file, spec, &c.callee, &mut at);
+                        }
                     } else if let def = self.py.symbol(&r.file, spec, name, &mut py_mod)
                         && !def.is_empty()
                     {
@@ -8678,6 +8688,28 @@ fn py_file_is_module(file: &str, spec: &str) -> bool {
     let m = m.strip_suffix("/__init__").unwrap_or(m);
     let sp = spec.replace('.', "/");
     m == sp || m.ends_with(&format!("/{sp}"))
+}
+
+/// D-364: the one file that is the dotted module `spec` below a directory that is no package. The
+/// packages and `src/` roots of [`Corpus::py_modules`] win over a loose directory.
+fn py_module_off_path(spec: &str, corpus: &Corpus) -> Option<String> {
+    let rel = spec.replace('.', "/");
+    if PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")) {
+        return None;
+    }
+    if let Some(fs) = corpus.py_modules().get(&rel) {
+        return match fs.as_slice() {
+            [(f, _)] => Some(f.clone()),
+            _ => None,
+        };
+    }
+    let file = format!("{rel}.py");
+    let mut fs = corpus.named(&path::base(&file)).iter().filter(|f| {
+        py_file_is_module(f, spec)
+            && !corpus.contains(&format!("{}__init__.py", &f[..f.len() - file.len()]))
+    });
+    let f = fs.next()?;
+    fs.next().is_none().then(|| f.clone())
 }
 
 /// Go `isLocalSource`: a Terraform module source that is a local path.

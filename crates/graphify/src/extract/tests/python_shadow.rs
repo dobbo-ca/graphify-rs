@@ -332,3 +332,56 @@ fn test_dotted_call_without_a_clean_binding_has_no_edge() {
         assert_eq!(dotted(src), [], "{src}");
     }
 }
+
+/// The module lies off the import path of its caller, as `src/pkg` does for `tests/`.
+#[test]
+fn test_dotted_module_of_a_src_layout_is_extracted() {
+    let module = "def f():\n    pass\n\nclass K:\n    pass\n";
+    let top = "import pkg.mod\n\ndef h():\n    pkg.mod.f()\n";
+    let class = "import pkg.mod\n\ndef h():\n    pkg.mod.K()\n";
+    let inner = "def h():\n    import pkg.mod\n    pkg.mod.f()\n";
+    let alias = "import pkg.mod as m\n\ndef h():\n    m.f()\n";
+    for caller in ["tests/c.py", "run.py", "tools/x/run.py"] {
+        for src in [top, class, inner, alias] {
+            // A package under `src/`, a package elsewhere, and a directory with no `__init__.py`.
+            for (root, init) in [("src", true), ("backend", true), ("backend", false)] {
+                let file = format!("{root}/pkg/mod.py");
+                let pkg = format!("{root}/pkg/__init__.py");
+                let mut srcs = vec![(caller, src), (file.as_str(), module)];
+                if init {
+                    srcs.push((&pkg, ""));
+                }
+                let want = [("h()".to_string(), file.clone(), "EXTRACTED".to_string())];
+                assert_eq!(member_calls(&srcs), want, "{caller} {file} {init} {src}");
+            }
+        }
+    }
+    // Two such modules, one of them without `f`, and `app.pkg.mod`, which is no `pkg.mod`.
+    for srcs in [
+        [("a/pkg/mod.py", module), ("b/pkg/mod.py", "")],
+        [("app/__init__.py", ""), ("app/pkg/mod.py", module)],
+    ] {
+        let srcs = [&[("tests/c.py", top)][..], &srcs].concat();
+        assert_eq!(member_calls(&srcs), [], "{srcs:?}");
+    }
+}
+
+/// The work must not grow with the depth or the number of the `global` statements: at the former
+/// cost (2^depth) this test does not end.
+#[test]
+fn test_nested_and_repeated_globals_are_read_once() {
+    let mut nested = String::from("import config\n\n");
+    for i in 0..60 {
+        nested += &format!("{0}def f{i}():\n{0} global config\n", " ".repeat(i));
+    }
+    let read = format!("{nested}{}config.get('x')\n", " ".repeat(60));
+    let srcs = [("app.py", read.as_str()), ("config.py", CONFIG)];
+    let want = ("f59()".into(), "config.py".into(), "EXTRACTED".into());
+    assert_eq!(member_calls(&srcs), [want]);
+    // The innermost def rebinds it.
+    let bound = format!("{read}{}config = 1\n", " ".repeat(60));
+    assert_ne!(
+        member_calls(&[("app.py", &bound), srcs[1]]),
+        member_calls(&srcs)
+    );
+}
