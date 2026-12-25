@@ -589,7 +589,7 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
 /// A COBOL program or copybook.
 pub(crate) fn is_cobol(file: &str) -> bool {
     matches!(
-        to_lower(gostd::path::ext(file)).as_str(),
+        to_lower(crate::langfamily::lang_ext(file)).as_str(),
         ".cbl" | ".cob" | ".cobol" | ".cpy"
     )
 }

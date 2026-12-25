@@ -224,7 +224,7 @@ pub(crate) fn new_cs_index<'a>(
     // #349: namespace and path of a nested type, without arities -> (its id, its path) of each.
     let mut paths: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
     for r in results {
-        let ext = path::ext(&r.file);
+        let ext = crate::langfamily::lang_ext(&r.file);
         x.on = x.on || ext == ".cs";
         if !equal_fold(ext, ".cs") {
             continue;
@@ -556,7 +556,7 @@ impl CsIndex<'_> {
                 .map(|d| d.id.as_str())
                 .collect();
             for r in self.results {
-                if equal_fold(path::ext(&r.file), ".cs") {
+                if equal_fold(crate::langfamily::lang_ext(&r.file), ".cs") {
                     continue;
                 }
                 let mut contained: Option<HashSet<&str>> = None;

@@ -342,7 +342,7 @@ pub(crate) fn extract_robot(rel: &str, src: &[u8]) -> Option<Result> {
     let text = crate::detect::go_lossy(src);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     // Robot reads a resource file without tests or suite settings.
-    let resource = gostd::filepath::ext(rel).eq_ignore_ascii_case(".resource");
+    let resource = crate::langfamily::lang_ext(rel).eq_ignore_ascii_case(".resource");
     let mut o = Out {
         b: Builder::new(rel),
         seen: HashSet::new(),

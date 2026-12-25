@@ -5,7 +5,6 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use gostd::path;
 use gostd::strings::to_lower;
 use gostd::unicode::{is_letter, is_number};
 
@@ -76,7 +75,7 @@ pub(crate) fn salt_file_collisions<'a>(
     // markdown result carries no `file`, so a node's own source file salts it.
     // A `.skill` page too (#791); it is no link target, so `is_markdown` leaves it out.
     let markdown = |n: &&Node| {
-        super::resolve::is_markdown(&n.source_file) || n.source_file.ends_with(".skill")
+        super::resolve::is_markdown(&n.source_file) || langfamily::has_ext(&n.source_file, ".skill")
     };
     // #810: nor may it take a code file node's id (`x.md` and a script `x`; the heading `py` of
     // `x.md` and `x.py`). The code file keeps it. A symbol that meets a heading moved above.
@@ -104,7 +103,7 @@ pub(crate) fn salt_file_collisions<'a>(
     // neither a page nor a heading may take it.
     let concepts: HashSet<&str> = results
         .iter()
-        .filter(|r| gostd::filepath::ext(&r.file).eq_ignore_ascii_case(".dart"))
+        .filter(|r| langfamily::lang_ext(&r.file).eq_ignore_ascii_case(".dart"))
         .flat_map(|r| &r.nodes)
         .filter(|n| n.file_type == "concept")
         .map(|n| n.id.as_str())
@@ -177,7 +176,7 @@ pub(crate) fn salt_file_collisions<'a>(
     // and its edge dangles. A page that meets one moved above. A keyword that alone holds an id
     // moved above when another file's id took it: calls from the other Robot files follow it.
     let robot = |r: &Result| {
-        let ext = gostd::strings::to_lower(gostd::filepath::ext(&r.file));
+        let ext = gostd::strings::to_lower(langfamily::lang_ext(&r.file));
         matches!(ext.as_str(), ".robot" | ".resource")
     };
     // id -> the first result that holds it, and whether another file does
@@ -384,7 +383,7 @@ fn dirs(f: &str) -> impl Iterator<Item = &str> {
 pub(crate) fn cs_projects(files: &[String]) -> HashSet<&str> {
     (files.iter())
         .filter(|f| {
-            let ext = to_lower(path::ext(f));
+            let ext = to_lower(langfamily::lang_ext(f));
             matches!(ext.as_str(), ".csproj" | ".fsproj" | ".vbproj")
         })
         .filter_map(|f| dirs(f).next())
@@ -614,10 +613,11 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
     let recorded = SCAN
         .with(|s| s.borrow_mut().record.take())
         .unwrap_or_default();
-    let go = rel.ends_with(".go");
+    let go = langfamily::has_ext(rel, ".go");
     // Python, Kotlin: the spellings of the nested classes, and of the conditional methods.
     let (mut nested, mut cond) = (HashSet::new(), HashSet::new());
-    if let Some(r) = (first.as_ref()).filter(|_| rel.ends_with(".py") || is_kotlin(rel)) {
+    if let Some(r) = (first.as_ref()).filter(|_| langfamily::has_ext(rel, ".py") || is_kotlin(rel))
+    {
         let ids = |nested: bool| -> HashSet<&str> {
             let defs = r.defs.iter().filter(|d| d.nested == nested);
             defs.map(|d| d.id.as_str()).collect()

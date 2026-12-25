@@ -13,8 +13,10 @@ use gostd::filepath::{DirEntry, Walk, base_bytes, clean_bytes, eval_symlinks, jo
 use gostd::regexp::Regexp;
 
 use super::gitignore::{Ignorer, linked_worktree_main_root, new_ignorer};
+use crate::analyze::UPSTREAM_CODE_EXTS;
 use crate::goerr::path_error;
 use crate::idutil::{make_id, salt_id};
+use crate::langfamily::lang_ext;
 
 /// The bytes of a path (Go holds a path as a byte string).
 pub(super) fn bytes(p: &Path) -> &[u8] {
@@ -464,6 +466,16 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The options of `build` that shape the corpus; `.graphify_build.json` keeps them (#915).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Scope {
+    /// `--exclude`: ignore patterns at the scan root, applied after every ignore file.
+    pub excludes: Vec<String>,
+    /// `--no-gitignore`: git's ignore files (`.gitignore`, `info/exclude`, the global one) are
+    /// not read; `.graphifyignore` is.
+    pub no_gitignore: bool,
+}
+
 /// What Go reads from the process during a walk: `$GRAPHIFY_OUT` (`skipDir`), the working
 /// directory (a relative root, `absPhys`) and `$HOME` (`findVCSRoot`). A test builds one instead
 /// of Go's `t.Setenv` and `t.Chdir`: both are process-global, and `set_var` is `unsafe` in
@@ -481,6 +493,8 @@ pub(super) struct Env {
     /// git's per-user config dir (`$XDG_CONFIG_HOME` if absolute, else `$HOME/.config`), where
     /// the default global excludes file is. `None` in a unit test unless it sets one.
     pub config_home: Option<PathBuf>,
+    /// The `--exclude` and `--no-gitignore` of the build.
+    pub scope: Scope,
     /// Extra environment for the `git` commands of a walk. A unit test shuts out the machine's
     /// own git config here.
     pub git_env: Vec<(&'static str, OsString)>,
@@ -503,6 +517,7 @@ impl Env {
                 .filter(|x| x.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(".config"))),
             home,
+            scope: Scope::default(),
             git_env: Vec::new(),
         };
         if cfg!(test) {
@@ -1045,7 +1060,86 @@ const DOCUMENT_EXTS: &[&str] = &[".md", ".mdx", ".qmd", ".markdown", ".skill"];
 
 /// Whether `name` is a prose document, the only non-code kind the walk collects.
 pub fn is_document(name: &str) -> bool {
-    DOCUMENT_EXTS.contains(&gostd::strings::to_lower(gostd::filepath::ext(name)).as_str())
+    DOCUMENT_EXTS.contains(&gostd::strings::to_lower(lang_ext(name)).as_str())
+}
+
+/// Upstream `LANGUAGE_ALIASES`: the languages `.graphifyrc` can name, each with its extension.
+const LANGUAGES: &[(&str, &str)] = &[
+    ("bash", ".sh"),
+    ("c", ".c"),
+    ("c#", ".cs"),
+    ("c++", ".cpp"),
+    ("commonlisp", ".lisp"),
+    ("cpp", ".cpp"),
+    ("csharp", ".cs"),
+    ("cxx", ".cpp"),
+    ("dart", ".dart"),
+    ("delphi", ".pas"),
+    ("elixir", ".ex"),
+    ("fortran", ".f90"),
+    ("freepascal", ".pas"),
+    ("go", ".go"),
+    ("golang", ".go"),
+    ("groovy", ".groovy"),
+    ("hcl", ".hcl"),
+    ("html", ".html"),
+    ("java", ".java"),
+    ("javascript", ".js"),
+    ("js", ".js"),
+    ("json", ".json"),
+    ("julia", ".jl"),
+    ("kotlin", ".kt"),
+    ("lisp", ".lisp"),
+    ("lua", ".lua"),
+    ("markdown", ".md"),
+    ("objc", ".mm"),
+    ("objective-c", ".mm"),
+    ("objectivec", ".mm"),
+    ("ocaml", ".ml"),
+    ("pascal", ".pas"),
+    ("php", ".php"),
+    ("powershell", ".ps1"),
+    ("python", ".py"),
+    ("r", ".r"),
+    ("ruby", ".rb"),
+    ("rust", ".rs"),
+    ("scala", ".scala"),
+    ("sh", ".sh"),
+    ("shell", ".sh"),
+    ("sql", ".sql"),
+    ("swift", ".swift"),
+    ("systemverilog", ".sv"),
+    ("terraform", ".tf"),
+    ("ts", ".ts"),
+    ("typescript", ".ts"),
+    ("verilog", ".v"),
+    ("yaml", ".yaml"),
+    ("zig", ".zig"),
+];
+
+/// Upstream `parse_language_value`: the extension that the value of a `language.<ext>=` line
+/// names, a language or an extension upstream knows.
+pub(crate) fn parse_language(value: &str) -> Result<&'static str, String> {
+    let low = gostd::strings::to_lower(gostd::strings::trim_space(value));
+    if low.is_empty() {
+        return Err("empty value".to_string());
+    }
+    if low.starts_with('.') {
+        return [SUPPORTED_EXTENSIONS, TEXT_DOC_EXTS, UPSTREAM_CODE_EXTS]
+            .into_iter()
+            .flatten()
+            .find(|e| **e == low)
+            .copied()
+            .ok_or_else(|| format!("unknown extension {value:?}"));
+    }
+    let known = LANGUAGES.iter().find(|(name, _)| *name == low);
+    known.map(|&(_, ext)| ext).ok_or_else(|| {
+        let names: Vec<&str> = LANGUAGES.iter().map(|&(name, _)| name).collect();
+        format!(
+            "unknown language {value:?} (use one of: {}; or an explicit extension such as .php)",
+            names.join(", ")
+        )
+    })
 }
 
 /// The rest of upstream `DOC_EXTENSIONS`: prose no extractor reads. Only `--semantic` uses them
@@ -1226,7 +1320,20 @@ fn rel_bytes<'a>(root: &Path, croot: &[u8], path: &'a Path) -> &'a [u8] {
 /// errors and the files skipped for an unsupported extension. `workers` is Go's GOMAXPROCS (R5);
 /// the walk caps it at 4 (`walkers`, detect.go).
 pub fn collect_files_report(root: &Path, workers: usize) -> Result<WalkReport, Error> {
-    collect_files_report_in(root, workers, &Env::process())
+    collect_files_in_scope(root, workers, &Scope::default())
+}
+
+/// [`collect_files_report`] of a scan with `scope`.
+pub(crate) fn collect_files_in_scope(
+    root: &Path,
+    workers: usize,
+    scope: &Scope,
+) -> Result<WalkReport, Error> {
+    let env = Env {
+        scope: scope.clone(),
+        ..Env::process()
+    };
+    collect_files_report_in(root, workers, &env)
 }
 
 /// `collect_files_report` with the process state in `env` (`collect_files_report` is this with
@@ -1294,7 +1401,8 @@ pub(super) fn collect_files_report_in(
         if slash_rel.starts_with("graphify-out/") && !in_memory_dir(slash_rel) {
             return Walk::Continue; // graph.json and friends are output, not source
         }
-        let ext = gostd::strings::to_lower(gostd::filepath::ext(&go_lossy(name)));
+        let own_ext = gostd::strings::to_lower(gostd::filepath::ext(&go_lossy(name)));
+        let ext = gostd::strings::to_lower(lang_ext(&own_ext));
         if d.file_type.is_symlink()
             && [DOCUMENT_EXTS, TEXT_DOC_EXTS, MEDIA_DOC_EXTS]
                 .iter()
@@ -1320,10 +1428,10 @@ pub(super) fn collect_files_report_in(
                     || MEDIA_DOC_EXTS.contains(&ext.as_str()))
                     && !asset_pdf
                     && !slash_rel.starts_with("graphify-out/");
-                let key = if ext.is_empty() {
+                let key = if own_ext.is_empty() {
                     "(no extension)".to_string()
                 } else {
-                    ext
+                    own_ext
                 };
                 *rep.skipped_exts.entry(key).or_insert(0) += 1;
                 // Upstream order: ignore rules, then sensitive, then classify.
@@ -1645,7 +1753,14 @@ pub fn collect_files(root: &Path) -> Result<Vec<String>, Error> {
 /// `pom.xml`, `package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, `jsconfig.json`) under `root`,
 /// with the skip and ignore rules of `collect_files`.
 pub fn collect_manifests(root: &Path) -> Result<Vec<String>, Error> {
-    let env = &Env::process().physical();
+    collect_manifests_in(root, &Scope::default())
+}
+
+/// [`collect_manifests`] of a scan with `scope`.
+pub(crate) fn collect_manifests_in(root: &Path, scope: &Scope) -> Result<Vec<String>, Error> {
+    let mut env = Env::process().physical();
+    env.scope = scope.clone();
+    let env = &env;
     let root = &walk_root(root, env);
     let mut files = Vec::new();
     let ign = new_ignorer(root, env);

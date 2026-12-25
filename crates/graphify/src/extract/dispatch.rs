@@ -210,7 +210,10 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
     // owner -> method name -> ids; an interface's own methods are the abstract ones.
     let mut own: BTreeMap<Key, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     let mut types: BTreeMap<Key, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
-    for r in results.iter().filter(|r| r.file.ends_with(".go")) {
+    for r in results
+        .iter()
+        .filter(|r| crate::langfamily::has_ext(&r.file, ".go"))
+    {
         let dir = path::dir(&r.file);
         for line in &r.go_ifaces {
             let (name, rest) = line.split_once(' ').unwrap_or((line, ""));

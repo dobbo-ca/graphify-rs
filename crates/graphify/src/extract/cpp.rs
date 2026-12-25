@@ -829,7 +829,7 @@ impl Cpp {
             "__grid_constant__",
             "__launch_bounds__",
         ];
-        match gostd::filepath::ext(&self.b.file)
+        match crate::langfamily::lang_ext(&self.b.file)
             .to_ascii_lowercase()
             .as_str()
         {
@@ -1725,7 +1725,7 @@ impl Cpp {
     fn cpp_using(&mut self, n: Node<'_>, src: &[u8]) {
         // D-203: upstream makes no import of a `using` in a CUDA or Metal file.
         if matches!(
-            gostd::filepath::ext(&self.b.file)
+            crate::langfamily::lang_ext(&self.b.file)
                 .to_ascii_lowercase()
                 .as_str(),
             ".metal" | ".cu" | ".cuh"

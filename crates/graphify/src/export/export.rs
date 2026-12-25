@@ -898,7 +898,7 @@ fn is_renamed_or_external(n: &OldNode, g: &Graph) -> bool {
     if n.id == make_id(&["ext", &n.source_file]) {
         return true;
     }
-    let ext = to_lower(gostd::filepath::ext(&n.source_file));
+    let ext = to_lower(crate::langfamily::lang_ext(&n.source_file));
     if n.id == make_id(&[&n.source_file])
         && (!detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str())
             || detect::is_sensitive(&n.source_file)

@@ -14,7 +14,9 @@ use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join, rel};
 use gostd::strconv::quote;
 use gostd::strings::{fields, trim_space};
 
-use super::main::{cache_stamp, cmd_update, env_force, out_dir_for, update_root};
+use super::main::{
+    activate_languages, cache_stamp, cmd_update, env_force, out_dir_for, read_scope, update_root,
+};
 use super::outfp::sig_of;
 use super::{Error, Out, msg, path_error};
 use crate::cache;
@@ -450,7 +452,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     };
     // Before the first update, so that a document edited during it is flagged.
     let mut docs = HashMap::new();
-    watch_tick(Path::new(&root), &mut docs)?;
+    watch_tick(Path::new(&root), &mut docs, stderr)?;
     match cmd_update(&first, stdout, stderr) {
         // A refused write, already reported: keep watching.
         Err(Error::Exit(1)) => {}
@@ -462,7 +464,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     // an update runs; sleeping after each pass is the same poll.
     loop {
         std::thread::sleep(Duration::from_secs(1));
-        let non_code = match watch_tick(Path::new(&root), &mut docs) {
+        let non_code = match watch_tick(Path::new(&root), &mut docs, stderr) {
             Ok(Some(non_code)) => non_code,
             Ok(None) => continue,
             Err(e) => {
@@ -993,11 +995,13 @@ fn merge_driver_status(root: &Path) -> String {
 fn watch_tick(
     root: &Path,
     docs: &mut HashMap<String, Option<String>>,
+    stderr: Out<'_>,
 ) -> Result<Option<bool>, Error> {
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let rep = detect::collect_files_report(root, workers).map_err(msg)?;
-    let files = &rep.files;
     let out = out_dir_for(&s(root));
+    activate_languages(&s(root), stderr)?;
+    let rep = detect::collect_files_in_scope(root, workers, &read_scope(&out)).map_err(msg)?;
+    let files = &rep.files;
     let prev = cache::load(
         Path::new(&join(&[&out, cache::FILE_NAME])),
         &cache_stamp(),

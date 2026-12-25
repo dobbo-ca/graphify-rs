@@ -52,7 +52,7 @@ use super::rust::{
     RS_USED_RECV, rs_root_path, rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
-use crate::langfamily;
+use crate::langfamily::{self, declared, has_ext, lang_ext};
 use crate::model::{
     Confidence, Edge, Extraction, Loc, MEMBER_VALUE, Node, PY_VALUE, Relation, Text, context_of,
     file_of, rel,
@@ -95,7 +95,7 @@ impl Corpus {
         self.py_modules.get_or_init(|| {
             let mut idx: HashMap<String, Vec<(String, bool)>> = HashMap::new();
             for f in &self.files {
-                let Some(stem) = f.strip_suffix(".py") else {
+                let Some(stem) = py_stem(f) else {
                     continue;
                 };
                 let comps: Vec<&str> = stem.split('/').collect();
@@ -103,9 +103,7 @@ impl Corpus {
                 // Contiguous ancestor dirs carrying an `__init__.py`.
                 let mut run = 0;
                 while run + 1 < n
-                    && self
-                        .files
-                        .contains(&format!("{}/__init__.py", comps[..n - 1 - run].join("/")))
+                    && self.is_py_package(&format!("{}/", comps[..n - 1 - run].join("/")))
                 {
                     run += 1;
                 }
@@ -126,6 +124,30 @@ impl Corpus {
         })
     }
 
+    /// Whether the directory `dir` (ending in `/`, or "") holds an `__init__` file of Python.
+    fn is_py_package(&self, dir: &str) -> bool {
+        let is = |ext: &str| {
+            let f = format!("{dir}__init__{ext}");
+            self.files.contains(&f) && has_ext(&f, ".py")
+        };
+        is(".py") || declared(&[".py"]).iter().any(|e| is(e))
+    }
+
+    /// The Python package `stem` or module `stem`: the package first, the `.py` files before
+    /// those of an extension that `.graphifyrc` declares (upstream
+    /// `_probe_python_module_candidate`).
+    fn py_file(&self, stem: &str) -> Option<String> {
+        let probe = |ext: &str| {
+            [
+                path::join(&[stem, &format!("__init__{ext}")]),
+                format!("{stem}{ext}"),
+            ]
+            .into_iter()
+            .find(|f| self.files.contains(f) && has_ext(f, ".py"))
+        };
+        probe(".py").or_else(|| declared(&[".py"]).iter().find_map(|e| probe(e)))
+    }
+
     /// The files by base name, a markdown file also by the name without its extension. Built on
     /// the first wikilink that names no path.
     fn named(&self, name: &str) -> &[String] {
@@ -142,6 +164,18 @@ impl Corpus {
             idx
         });
         named.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// The Python files named `stem` in any directory.
+    fn py_named(&self, stem: &str) -> impl Iterator<Item = &String> + use<'_> {
+        let mut exts = declared(&[".py"]);
+        exts.insert(0, ".py".to_string());
+        exts.into_iter()
+            .map(|e| format!("{stem}{e}"))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flat_map(|name| self.named(&name))
+            .filter(|f| has_ext(f, ".py"))
     }
 
     /// Whether a file lies in `dir`, however deep. The set is built on the first question.
@@ -165,7 +199,7 @@ impl Corpus {
         self.headers.get_or_init(|| {
             let mut idx: HashMap<String, Vec<String>> = HashMap::new();
             for f in &self.files {
-                if is_c_header(&to_lower(path::ext(f))) {
+                if is_c_header(&to_lower(lang_ext(f))) {
                     idx.entry(to_lower(&path::base(f)))
                         .or_default()
                         .push(f.clone());
@@ -511,7 +545,7 @@ fn resolve_all(
         return resolve_all(&fixed, files, workers);
     }
     // D-480: a `.css` file that gave no node is no import target.
-    let is_css = |f: &str| gostd::strings::to_lower(f).ends_with(".css");
+    let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
         .iter()
         .filter(|r| is_css(&r.file))
@@ -578,7 +612,7 @@ fn resolve_all(
     let outside = rs_crates.outside_methods(&corpus);
     if !outside.is_empty() {
         let mut types: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
-        for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+        for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
             for d in r.defs.iter().filter(|d| text(&owner, &d.id).is_empty()) {
                 types
                     .entry((r.file.as_str(), d.name.as_str()))
@@ -655,13 +689,13 @@ fn resolve_all(
                 }
                 // D-242: nor does one reach the members of a Java anonymous class; D-394: nor a
                 // nested Kotlin type or its members.
-                if d.no_rival() || d.nested && d.file.ends_with(".java") {
+                if d.no_rival() || d.nested && has_ext(&d.file, ".java") {
                     id_file.insert(d.id, d.file);
                     nested.insert(d.id);
                     if d.is_abstract {
                         py_stubs.insert(d.id);
                     }
-                    if d.file.ends_with(".py") {
+                    if has_ext(&d.file, ".py") {
                         let v = inner.entry(d.name).or_default();
                         if !contains(v, &d.id) {
                             v.push(d.id);
@@ -676,7 +710,7 @@ fn resolve_all(
                     global.entry(d.name).or_default().push(d.id);
                 }
                 id_file.insert(d.id, d.file);
-                if d.is_abstract && !d.owner.is_empty() && d.file.ends_with(".go") {
+                if d.is_abstract && !d.owner.is_empty() && has_ext(&d.file, ".go") {
                     abs_go.insert(d.id, d.owner);
                 }
                 if d.value {
@@ -703,7 +737,7 @@ fn resolve_all(
     let mut java_types = NamesIn::new();
     {
         let anon = anon_ids(results);
-        for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+        for r in results.iter().filter(|r| has_ext(&r.file, ".java")) {
             let label: HashMap<&str, &str> = (r.nodes.iter())
                 .map(|n| (n.id.as_str(), n.label.as_str()))
                 .collect();
@@ -729,7 +763,7 @@ fn resolve_all(
     }
 
     // D-235: a method declared in the class body and again under an `if` of it is an ordinary one.
-    for r in results.iter().filter(|r| r.file.ends_with(".py")) {
+    for r in results.iter().filter(|r| has_ext(&r.file, ".py")) {
         for d in &r.defs {
             if !d.nested {
                 nested.remove(d.id.as_str());
@@ -758,7 +792,7 @@ fn resolve_all(
     let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
     let mut go_imp: HashMap<String, Vec<String>> = HashMap::new();
     for f in files {
-        if go_mods.is_empty() || !f.ends_with(".go") {
+        if go_mods.is_empty() || !has_ext(f, ".go") {
             continue;
         }
         let pkg = path::dir(f);
@@ -791,7 +825,7 @@ fn resolve_all(
     {
         // D-195: the types by simple name with their file and line, for a Groovy import.
         let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::new();
-        let groovy = |f: &str| matches!(path::ext(f), ".groovy" | ".gradle");
+        let groovy = |f: &str| matches!(lang_ext(f), ".groovy" | ".gradle");
         for r in results
             .iter()
             .filter(|r| is_jvm(&r.file) || groovy(&r.file))
@@ -911,7 +945,7 @@ fn resolve_all(
                     });
                 };
                 edge(id.clone());
-                if tf.ends_with(".java") && files.insert(tf) {
+                if has_ext(tf, ".java") && files.insert(tf) {
                     edge(fids.of(tf));
                 }
             }
@@ -934,13 +968,13 @@ fn resolve_all(
         for im in &r.imps {
             let t = import_targets(im, &corpus, &go_pkgs, &go_mods, &mut go_targets);
             // Only the Go import edge reaches test files (D-175); the call evidence does not.
-            let mut te = if im.file.ends_with(".go") {
+            let mut te = if has_ext(&im.file, ".go") {
                 import_targets(im, &corpus, &go_imp, &go_mods, &mut go_targets_imp)
             } else {
                 t.clone()
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
-            if im.file.ends_with(".go") && im.binds == ["."] {
+            if has_ext(&im.file, ".go") && im.binds == ["."] {
                 go_dots
                     .entry(r.file.as_str())
                     .or_default()
@@ -1009,7 +1043,7 @@ fn resolve_all(
                 in_body.insert(k2(&r.file, &a.local));
             }
         }
-        if r.file.ends_with(".py") {
+        if has_ext(&r.file, ".py") {
             py_imps.insert(&r.file, &r.imps);
             let not_fn = r.nodes.iter().filter(|n| !n.label.ends_with(')'));
             classes.extend(not_fn.map(|n| n.id.as_str()));
@@ -1034,7 +1068,7 @@ fn resolve_all(
     // object, whichever file has the import.
     if !py_objects.is_empty() {
         let loaded: HashSet<String> = (results.iter())
-            .filter(|r| r.file.ends_with(".py"))
+            .filter(|r| has_ext(&r.file, ".py"))
             .flat_map(|r| {
                 let inner = r.import_aliases.iter().filter(|a| a.in_func);
                 (r.imps.iter().map(|i| &i.spec))
@@ -1044,8 +1078,8 @@ fn resolve_all(
             .collect();
         py_objects.retain(|[file, name]| {
             let sub = path::join(&[&path::dir(file), name]);
-            let (module, inside) = (format!("{sub}.py"), format!("{sub}/"));
-            !(loaded.iter()).any(|m| *m == module || m.starts_with(&inside))
+            let inside = format!("{sub}/");
+            !(loaded.iter()).any(|m| py_stem(m) == Some(&sub) || m.starts_with(&inside))
         });
     }
     let py = Py {
@@ -1150,7 +1184,7 @@ fn resolve_all(
     // D-197: the module nodes a Rust file's `use` declarations make (`use libc::c_int` is `c_int`).
     let rs_use_ids: HashMap<&str, HashSet<String>> = results
         .iter()
-        .filter(|r| r.file.ends_with(".rs"))
+        .filter(|r| has_ext(&r.file, ".rs"))
         .map(|r| {
             let ids = r
                 .imps
@@ -1231,7 +1265,7 @@ fn resolve_all(
         let near = ImportedSet::new(&imp_targets);
         // The type or method around each Java one; one nested in a type has no def.
         let java_owner: HashMap<Text, Text> = (results.iter())
-            .filter(|r| r.file.ends_with(".java"))
+            .filter(|r| has_ext(&r.file, ".java"))
             .flat_map(|r| &r.edges)
             .filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
             .map(|e| (e.target, e.source))
@@ -1350,7 +1384,7 @@ fn resolve_all(
     let base_names: HashSet<&str> = results
         .iter()
         .flat_map(|r| &r.type_refs)
-        .filter(|t| !(t.file.ends_with(".py") && nested.contains(t.from_id.as_str())))
+        .filter(|t| !(has_ext(&t.file, ".py") && nested.contains(t.from_id.as_str())))
         .filter(|t| matches!(t.relation.as_str(), "inherits" | "implements" | "extends"))
         .map(|t| t.name.as_str())
         .collect();
@@ -1396,7 +1430,7 @@ fn resolve_all(
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::new();
-        if r.file.ends_with(".go") {
+        if has_ext(&r.file, ".go") {
             for d in r.defs.iter().filter(|d| !d.owner.is_empty()) {
                 if let Some(&at) = npos.get(d.id.as_str()) {
                     let e = go_recv.entry(&d.owner).or_insert(at);
@@ -1405,7 +1439,7 @@ fn resolve_all(
             }
         }
         // D-162: what the Java references written with a qualifier name.
-        let written = (r.file.ends_with(".java")
+        let written = (has_ext(&r.file, ".java")
             && (r.java_ovl.iter().any(|s| s.starts_with("q "))
                 || r.type_refs
                     .iter()
@@ -1430,7 +1464,7 @@ fn resolve_all(
                 continue;
             }
             // D-248: the one imported class or constant of another file; never a stub.
-            if t.relation == "uses" && t.file.ends_with(".py") {
+            if t.relation == "uses" && has_ext(&t.file, ".py") {
                 let mut hits: Vec<String> = (t.qual.split(' '))
                     .filter_map(|from| from.split_once(':'))
                     .filter(|(_, name)| !name.starts_with('_'))
@@ -1458,7 +1492,7 @@ fn resolve_all(
             // D-237: a Go embedded type is a type position too, and so is a PHP `new Foo` (#869).
             let is_ref = matches!(t.relation.as_str(), "references" | "embeds" | "calls");
             let name = t.name;
-            let ext = to_lower(path::ext(&t.file));
+            let ext = to_lower(lang_ext(&t.file));
             let qual_files = ext == ".java" || ext == ".php";
             let php_new = t.relation == "calls";
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
@@ -1530,7 +1564,7 @@ fn resolve_all(
                     })
                 })
                 .unwrap_or_default();
-            let go_qual = !t.qual.is_empty() && t.file.ends_with(".go");
+            let go_qual = !t.qual.is_empty() && has_ext(&t.file, ".go");
             // graphify-rs-0gc.79: a `std::`-qualified C++ type is the standard library's.
             let std_ref = t.qual == "std" && c_fam;
             // Upstream `ensure_named_node` hands back the referrer's own id when the name's id in
@@ -1579,7 +1613,7 @@ fn resolve_all(
             } else {
                 None
             };
-            let py_type = if t.file.ends_with(".py") {
+            let py_type = if has_ext(&t.file, ".py") {
                 py.type_path(r, t, nested.contains(t.from_id.as_str()))
             } else {
                 None
@@ -1658,7 +1692,7 @@ fn resolve_all(
                 // D-199: a Go type declared further down its own file is no node yet, so the
                 // reference is a stub unless the corpus holds one such type.
                 go_ahead = is_ref
-                    && t.file.ends_with(".go")
+                    && has_ext(&t.file, ".go")
                     && c.len() == 1
                     && matches!((npos.get(c[0].as_str()), npos.get(t.from_id.as_str())),
                         (Some(d), Some(f)) if d > f);
@@ -1708,7 +1742,7 @@ fn resolve_all(
                             });
                         }
                         stub_only = a.imported != name;
-                        if tgt.is_empty() && t.file.ends_with(".py") {
+                        if tgt.is_empty() && has_ext(&t.file, ".py") {
                             // D-366: an imported type alias is no class of that name; else what
                             // the module's own imports make of it (#391).
                             let module = resolve_py_module(&t.file, &a.spec, &corpus);
@@ -1734,7 +1768,7 @@ fn resolve_all(
             // graphify-rs-02k (B05): a name with no use root defaults to the crate of its file.
             if tgt.is_empty()
                 && !stub_only
-                && t.file.ends_with(".rs")
+                && has_ext(&t.file, ".rs")
                 && rs_crates.known()
                 && (!t.qual.is_empty() || !rs_crates.of(&t.file).is_empty())
             {
@@ -1790,7 +1824,7 @@ fn resolve_all(
                             || cpp.is_folded_forward(&n.id)
                             || rust_only.contains(n.id.as_str())
                             || nested.contains(n.id.as_str())
-                                && (n.source_file.ends_with(".py") || is_kotlin(&n.source_file))
+                                && (has_ext(&n.source_file, ".py") || is_kotlin(&n.source_file))
                             || java_anon.contains(n.id.as_str())
                         {
                             continue;
@@ -1857,7 +1891,7 @@ fn resolve_all(
                 // `_rewire_unique_stub_nodes`); a sibling file of the package is no tie-break,
                 // unless the file has a method on the type, which gives it a node of its own
                 // (upstream `ensure_named_node`): then the one of its directory is it.
-                tgt = if is_ref && t.file.ends_with(".go") {
+                tgt = if is_ref && has_ext(&t.file, ".go") {
                     let dir = path::dir(&t.file);
                     let from_at = npos.get(t.from_id.as_str());
                     if all.len() > 1
@@ -1873,7 +1907,7 @@ fn resolve_all(
                     disambiguate(&all, &t.file, &id_file, &imported)
                 };
                 // D-366: an import names the module: its directory is no evidence for another.
-                if t.file.ends_with(".py")
+                if has_ext(&t.file, ".py")
                     && t.qual.is_empty()
                     && !t.scoped
                     && all.len() > 1
@@ -1897,13 +1931,13 @@ fn resolve_all(
                 if !tgt.is_empty()
                     && is_ref
                     && !t.deco
-                    && t.file.ends_with(".py")
+                    && has_ext(&t.file, ".py")
                     && py.outside(r, t, &alias)
                 {
                     tgt.clear();
                 }
                 // D-393: several declarations of one C# type.
-                if tgt.is_empty() && all.len() > 1 && t.file.ends_with(".cs") {
+                if tgt.is_empty() && all.len() > 1 && has_ext(&t.file, ".cs") {
                     let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                     let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                     tgt = cs_first_decl(&all, t, scopes, decls, &id_file);
@@ -1911,7 +1945,7 @@ fn resolve_all(
             }
             // #674: the name as written is another type's.
             let mut cs_other = false;
-            if !tgt.is_empty() && tgt != t.from_id && t.file.ends_with(".cs") {
+            if !tgt.is_empty() && tgt != t.from_id && has_ext(&t.file, ".cs") {
                 let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                 let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                 cs_other = cs_names_other(&tgt, t, scopes, decls, &id_file);
@@ -1921,7 +1955,7 @@ fn resolve_all(
             }
             // D-235: no function is a base, so the name is one of outside the corpus.
             if t.relation == "inherits"
-                && t.file.ends_with(".py")
+                && has_ext(&t.file, ".py")
                 && nested.contains(t.from_id.as_str())
                 && !classes.contains(tgt.as_str())
             {
@@ -2013,7 +2047,7 @@ fn resolve_all(
                     }
                     tgt = salt_id(&tgt, &t.file);
                 }
-                if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
+                if t.bare && matches!(lang_ext(&t.file), ".groovy" | ".gradle") {
                     out.groovy_stubs.insert(tgt.clone());
                 }
                 let id = make_id(&[&label]);
@@ -2056,7 +2090,7 @@ fn resolve_all(
                 // D-394: a nested Kotlin type has the default methods of its interfaces.
                 if t.relation == "inherits" || kt_base {
                     // D-392: no C# name lookup from here finds that type.
-                    if t.file.ends_with(".cs") {
+                    if has_ext(&t.file, ".cs") {
                         let decls = cs_decls.get_or_init(|| cs_decls_of(results));
                         let scopes = cs_scopes.get_or_init(|| CsScopes::new(r));
                         if !cs_sure_base(&tgt, ids(&global, &name), t, scopes, &decls.kinds) {
@@ -2077,12 +2111,12 @@ fn resolve_all(
             // graphify-rs-02k (B05): a Rust name bound with no `use` of this crate or of a corpus
             // package behind it is a guess.
             let by_name = bound
-                && t.file.ends_with(".rs")
+                && has_ext(&t.file, ".rs")
                 && text(&id_file, &tgt) != t.file
                 && (t.qual.is_empty() || rs_crates.reach(&t.file, &t.qual, &corpus).is_empty());
             // D-361 (#377): a Python base the source names, by scope or import, is EXTRACTED, and
             // so is a stub, as upstream. A base bound by name alone stays a guess.
-            let py_inh = t.relation == "inherits" && t.file.ends_with(".py");
+            let py_inh = t.relation == "inherits" && has_ext(&t.file, ".py");
             let py_sure = py_inh
                 && bound
                 && py.classes.contains(tgt.as_str())
@@ -2113,7 +2147,7 @@ fn resolve_all(
             } else {
                 Confidence::INFERRED
             };
-            if t.bare && matches!(path::ext(&t.file), ".groovy" | ".gradle") {
+            if t.bare && matches!(lang_ext(&t.file), ".groovy" | ".gradle") {
                 out.groovy_ref
                     .entry(k2(&t.file, &t.name))
                     .or_insert_with(|| tgt.clone());
@@ -2174,7 +2208,7 @@ fn resolve_all(
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
     if (results.iter()).any(|r| is_kotlin(&r.file) && r.defs.iter().any(|d| d.nested)) {
         let bases = &kt_bases.get_or_init(kt_bases_of).0;
-        for r in results.iter().filter(|r| r.file.ends_with(".java")) {
+        for r in results.iter().filter(|r| has_ext(&r.file, ".java")) {
             for t in r.type_refs.iter().filter(|t| t.relation == "inherits") {
                 if let Some(b) = bases.get(t.from_id.as_str()) {
                     kt_supers.to_mut().insert(t.from_id.to_string(), b.clone());
@@ -2232,7 +2266,7 @@ fn resolve_all(
     // #466: the Julia methods that extend `Base` (`Base.length(x::Mine) = 1`).
     let jl_base: HashSet<&str> = results
         .iter()
-        .filter(|r| r.file.ends_with(".jl"))
+        .filter(|r| has_ext(&r.file, ".jl"))
         .flat_map(|r| r.nodes.iter().map(move |n| (r, n)))
         // `Base.length(..)`, or `length(..)` after `import Base: length`.
         .filter(|(r, n)| {
@@ -2251,11 +2285,11 @@ fn resolve_all(
             let mut reexported: HashSet<String> = HashSet::new();
             for a in &r.import_aliases {
                 // D-363 (#390): what a package's `__init__.py` imports, it re-exports.
-                if path::base(&r.file) == "__init__.py" && !a.in_func {
+                if is_py_init(&r.file) && !a.in_func {
                     let f = resolve_py_module(&r.file, &a.spec, &corpus);
                     let stem = a.spec.strip_suffix('.').unwrap_or(&a.spec);
                     // `from . import sub` names a module, not a symbol the package passes on.
-                    let submodule = path::base(&f) == "__init__.py"
+                    let submodule = is_py_init(&f)
                         && !resolve_py_module(&r.file, &format!("{stem}.{}", a.imported), &corpus)
                             .is_empty();
                     if !f.is_empty() && f != r.file && !submodule && reexported.insert(f.clone()) {
@@ -2315,7 +2349,7 @@ fn resolve_all(
     // graphify-rs-0gc.5: a Rust `use` of a name that the file of its module declares: file ->
     // declaration, as upstream. A name declared twice there stays unresolved.
     let mut rs_syms: Vec<Edge> = Vec::new();
-    for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+    for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
         let mut seen: HashSet<String> = HashSet::new();
         for im in &r.imps {
             let spec = rs_spec(&r.file, &im.spec, &corpus);
@@ -2422,7 +2456,7 @@ fn resolve_all(
     let rs_not_fn: HashSet<String> = results
         .iter()
         // D-152: Python too, for a class listed as a value; D-394: Kotlin, for `Obj.m()`.
-        .filter(|r| r.file.ends_with(".rs") || r.file.ends_with(".py") || is_kotlin(&r.file))
+        .filter(|r| has_ext(&r.file, ".rs") || has_ext(&r.file, ".py") || is_kotlin(&r.file))
         .flat_map(|r| &r.defs)
         .filter(|d| node(&d.id) == Some(false))
         .map(|d| d.id.to_string())
@@ -2441,13 +2475,13 @@ fn resolve_all(
     let mut returns: HashMap<&str, &str> = HashMap::new();
     for d in results.iter().flat_map(|r| &r.defs) {
         match returns.entry(&d.id) {
-            std::collections::hash_map::Entry::Occupied(mut e) if d.file.ends_with(".rs") => {
+            std::collections::hash_map::Entry::Occupied(mut e) if has_ext(&d.file, ".rs") => {
                 if **e.get() != *d.returns {
                     e.insert("");
                 }
             }
             // An unknown type first is a different one too.
-            e if d.file.ends_with(".rs") => {
+            e if has_ext(&d.file, ".rs") => {
                 e.insert_entry(&d.returns);
             }
             e if !d.returns.is_empty() => {
@@ -2586,7 +2620,7 @@ fn resolve_all(
     // nodes, resolution.py); a type of no corpus file gets a node here, as upstream mints one
     // (go.py:699-700).
     let mut go_types: HashMap<String, &str> = HashMap::new();
-    for r in results.iter().filter(|r| r.file.ends_with(".go")) {
+    for r in results.iter().filter(|r| has_ext(&r.file, ".go")) {
         let label: HashMap<&str, &str> = r
             .nodes
             .iter()
@@ -2606,10 +2640,10 @@ fn resolve_all(
     for r in results {
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
-        if r.file.ends_with(".cs") {
+        if has_ext(&r.file, ".cs") {
             ns.retain(|n| !n.id.starts_with("csharp_namespace_") || cs_ns.insert(n.id.to_string()));
         }
-        if r.file.ends_with(".go") {
+        if has_ext(&r.file, ".go") {
             let have: HashMap<&str, &str> = r
                 .nodes
                 .iter()
@@ -2695,7 +2729,7 @@ fn resolve_all(
         // method id -> type id, and whether the edge is a C/C++ `method` (#311, D-167): not for a
         // constructor or destructor, which upstream makes no node of
         let mut in_sibling: HashMap<&str, (&str, bool)> = HashMap::new();
-        let ext = to_lower(path::ext(&r.file));
+        let ext = to_lower(lang_ext(&r.file));
         let c_fam = is_c_source(&ext) || is_c_header(&ext);
         for d in &r.defs {
             let o = text(&owner, &d.id);
@@ -2783,7 +2817,7 @@ fn resolve_all(
     // contains them, and a local module source that names one is a `module_source` edge to it,
     // as upstream `resolve_terraform_modules`. A non-local source is a concept node.
     let mut tf_dirs: BTreeMap<String, Vec<&str>> = BTreeMap::new();
-    for f in files.iter().filter(|f| f.ends_with(".tf")) {
+    for f in files.iter().filter(|f| has_ext(f, ".tf")) {
         tf_dirs.entry(path::dir(f)).or_default().push(f);
     }
     // Directories whose names fold to one id (`a-b`, `a_b`) each take a salted anchor id.
@@ -2957,7 +2991,7 @@ fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
         .filter(|n| !n.label.ends_with(')'))
         .map(|n| n.id.as_str())
         .collect();
-    let rust = |e: &Edge| e.source_file.as_str().ends_with(".rs");
+    let rust = |e: &Edge| has_ext(e.source_file.as_str(), ".rs");
     let extracted: HashSet<(Text, Text)> = (edges.iter().flatten())
         .filter(|e| {
             e.relation == Relation::REFERENCES && e.confidence == Confidence::EXTRACTED && rust(e)
@@ -3075,7 +3109,7 @@ fn import_edges<'r>(
             file_has = Some(fh);
         }
         let c_fam = {
-            let ext = to_lower(path::ext(&r.file));
+            let ext = to_lower(lang_ext(&r.file));
             is_c_source(&ext) || is_c_header(&ext)
         };
         // D-201: the specifiers a file's rescued `import()` calls name.
@@ -3193,9 +3227,8 @@ fn import_edges<'r>(
                 if dyn_seen.contains(&(im.file_id.clone(), tid.clone(), Relation::IMPORTS_FROM)) {
                     continue;
                 }
-                let submodule = im.from_import && im.file.ends_with(".py") && {
-                    let m = (target.strip_suffix("/__init__.py"))
-                        .or_else(|| target.strip_suffix(".py"));
+                let submodule = im.from_import && has_ext(&im.file, ".py") && {
+                    let m = py_stem(target).map(|m| m.strip_suffix("/__init__").unwrap_or(m));
                     m.is_some_and(|m| im.names.iter().any(|n| path::base(m) == *n))
                         && *target != resolve_py_module(&im.file, &im.spec, corpus)
                 };
@@ -3220,7 +3253,7 @@ fn import_edges<'r>(
                         tgt: tid,
                         // D-134: a resolved C include is `imports`, as upstream; so is a Lua
                         // `require` (#788).
-                        rel: if c_fam || matches!(path::ext(&im.file), ".lua" | ".luau" | ".toc") {
+                        rel: if c_fam || matches!(lang_ext(&im.file), ".lua" | ".luau" | ".toc") {
                             Relation::IMPORTS
                         } else {
                             Relation::default()
@@ -3277,7 +3310,7 @@ fn import_edges<'r>(
             // D-175: a Go import outside the corpus is the sink `go_pkg_<path>`, labelled by its
             // id and reached by `imports_from` (upstream go.py:854-868); Go made a concept node
             // labelled with the path and the relation `imports`.
-            let go_ext = im.file.ends_with(".go");
+            let go_ext = has_ext(&im.file, ".go");
             let dep = if go_ext {
                 make_id(&["go", "pkg", &im.spec])
             } else {
@@ -3290,7 +3323,7 @@ fn import_edges<'r>(
             // D-107: an absolute bash `source /x.sh` stays external, but its node id must not be
             // the id of the in-root file of the same relative path.
             if im.spec.starts_with('/')
-                && matches!(path::ext(&im.file), ".sh" | ".bash")
+                && matches!(lang_ext(&im.file), ".sh" | ".bash")
                 && file_ids.contains(&dep)
             {
                 continue;
@@ -3339,7 +3372,7 @@ fn import_edges<'r>(
 /// (`extract.py:2855-2955`) and keeps the rule it had.
 fn plain_js(file: &str) -> bool {
     matches!(
-        to_lower(path::ext(file)).as_str(),
+        to_lower(lang_ext(file)).as_str(),
         ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts"
     ) || file.ends_with(".js.liquid")
 }
@@ -3389,7 +3422,7 @@ fn upstream_imports(
             vec![(id, relation)]
         }
     };
-    let ext = to_lower(path::ext(&im.file));
+    let ext = to_lower(lang_ext(&im.file));
     // An extractor that read the modules itself (Rust `use`, C# `using`, Lua `require`).
     let named = |relation: Relation| {
         let mut out = Vec::new();
@@ -3495,11 +3528,11 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
             base = path::dir(&base);
         }
         for b in bases {
-            if !b.is_empty() && corpus.contains(&format!("{b}__init__.py")) {
+            if !b.is_empty() && corpus.is_py_package(&b) {
                 continue;
             }
             let dir = format!("{b}{dir}");
-            if !corpus.contains(&format!("{dir}/__init__.py")) && corpus.has_dir(&dir) {
+            if !corpus.is_py_package(&format!("{dir}/")) && corpus.has_dir(&dir) {
                 return Vec::new();
             }
         }
@@ -3903,7 +3936,7 @@ impl RsCrates {
                 me.dep_dirs.insert(key, dir.to_string());
             }
         }
-        for r in results.iter().filter(|r| r.file.ends_with(".rs")) {
+        for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
             for d in r.defs.iter().filter(|d| !d.mods.is_empty()) {
                 me.mods.insert(d.id.to_string(), d.mods.to_string());
             }
@@ -5871,7 +5904,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// that name whose method `tgt` is: `Logger.getLogger()` with `import java.util.logging.Logger`.
     fn java_outside(&self, r: &Result, recv: &str, tgt: &str) -> bool {
         let ty = text(self.owner, tgt);
-        if recv.is_empty() || ty.is_empty() || !r.file.ends_with(".java") {
+        if recv.is_empty() || ty.is_empty() || !has_ext(&r.file, ".java") {
             return false;
         }
         let wild = |spec: &str| {
@@ -6493,7 +6526,7 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut go_seen: HashMap<String, String> = HashMap::new();
         for r in results {
             let rf = file_of(&r.file);
-            let java = r.file.ends_with(".java");
+            let java = has_ext(&r.file, ".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
             let js_bound: OnceCell<HashMap<String, String>> = OnceCell::new();
             // The crate roots that lead to the file; the same for each call in it (#371).
@@ -6566,7 +6599,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             // #867: the calls of a Go file with a method value: a call of a method comes before its
             // value (upstream `test_a_direct_call_takes_priority_over_a_method_value`).
             let has_values =
-                r.file.ends_with(".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
+                has_ext(&r.file, ".go") && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
             let mut called: HashSet<(Text, Text)> = HashSet::new();
             // The pairs of the calls of a Kotlin file.
             let mut kt_called: HashSet<Key2> = HashSet::new();
@@ -6855,7 +6888,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     is_self = false;
                 }
                 let lr = lang_recv(&c.recv);
-                if !lr.is_empty() && path::ext(&r.file) != lr {
+                if !lr.is_empty() && lang_ext(&r.file) != lr {
                     is_self = false;
                 }
                 // A Python import names the module of the receiver, or the module and name of
@@ -6884,7 +6917,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                             tgt = unique(ids(self.global, &c.callee), |id| {
                                 let f = text(id_file, id);
                                 text(owner, id).is_empty()
-                                    && path::ext(f) == ".py"
+                                    && lang_ext(f) == ".py"
                                     && (stem_name(f) == spec
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == spec)
@@ -7026,7 +7059,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // the corpus is, is no class of the corpus.
                 if tgt.is_empty()
                     && !typed.is_empty()
-                    && r.file.ends_with(".py")
+                    && has_ext(&r.file, ".py")
                     && let Some((spec, _)) = cm.strip_suffix(':').unwrap_or(cm).split_once(':')
                     && !spec.starts_with('.')
                     && resolve_py_module(&r.file, spec, corpus).is_empty()
@@ -7328,7 +7361,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // graphify-rs-0gc.24: `Logger.info()` with `import a.b.Logger`.
                     tgt = m;
                     conf = Confidence::EXTRACTED;
-                } else if !c.recv.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
+                } else if !c.recv.is_empty() && equal_fold(lang_ext(&r.file), ".cs") {
                     (tgt, conf) =
                         self.cs
                             .bind(&mut csm, &r.file, &c.caller_id, &c.callee, &c.recv, argc);
@@ -7387,7 +7420,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
                     let mut all: Cow<'_, [Text]> = Cow::Borrowed(ids(self.global_c, &c.callee));
                     // A Go receiver typed as an interface binds to the interface method.
-                    if all.iter().all(|id| foreign(id)) || r.file.ends_with(".go") {
+                    if all.iter().all(|id| foreign(id)) || has_ext(&r.file, ".go") {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
@@ -7395,7 +7428,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // back the guess, as its own name is no candidate.
                     if c.recv.is_empty()
                         && !all.is_empty()
-                        && r.file.ends_with(".py")
+                        && has_ext(&r.file, ".py")
                         && self.nested.contains(self_def())
                     {
                         // D-360: a foreign method is no method of this name.
@@ -7438,7 +7471,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                                 .as_slice(),
                         );
                     }
-                    if c.recv.is_empty() && r.file.ends_with(".py") && !is_new {
+                    if c.recv.is_empty() && has_ext(&r.file, ".py") && !is_new {
                         // graphify-rs-0gc.38 (D-129): a bare call in a method names the free
                         // function of its own file, never one of another file.
                         let free = keep(&here, |id| text(owner, id).is_empty());
@@ -7447,7 +7480,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                             here = Cow::Owned(free);
                         }
                     }
-                    if c.recv.is_empty() && r.file.ends_with(".go") {
+                    if c.recv.is_empty() && has_ext(&r.file, ".go") {
                         // A bare Go call names a function of its own package, never a method
                         // (B16) and never a function of another directory. One directory stands
                         // for one package: an external `p_test` package is not told apart. So len,
@@ -7544,7 +7577,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         here = Cow::Owned(h);
                         all = Cow::Owned(a);
                     }
-                    if c.recv.is_empty() && r.file.ends_with(".zig") {
+                    if c.recv.is_empty() && has_ext(&r.file, ".zig") {
                         // A bare Zig call names a free function or a method of its own container.
                         let from = text(owner, &c.caller_id);
                         let free = |id: &str| {
@@ -7555,7 +7588,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         all = Cow::Owned(keep(&all, free));
                     }
                     if c.recv.is_empty()
-                        && matches!(path::ext(&r.file), ".java" | ".kt" | ".kts")
+                        && matches!(lang_ext(&r.file), ".java" | ".kt" | ".kts")
                         // D-394: `kt_call` has looked in the types around a nested Kotlin caller.
                         && let Some(chain) =
                             if is_kotlin(&r.file) && self.nested.contains(c.caller_id.as_str()) {
@@ -7744,7 +7777,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         // After `kept`, which the other callers of the file read.
                         if !all.is_empty()
                             && !local_recv
-                            && r.file.ends_with(".py")
+                            && has_ext(&r.file, ".py")
                             && self.nested.contains(self_def())
                             && self.py.external(r, &c.recv)
                         {
@@ -7790,7 +7823,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     let mut cs_bare = None;
                     if c.recv.is_empty()
                         && let Some(n) = argc
-                        && equal_fold(path::ext(&r.file), ".cs")
+                        && equal_fold(lang_ext(&r.file), ".cs")
                     {
                         if let Some(k) = self.cs.by_arity(&here, n) {
                             here = Cow::Owned(k);
@@ -7951,7 +7984,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         let n = all.len();
                         all = Cow::Owned(keep(&all, |id| !foreign(id)));
                         // D-366: the import of a Python receiver's class picks among namesakes.
-                        let cls = if r.file.ends_with(".py")
+                        let cls = if has_ext(&r.file, ".py")
                             && all.len() > 1
                             && !c.recv.is_empty()
                             && !local_recv
@@ -8004,7 +8037,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         if all.is_empty()
                             && !c.recv.is_empty()
                             && !local_recv
-                            && r.file.ends_with(".py")
+                            && has_ext(&r.file, ".py")
                         {
                             // D-235: a method under a class-body `if` of a top-level class.
                             let own = ids(self.inner, &c.callee);
@@ -8173,7 +8206,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     continue;
                 }
                 // #349: a method in another half of a nested C# `partial` type.
-                if tgt.is_empty() && equal_fold(path::ext(&r.file), ".cs") {
+                if tgt.is_empty() && equal_fold(lang_ext(&r.file), ".cs") {
                     let (target, confidence) =
                         (self.cs).other_half(&r.file, &c.caller_id, &c.callee, &c.recv, argc);
                     if !target.is_empty() && target != c.caller_id {
@@ -8196,7 +8229,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 }
                 // D-263: a method with type parameters of its own, of exactly the receiver's type.
                 // #867: or one that an embedded type gives it.
-                if tgt.is_empty() && !c.recv.is_empty() && r.file.ends_with(".go") {
+                if tgt.is_empty() && !c.recv.is_empty() && has_ext(&r.file, ".go") {
                     let here = || GoScope::Dir(path::dir(&r.file), r.go_pkg.clone());
                     let at = match typed_recv.get(&i) {
                         Some(("", true)) => Some((c.recv.as_str(), here())),
@@ -8228,7 +8261,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         } else {
                             // Upstream defers PHP `self::f()` and `static::f()`.
                             let deferred =
-                                r.file.ends_with(".php") && matches!(&*c.recv, "self" | "static");
+                                has_ext(&r.file, ".php") && matches!(&*c.recv, "self" | "static");
                             Some(is_self && !sup && !deferred)
                         };
                         let method = !text(owner, &c.caller_id).is_empty();
@@ -8238,8 +8271,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                     && !self
                         .no_recursion
                         .contains(format!("{}\0{}", c.caller_id, c.callee).as_str())
-                    && !(r.file.ends_with(".cs") && self.cs.overloaded(&tgt))
-                    && !(r.file.ends_with(".java")
+                    && !(has_ext(&r.file, ".cs") && self.cs.overloaded(&tgt))
+                    && !(has_ext(&r.file, ".java")
                         && self
                             .jovl
                             .values()
@@ -8250,7 +8283,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     // file adds to it for its type: no edge to it from another file, nor from
                     // that method itself.
                     || (self.jl_base.contains(tgt.as_str())
-                        && r.file.ends_with(".jl")
+                        && has_ext(&r.file, ".jl")
                         && (tgt == c.caller_id || text(id_file, &tgt) != r.file))
                     || (prop && !self.py_props.contains(tgt.as_str()))
                     // a class used as a value is no function
@@ -8282,12 +8315,12 @@ impl<'a, 'j> Binder<'a, 'j> {
                     && text(id_file, &tgt) == r.file
                 {
                     let lexical_call = if c.recv.is_empty() {
-                        !r.file.ends_with(".rs") || text(owner, &tgt).is_empty()
+                        !has_ext(&r.file, ".rs") || text(owner, &tgt).is_empty()
                     } else {
                         is_self
-                            && !r.file.ends_with(".go")
+                            && !has_ext(&r.file, ".go")
                             // upstream defers PHP `self::f()` to the cross-file pass
-                            && !r.file.ends_with(".php")
+                            && !has_ext(&r.file, ".php")
                             && !text(owner, &tgt).is_empty()
                             && text(owner, &tgt) == self_class()
                     };
@@ -8296,7 +8329,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                 }
                 let score = if macro_arg
-                    || conf == Confidence::INFERRED && equal_fold(path::ext(&r.file), ".cs")
+                    || conf == Confidence::INFERRED && equal_fold(lang_ext(&r.file), ".cs")
                 {
                     0.85
                 } else {
@@ -8322,7 +8355,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // D-127: `new X(args)` also calls the constructor of X the arguments fit.
                 let ctor = argc
                     .filter(|_| {
-                        equal_fold(path::ext(&r.file), ".cs")
+                        equal_fold(lang_ext(&r.file), ".cs")
                             && (c.recv == "new" || c.recv.starts_with("new "))
                     })
                     .map(|n| self.cs.ctor(&tgt, n))
@@ -8345,7 +8378,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // upstream writes `macro_argument_call` for a target in the caller's file only
                 let macro_arg = macro_arg && text(id_file, &tgt) == r.file;
                 // a zig call into another file is `call`; `link_context` gives the others none
-                let zig_cross = r.file.ends_with(".zig") && text(id_file, &tgt) != r.file;
+                let zig_cross = has_ext(&r.file, ".zig") && text(id_file, &tgt) != r.file;
                 let e = Edge {
                     source: c.caller_id.into(),
                     target: tgt.into(),
@@ -8355,7 +8388,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     source_location: c.loc,
                     context: if prop {
                         "property_read"
-                    } else if ind && r.file.ends_with(".go") {
+                    } else if ind && has_ext(&r.file, ".go") {
                         go_context
                     } else if ind {
                         "collection"
@@ -8583,7 +8616,7 @@ fn distinct_identifier(name: &str, file: &str) -> bool {
     let lower = |c| gostd::unicode::category("Ll").is_some_and(|t| gostd::unicode::is(t, c));
     name.trim_start_matches('_').contains('_')
         || (lower(first) && cs.any(gostd::unicode::is_upper))
-        || (file.ends_with(".go") && gostd::unicode::is_upper(first))
+        || (has_ext(file, ".go") && gostd::unicode::is_upper(first))
 }
 
 /// Upstream `_match_cited_file`: the corpus file a span such as `web/charts.js` names: the path
@@ -9104,7 +9137,7 @@ fn keeps_recursion(file: &str, self_recv: Option<bool>, method: bool) -> bool {
     if !matches!(
         family,
         "jsts" | "py" | "jvm" | "native" | "dotnet" | "ruby" | "php" | "lua" | "wowtoc" | "julia"
-    ) || matches!(path::ext(file), ".m" | ".mm")
+    ) || matches!(lang_ext(file), ".m" | ".mm")
     {
         return false;
     }
@@ -9114,8 +9147,8 @@ fn keeps_recursion(file: &str, self_recv: Option<bool>, method: bool) -> bool {
         None => !(method && matches!(family, "py" | "jsts" | "php" | "ruby")),
         // Upstream defers `this.f()` of Java, C# and C++.
         Some(own) => {
-            own && !matches!(path::ext(file), ".java" | ".cs")
-                && (family != "native" || path::ext(file) == ".swift")
+            own && !matches!(lang_ext(file), ".java" | ".cs")
+                && (family != "native" || lang_ext(file) == ".swift")
         }
     }
 }
@@ -9207,7 +9240,7 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
             // A C# property's `defines` edge owns it too (#340); no other file's does. D-394: a
             // Kotlin enum owns its constants, whose methods see its members.
             if matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
-                || (equal_fold(path::ext(&r.file), ".cs") && e.relation == rel("defines"))
+                || (equal_fold(lang_ext(&r.file), ".cs") && e.relation == rel("defines"))
                 || (e.relation == Relation::CASE_OF && is_kotlin(&r.file))
             {
                 owner.insert(e.target, e.source);
@@ -9294,6 +9327,16 @@ fn php_trait_methods<'m>(
         }
     }
     add
+}
+
+/// The path of a Python file without its extension.
+fn py_stem(file: &str) -> Option<&str> {
+    has_ext(file, ".py").then(|| no_ext(file))
+}
+
+/// Whether `file` is the `__init__.py` of a package.
+fn is_py_init(file: &str) -> bool {
+    py_stem(file).is_some_and(|s| path::base(s) == "__init__")
 }
 
 /// Go `noExt`: the path without its extension.
@@ -9585,7 +9628,7 @@ fn is_external_link(target: &str) -> bool {
 
 /// Go `isMarkdown`.
 pub(super) fn is_markdown(p: &str) -> bool {
-    MD_EXTS.iter().any(|ext| equal_fold(path::ext(p), ext))
+    MD_EXTS.iter().any(|ext| equal_fold(lang_ext(p), ext))
 }
 
 /// Go `stemName` (and `defStem`): a file's base name without its extension.
@@ -9819,7 +9862,7 @@ impl Py<'_> {
             let plain = self.plain(file, &[name]).into_iter().map(|(n, _)| n);
             return agreed(def.into_iter().chain(from).chain(plain).collect());
         }
-        if path::base(file) == "__init__.py"
+        if is_py_init(file)
             && let Some(f) = self.module(file, &format!(".{name}"))
         {
             return PyName::Module(f);
@@ -9956,10 +9999,7 @@ impl Py<'_> {
 
     /// D-366: the file of the module `rel` (`a/b`, "" for the package itself) at the scan root.
     fn at_root(&self, rel: &str) -> Option<String> {
-        let base = if rel.is_empty() { "" } else { "/" };
-        [format!("{rel}{base}__init__.py"), format!("{rel}.py")]
-            .into_iter()
-            .find(|f| self.corpus.contains(f))
+        self.corpus.py_file(rel)
     }
 
     /// D-366: the dotted names that the corpus imports the scan root itself by (`myapp`, where the
@@ -10037,9 +10077,8 @@ impl Py<'_> {
             });
         let in_corpus = |m: &str| {
             let rel = m.replace('.', "/");
-            let loose = self.corpus.named(&format!("{}.py", path::base(&rel)));
             self.corpus.py_modules().contains_key(&rel)
-                || loose.iter().any(|f| py_file_is_module(f, m))
+                || (self.corpus.py_named(&path::base(&rel))).any(|f| py_file_is_module(f, m))
         };
         let mut mods = from.chain(plain).peekable();
         mods.peek().is_some()
@@ -10095,7 +10134,7 @@ fn py_self_def<'a>(
     owner: &'a HashMap<Text, Text>,
 ) -> &'a str {
     let mut k = 0;
-    while path::ext(&r.file) == ".py"
+    while lang_ext(&r.file) == ".py"
         && !caller.is_empty()
         && text(id_file, caller).is_empty()
         && k < 16
@@ -10128,7 +10167,7 @@ fn resolve_import_guided(
         for r in results {
             for d in &r.defs {
                 // D-235: a from-import names no member of a class.
-                if d.nested && d.file.ends_with(".py") {
+                if d.nested && has_ext(&d.file, ".py") {
                     continue;
                 }
                 let stem = stem_name(&d.file);
@@ -10219,7 +10258,7 @@ fn resolve_import_guided(
 /// `file` is the module `spec` names, by the whole dotted path: `a/b/c.py` or `a/b/c/__init__.py`
 /// for `a.b.c`, under any root.
 fn py_file_is_module(file: &str, spec: &str) -> bool {
-    let m = file.strip_suffix(".py").unwrap_or(file);
+    let m = py_stem(file).unwrap_or(file);
     let m = m.strip_suffix("/__init__").unwrap_or(m);
     let sp = spec.replace('.', "/");
     m == sp || m.ends_with(&format!("/{sp}"))
@@ -10238,10 +10277,8 @@ fn py_module_off_path(spec: &str, corpus: &Corpus) -> Option<String> {
             _ => None,
         };
     }
-    let file = format!("{rel}.py");
-    let mut fs = corpus.named(&path::base(&file)).iter().filter(|f| {
-        py_file_is_module(f, spec)
-            && !corpus.contains(&format!("{}__init__.py", &f[..f.len() - file.len()]))
+    let mut fs = corpus.py_named(&path::base(&rel)).filter(|f| {
+        py_file_is_module(f, spec) && !corpus.is_py_package(&f[..no_ext(f).len() - rel.len()])
     });
     let f = fs.next()?;
     fs.next().is_none().then(|| f.clone())
@@ -10254,7 +10291,7 @@ fn is_local_source(s: &str) -> bool {
 
 /// The id of the stub the resolver makes for `t` when nothing of the corpus is its type.
 pub(crate) fn stub_id(t: &TypeRef) -> String {
-    if !t.qual.is_empty() && t.file.ends_with(".go") {
+    if !t.qual.is_empty() && has_ext(&t.file, ".go") {
         make_id(&[&t.file, &format!("{}.{}", t.qual, t.name)])
     } else if t.qual == "std" && is_c_family(&t.file) {
         make_id(&["std", &t.name])
@@ -10669,7 +10706,7 @@ impl<'a> ImportedSet<'a> {
     fn of(&self, file: &str) -> Option<Ref<'_, HashSet<String>>> {
         // A Lua `require` brings no name into scope, and upstream takes call evidence from
         // `imports_from` only (`extract.py:14431`).
-        if matches!(path::ext(file), ".lua" | ".luau" | ".toc") {
+        if matches!(lang_ext(file), ".lua" | ".luau" | ".toc") {
             return None;
         }
         if (self.memo.borrow().as_ref()).is_none_or(|(f, _)| f != file) {
@@ -10709,7 +10746,7 @@ fn is_c_header(ext: &str) -> bool {
 
 /// A C or C++ source or header.
 pub(crate) fn is_c_family(file: &str) -> bool {
-    let ext = to_lower(path::ext(file));
+    let ext = to_lower(lang_ext(file));
     is_c_source(&ext) || is_c_header(&ext)
 }
 
@@ -10764,7 +10801,7 @@ pub(crate) fn import_targets(
             out.push(t);
         }
     };
-    match path::ext(from) {
+    match lang_ext(from) {
         ".py" => {
             add(&mut out, resolve_py_module(from, &im.spec, corpus));
             let spec = im.spec.strip_suffix('.').unwrap_or(&im.spec);
@@ -10841,7 +10878,7 @@ pub(crate) fn import_targets(
             }
             // D-099: `./m.js?v=1` / `./m.js#x` name `m.js`; a C `#include "C#/api.h"` keeps its `#`.
             spec.truncate(js_spec_path(&im.file, &spec).len());
-            if path::ext(from) == ".rb" && path::ext(&spec) != ".rb" {
+            if lang_ext(from) == ".rb" && path::ext(&spec) != ".rb" {
                 spec.push_str(".rb");
             }
             let t = match rel_base(&im.file, &spec) {
@@ -10937,7 +10974,7 @@ pub(crate) const SYSTEM_DIRS: [&str; 7] = [
 /// that is a header's whole path names that one. An angle include under a system directory
 /// names none.
 fn resolve_c_header(im: &Imp, corpus: &Corpus) -> String {
-    let ext = to_lower(path::ext(&im.file));
+    let ext = to_lower(lang_ext(&im.file));
     if !(is_c_source(&ext) || is_c_header(&ext))
         || !(im.rel || im.spec.contains('/'))
         || (!im.rel && SYSTEM_DIRS.iter().any(|d| im.spec.starts_with(d)))
@@ -11126,7 +11163,7 @@ fn jvm_fqn(r: &Result, name: &str) -> String {
 
 /// A Java or Kotlin file (graphify-rs-0gc.24).
 fn is_jvm(file: &str) -> bool {
-    matches!(path::ext(file), ".java" | ".kt" | ".kts")
+    matches!(lang_ext(file), ".java" | ".kt" | ".kts")
 }
 
 /// A JS/TS relative specifier without its `?query` / `#fragment` (upstream cuts only when it
@@ -11145,7 +11182,7 @@ fn js_self_fallback(im: &Imp, targets: &[String]) -> bool {
     targets.len() == 1
         && targets[0] == im.file
         && (ext == ".js" || ext == ".jsx")
-        && path::ext(&im.file) != ext
+        && lang_ext(&im.file) != ext
 }
 
 /// Go `resolveRustPath`: the corpus file of the deepest module a `crate::`, `self::` or
@@ -11221,17 +11258,10 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
     let dots = module.len() - rel.len();
     let rel = rel.replace('.', "/");
     let probe = |dir: &str| -> String {
-        let base = path::join(&[dir, &rel]);
         // Python loads the package `m/` before the module `m.py`.
-        let init = path::join(&[&base, "__init__.py"]);
-        if corpus.contains(&init) {
-            return init;
-        }
-        let py = format!("{base}.py");
-        if !rel.is_empty() && corpus.contains(&py) {
-            return py;
-        }
-        String::new()
+        let hit = corpus.py_file(&path::join(&[dir, &rel]));
+        hit.filter(|f| !rel.is_empty() || is_py_init(f))
+            .unwrap_or_default()
     };
     let mut dir = path::dir(from);
     if dots > 0 {
@@ -11242,15 +11272,14 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
     // of a stdlib name does not.
     if !root.is_empty()
         && root != from
-        && (root.ends_with("__init__.py")
-            || !PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")))
+        && (is_py_init(&root) || !PY_STDLIB.contains(&rel.split('/').next().unwrap_or("")))
     {
         return root;
     }
     // The importer alone holds the name.
     let mut own = false;
     let mut found = String::new();
-    if root == from && !from.ends_with("__init__.py") {
+    if root == from && !is_py_init(from) {
         own = true;
     } else {
         found = root;
@@ -11258,12 +11287,12 @@ fn resolve_py_module(from: &str, module: &str, corpus: &Corpus) -> String {
     // Go loops until "."; an absolute path would loop forever at "/" there.
     while dir != "." && dir != "/" {
         // A package's siblings are not importable by bare name.
-        if !corpus.contains(&path::join(&[&dir, "__init__.py"])) {
+        if !corpus.is_py_package(&format!("{dir}/")) {
             let hit = probe(&dir);
             if !hit.is_empty() {
                 // D-362: a module is no second holder of its own name. A package's
                 // `__init__.py` is: the name it imports can be its own.
-                if hit == from && !from.ends_with("__init__.py") {
+                if hit == from && !is_py_init(from) {
                     own = true;
                 } else if found.is_empty() {
                     found = hit;
@@ -11545,17 +11574,19 @@ pub(crate) fn resolve_module_path(base: &str, corpus: &Corpus) -> String {
     }
     // D-133: `.d.ts` (the last extension) is tried after the implementations and the directory
     // indexes, so `./api` keeps `api/index.ts` over a sibling `api.d.ts` (upstream #5472).
-    for ext in JS_RESOLVE_EXTS {
-        let t = format!("{base}{ext}");
-        if corpus.contains(&t) {
-            return t;
-        }
-    }
-    for ext in JS_INDEX_EXTS {
-        let t = format!("{base}/index{ext}");
-        if corpus.contains(&t) {
-            return t;
-        }
+    // The extensions `.graphifyrc` declares as JS or TS come after the native ones, and a native
+    // one declared as another language names no module (upstream `_resolve_js_import_path`).
+    let more = declared(&JS_RESOLVE_EXTS);
+    let probe = |stem: &str, native: &[&str]| {
+        (native.iter().copied())
+            .chain(more.iter().map(String::as_str))
+            .map(|ext| format!("{stem}{ext}"))
+            .find(|t| corpus.contains(t) && JS_RESOLVE_EXTS.contains(&lang_ext(t)))
+    };
+    if let Some(t) =
+        probe(base, &JS_RESOLVE_EXTS).or_else(|| probe(&format!("{base}/index"), &JS_INDEX_EXTS))
+    {
+        return t;
     }
     for t in [format!("{base}.d.ts"), format!("{base}/index.d.ts")] {
         if corpus.contains(&t) {

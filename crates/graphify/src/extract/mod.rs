@@ -66,6 +66,7 @@ mod yaml;
 mod zig;
 
 pub use cargo::introspect_cargo;
+pub(crate) use cargo::introspect_cargo_in;
 pub(crate) use css::theme_state;
 pub(crate) use extract::is_cpp_header;
 pub use extract::{
