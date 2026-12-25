@@ -101,5 +101,9 @@ fn test_suggest_questions_hub_with_many_inferred_neighbours() {
             .any(|q| q.question.contains("the 200000 inferred relationships")),
         "{q:?}"
     );
-    assert!(took < Duration::from_secs(30), "{took:?}");
+    // Under qemu-user (the arm64 CI stage, which sets GRAPHIFY_TEST_RUNNER) the linear count
+    // alone took 69 s (#575).
+    let qemu = std::env::var_os("GRAPHIFY_TEST_RUNNER").is_some();
+    let limit = Duration::from_secs(if qemu { 300 } else { 30 });
+    assert!(took < limit, "{took:?}");
 }
