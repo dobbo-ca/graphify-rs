@@ -11,7 +11,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
-use super::resolve::{Corpus, NamesIn, ids2, import_targets, text, type_defs, workspace_target};
+use super::resolve::{
+    Corpus, NamesIn, ids2, import_targets, js_imports, text, type_defs, workspace_target,
+};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation, Text};
 
@@ -288,13 +290,13 @@ impl<'a> JsMods<'a> {
         }
     }
 
-    /// Go `edges`: the imports and re_exports edges of the JS/TS files. `of` is the `fileMemo`
+    /// Go `edges`: the imports and re_exports edges of the JS/TS files and `.js.liquid` assets. `of` is the `fileMemo`
     /// of Go's `fc`: the `File` of a path.
     pub(crate) fn edges(&mut self, of: &mut impl FnMut(&str) -> File) -> Vec<Edge> {
         let mut out = Vec::new();
         let results = self.results;
         for r in results {
-            if !js_like(&r.file) {
+            if !js_imports(&r.file) {
                 continue;
             }
             self.each(r, true, &mut |im, _, id, file| {

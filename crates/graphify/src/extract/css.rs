@@ -47,13 +47,14 @@ pub(crate) fn theme_state(root: &Path, files: &[String]) -> BTreeSet<(String, St
             let dir = f.rsplit_once('/').map_or("", |(d, _)| d);
             (in_theme(root, f) && dirs.insert(dir)).then(|| (dir.to_string(), "css".to_string()))
         })
+        .chain(super::liquid::theme_digests(root, files))
         .collect()
 }
 
 /// `raw` is the file's own bytes, decoded as upstream's `_read_source_text`: the cp1252
 /// fallback, then universal newlines.
 pub(super) fn extract_css(rel: &str, raw: &[u8]) -> Option<Result> {
-    if !super::xaml::scan_root().is_some_and(|root| in_theme(&root, rel)) {
+    if !super::xaml::active_scan().is_some_and(|s| in_theme(&s.root, rel)) {
         return Some(Result::default());
     }
     let text = super::pascal::source_text(raw)
@@ -61,11 +62,16 @@ pub(super) fn extract_css(rel: &str, raw: &[u8]) -> Option<Result> {
         .replace('\r', "\n");
     let mut b = Builder::new(rel);
     for (selector, at) in selectors(&text) {
-        let id = salt_id(&make_id(&["css_selector", rel, &selector]), &selector);
+        let id = selector_id(rel, &selector);
         b.add_node(&id, &selector, line(at));
         b.contains(&id, line(at));
     }
     Some(b.res)
+}
+
+/// The id of `selector` in the file `rel` (upstream `css_selector_id`).
+pub(super) fn selector_id(rel: &str, selector: &str) -> String {
+    salt_id(&make_id(&["css_selector", rel, selector]), selector)
 }
 
 fn blank(chars: &mut [char]) {
@@ -219,7 +225,7 @@ fn token_end(v: &[char], i: usize) -> Option<usize> {
 /// Every class, id and custom-element selector in selector position, as `(selector, line)`,
 /// once per appearance. Comments, strings, declaration values, at-rule preludes and
 /// pseudo-classes give nothing.
-fn selectors(text: &str) -> Vec<(String, i64)> {
+pub(super) fn selectors(text: &str) -> Vec<(String, i64)> {
     let mut clean: Vec<char> = text.chars().collect();
     mask_noise(&mut clean);
     let mut found = Vec::new();

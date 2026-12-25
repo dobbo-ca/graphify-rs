@@ -226,6 +226,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".zig",
     ".swift",
     ".css",
+    ".liquid",
     ".md",
     ".mdx",
     ".qmd",
@@ -756,6 +757,10 @@ const SKIP_FILES: &[&str] = &[
     "go.sum",
     "go.work.sum",
 ];
+
+pub fn is_lock_file(rel: &str) -> bool {
+    SKIP_FILES.contains(&rel.rsplit('/').next().unwrap_or(rel))
+}
 
 /// Go `mcpConfigFiles`: indexed by basename although `.json` alone is not enough.
 const MCP_CONFIG_FILES: &[&str] = &[

@@ -14,6 +14,7 @@ use gostd::xtext::norm::nfkd;
 
 use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
+use crate::detect;
 use crate::fsutil::{write_atomic, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, Text, append_json_float, append_json_string};
@@ -832,10 +833,19 @@ pub fn walk_excluded(excluded: &[&[String]], source: &str) -> bool {
 }
 
 /// Whether a lost node is no content of its `source_file`: the node a `.sln` or a project file
-/// makes for a project outside the root (`ext_<name>`, its bare name as `source_file`), or a
+/// makes for a project outside the root (`ext_<name>`, its bare name as `source_file`), the node
+/// of a file the walk never collects, or a
 /// Terraform directory anchor whose id changed while the directory still has one (#545).
 fn is_renamed_or_external(n: &OldNode, g: &Graph) -> bool {
     if n.id == make_id(&["ext", &n.source_file]) {
+        return true;
+    }
+    let ext = to_lower(gostd::filepath::ext(&n.source_file));
+    if n.id == make_id(&[&n.source_file])
+        && (!detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+            || detect::is_sensitive(&n.source_file)
+            || detect::is_lock_file(&n.source_file))
+    {
         return true;
     }
     // The id of the anchor itself, plain or salted: a resource of a directory `tfmodule-x`

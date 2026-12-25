@@ -60,3 +60,17 @@ fn test_out_flags_include_json_form() {
         );
     }
 }
+
+#[test]
+fn test_out_fp_records_the_theme_of_the_walk() {
+    let root = TempDir::new();
+    root.write("layout/theme.liquid", b"");
+    root.write(".gitignore", b"assets/bundle.js\n");
+    let walk = || crate::detect::collect_files_report(root.path(), 1).expect("walk");
+    let r = root.path().to_str().expect("utf8");
+    let before = walk();
+    let a = out_fp_with("bin", r, &before, "c", "");
+    root.write("assets/bundle.js", b"x");
+    assert_eq!(out_fp_with("bin", r, &before, "c", ""), a);
+    assert!(out_fp_with("bin", r, &walk(), "c", "") != a);
+}
