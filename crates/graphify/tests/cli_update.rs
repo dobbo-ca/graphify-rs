@@ -179,6 +179,39 @@ fn test_update_keeps_null_label_computed_name() {
     assert_eq!(computed(), built);
 }
 
+/// #712: a community that outgrows another keeps its id on `update`; `build` numbers by size.
+#[test]
+fn update_keeps_community_ids() {
+    let two = "def b():\n    c()\n\ndef c():\n    b()\n";
+    for force in [&[][..], &["--force"]] {
+        let t = TempDir::new();
+        let r = t.path();
+        t.write(
+            "a.py",
+            "def x():\n    y()\n    z()\n\ndef y():\n    z()\n\ndef z():\n    x()\n",
+        );
+        t.write("b.py", two);
+        // The id of the community of `b()`.
+        let id = || {
+            let g = read(&t.join("graphify-out/graph.json"));
+            let at = g.find("\"label\":\"b()\"").expect("b()");
+            let node = &g[at..at + g[at..].find('}').expect("node end")];
+            let at = node.find("\"community\":").expect("community");
+            node[at + 12..].split(',').next().unwrap_or("").to_string()
+        };
+        ok_in(r, &["build", "."], &[]);
+        assert_eq!(id(), "1");
+        let grown: String = (0..4)
+            .map(|i| format!("\ndef d{i}():\n    b()\n"))
+            .collect();
+        t.write("b.py", &format!("{two}{grown}"));
+        ok_in(r, &[&["update", "."][..], force].concat(), &[]);
+        assert_eq!(id(), "1", "{force:?}");
+        ok_in(r, &["build", "."], &[]);
+        assert_eq!(id(), "0");
+    }
+}
+
 /// #613: `update` of a path in another graphed tree updates that tree's graph; a git repository
 /// of its own inside it still takes its own.
 #[test]

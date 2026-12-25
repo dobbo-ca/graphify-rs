@@ -1,10 +1,11 @@
-//! Port of `oldnodes.go`: the nodes of the graph.json on disk, for the shrink guard.
+//! Port of `oldnodes.go`: the nodes of the graph.json on disk, for the shrink guard and for the
+//! community ids `update` keeps.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
-use gostd::json::{Error as JsonError, unmarshal};
+use gostd::json::{Error as JsonError, Value, unmarshal};
 use gostd::strings::{bytes_trim_space, equal_fold};
 
 /// Go `oldNode` (`oldnodes.go:13`): an alias of an unnamed struct, so a decode error prints the
@@ -13,11 +14,14 @@ use gostd::strings::{bytes_trim_space, equal_fold};
 pub(super) struct OldNode {
     pub(super) id: String,
     pub(super) source_file: String,
+    /// A `Value`, so a graph.json with another tool's community id still decodes.
+    pub(super) community: Value,
 }
 
 gostd::json_fields!(decode OldNode, "struct { ID string \"json:\\\"id\\\"\"; SourceFile string \"json:\\\"source_file\\\"\" }", {
     id => "id",
     source_file => "source_file",
+    community => "community",
 });
 
 /// Go `struct { Nodes []oldNode }` of `oldNodes`.

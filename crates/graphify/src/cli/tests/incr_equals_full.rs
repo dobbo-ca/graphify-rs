@@ -1,5 +1,6 @@
 //! Property test (graphify-rs-0gc.103, D-156): `update` after any edit, add, delete, rename or copy
-//! gives the graph a clean `build` of the same tree gives. A small xorshift generator picks a
+//! gives the graph a clean `build` of the same tree gives, but for the community ids `update`
+//! keeps (#712). A small xorshift generator picks a
 //! tree (names drawn from a pool that overlaps the import targets) of cross-calling Go, Python, Rust, TypeScript and Markdown files and a sequence of edits; no dependency.
 
 use std::path::Path;
@@ -58,8 +59,22 @@ fn pick(rng: &mut Rng, live: &[String], ext: &str) -> String {
     }
 }
 
+/// graph.json with the community ids numbered in the order they first appear: `update` keeps
+/// ids (#712), so only the partition equals a build's.
 fn graph(root: &Path) -> String {
-    std::fs::read_to_string(root.join("graphify-out/graph.json")).expect("read graph.json")
+    let g = std::fs::read_to_string(root.join("graphify-out/graph.json")).expect("read graph.json");
+    let mut parts = g.split("\"community\":");
+    let mut out = parts.next().unwrap_or("").to_string();
+    let mut ids: Vec<&str> = Vec::new();
+    for p in parts {
+        let (id, rest) = p.split_at(p.find([',', '}']).expect("end of community"));
+        let n = ids.iter().position(|&i| i == id).unwrap_or_else(|| {
+            ids.push(id);
+            ids.len() - 1
+        });
+        out += &format!("\"community\":{n}{rest}");
+    }
+    out
 }
 
 fn run(root: &Path, update: bool) {
