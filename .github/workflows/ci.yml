@@ -23,8 +23,8 @@ concurrency:
 jobs:
   # The checks run inside ci/Dockerfile with BuildKit on GitHub-hosted runners (pattern from
   # dobbo-ca/deflate-rs).
-  # /ci on a PR runs test, graphify-parity and upstream (the required check is the `ci` status
-  # that pr.yml writes). The scheduled run (and dispatch) runs every job on the newest main,
+  # /ci on a PR runs test, lint, graphify-parity, upstream-py and upstream (the required check is
+  # the `ci` status that pr.yml writes). The scheduled run (and dispatch) runs every job on the newest main,
   # except gen, which runs on dispatch only. A bead is done when that run is green.
   test:
     runs-on: ubuntu-latest
@@ -50,6 +50,30 @@ jobs:
           outputs: type=cacheonly
           cache-from: type=gha,scope=graphify-rs-test
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=max,scope=graphify-rs-test' || '' }}
+
+  # Clippy (x86_64 and aarch64) and the Go oracle build, apart from `test` to keep both short.
+  lint:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ci/Dockerfile
+          target: lint
+          push: false
+          outputs: type=cacheonly
+          # reads test's toolchain layers and writes no cache of its own: the repo is over its limit
+          cache-from: type=gha,scope=graphify-rs-test
 
   # The gostd Unicode tables, generated from the pinned UCD files (ci/Dockerfile `gen`), as an
   # artifact. To change them: run it (`gh workflow run ci.yml --ref <branch>`), download it
@@ -210,20 +234,74 @@ jobs:
           cache-from: type=gha,scope=graphify-rs-graphdiff
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphdiff' || '' }}
 
+  # Upstream's side of `upstream`. It depends on the pinned corpora and graphifyy version, not on
+  # the PR, so it is cached: the key is the Dockerfile stages that make it and the corpus filter.
+  # A scheduled or dispatch run runs Python again once a day (unpinned dependencies of graphifyy
+  # can move); /ci takes the newest day's graphs and saves nothing.
+  upstream-py:
+    runs-on: ubuntu-latest
+    permissions: { contents: read }
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - id: key
+        run: |
+          h=$({ awk '/^FROM /{p = / AS (corpus-[a-z0-9-]+|graphify-corpus-full|upstream-run)$/} p' ci/Dockerfile
+                cat parity/graphify/filter.sh parity/graphify/groups.map; } | sha256sum | cut -c1-32)
+          echo "prefix=upstream-py-$h-" >> "$GITHUB_OUTPUT"
+          echo "key=upstream-py-$h-$(date -u +%F)" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: up-py
+          key: ${{ steps.key.outputs.key }}
+          restore-keys: ${{ github.event_name == 'issue_comment' && steps.key.outputs.prefix || '' }}
+      - if: steps.cache.outputs.cache-matched-key == ''
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+      - if: steps.cache.outputs.cache-matched-key == ''
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ci/Dockerfile
+          target: upstream-py-export
+          push: false
+          outputs: type=local,dest=up-py
+      # A corpus that upstream failed on has a log and no graph: do not keep such a run.
+      - id: whole
+        run: |
+          for l in up-py/up/*.log; do test -f "${l%.log}.json" || exit 0; done
+          echo ok=1 >> "$GITHUB_OUTPUT"
+      - if: steps.cache.outputs.cache-matched-key == '' && steps.whole.outputs.ok == '1' && github.event_name != 'issue_comment'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: up-py
+          key: ${{ steps.key.outputs.key }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with: { name: upstream-py, path: up-py, if-no-files-found: error }
+
   # Upstream Python graphify 0.9.126 (AST only, no LLM) against graphify-rs on the same corpora,
   # by label and source_file: counts of nodes and edges only on one side, per relation. It runs
-  # on the corpora with code kept (graphify-corpus-full), about 6 minutes cached, and gates every
+  # on the corpora with code kept (graphify-corpus-full) and gates every
   # run: no number may grow against parity/upstream-baseline.txt. A PR that shrinks one lowers the
   # baseline in the same PR (copy the run's summary.txt). Artifacts: upstream-summary (summary.txt,
   # gate.txt, status) and upstream-graphs (both graphs per corpus, ~90 MB: download it only to list
   # a gap node by node).
   upstream:
+    needs: upstream-py
     runs-on: ubuntu-latest
     permissions: { contents: read }
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: upstream-py, path: '${{ runner.temp }}/up-py' }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -235,6 +313,7 @@ jobs:
           context: .
           file: ci/Dockerfile
           target: upstream-export
+          build-contexts: upstream-run=${{ runner.temp }}/up-py
           push: false
           outputs: type=local,dest=upstream-out
           cache-from: type=gha,scope=graphify-rs-upstream
@@ -264,7 +343,7 @@ jobs:
   # failed" (label scheduled-failure), or adds a comment to it while it is open. A green run or
   # a manual run does nothing.
   alert:
-    needs: [test, gen, arm64, parity, parity-arm64, graphify-parity, upstream, macos]
+    needs: [test, lint, upstream-py, gen, arm64, parity, parity-arm64, graphify-parity, upstream, macos]
     if: always() && github.event_name == 'schedule' && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     permissions:

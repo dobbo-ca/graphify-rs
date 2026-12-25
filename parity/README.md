@@ -639,10 +639,14 @@ merge-driver copies of the ggo graph are no longer diffed.
 - Format of the allowlist and the report: `parity/graphdiff/README.md`.
 - Code: `parity/graphdiff` (a workspace member; depends only on `gostd`). Its tests run in the `test` job.
 
-### upstream: Python graphify 0.9.126, no gate
+### upstream: Python graphify 0.9.126
 
-- Where: the job `upstream` of `ci.yml`, `workflow_dispatch` only, `continue-on-error: true` (it never fails the
-  run). Stages `upstream-run`, `upstream-compare`, `upstream-export` in `ci/Dockerfile`.
+- Where: the jobs `upstream-py` (Python's side) and `upstream` (graphify-rs and the comparison) of `ci.yml`, on
+  `/ci`, the schedule and `workflow_dispatch`. Stages `upstream-run`, `upstream-py-export`, `upstream-compare`,
+  `upstream-export` in `ci/Dockerfile`.
+- Cache: `upstream-py` caches Python's graphs, keyed on the Dockerfile stages that make them, `filter.sh`,
+  `groups.map` and the date. A scheduled or dispatch run reuses only the same day's entry; `/ci` takes the newest
+  one with the same hash and saves nothing. A run where upstream failed on a corpus is not saved.
 - What: `pip install graphifyy==0.9.126` in `python:3.12-slim-bookworm`, then `graphify update .` (AST only, no
   LLM) in each filtered corpus (the same `/corpus/*` the byte gate uses; `nonutf8` is skipped). A corpus upstream
   fails on is named in the build log and in the summary.
@@ -650,7 +654,7 @@ merge-driver copies of the ggo graph are no longer diffed.
   An edge is its relation plus the (label, source_file) of both ends. Per corpus it prints node and edge counts
   of both sides, nodes only in upstream and only in graphify-rs, and per relation `only in upstream / only in rs`
   edge counts. The text goes to the job summary and to the artifact `upstream-summary` (`summary.txt`).
-- It is a map for choosing P3 work, not a check: differences are expected.
+- Differences are expected (it is a map for choosing P3 work); the check is the ratchet below.
 
 #### Upstream ratchet
 
