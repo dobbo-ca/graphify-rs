@@ -33,7 +33,7 @@ use super::golang::{GO_CALLED, GO_STORED_RECV};
 use super::idsalt::FileIds;
 use super::java::{
     JAVA_ANON_BASE, Overloads, java_argc, java_arities, java_later, java_overloads, java_pick,
-    java_type_path, java_without_later, resolve_java_chains,
+    java_type_path, java_without_later, jvm_local_calls, resolve_java_chains,
 };
 use super::javascript::{
     JS_FACTORY_RECV, JS_GIVEN_RECV, JS_NEW_RECV, JS_REQUIRE_RECV, TS_BASE_RECV,
@@ -6251,7 +6251,8 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// #931: a bare Java, Kotlin or Scala call names a method of the caller's own type or of a base
     /// of it before any other type's, an override in a subclass included. `None` leaves the call to
     /// its name: no such method takes the arguments, or Kotlin can mean another (in a lambda or an
-    /// extension function, the receiver's; `kt_call` decides for a nested type).
+    /// extension function, the receiver's; `kt_call` decides for a nested type). The caller leaves out
+    /// the calls in a local type that can inherit the method.
     fn jvm_own_call(
         &self,
         c: &CallText,
@@ -6969,6 +6970,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::new();
             let mut here_kept: HashMap<String, Vec<Text>> = HashMap::new();
             let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::new();
+            // The candidates of a name that the Java file imports.
+            let mut bare_java: HashMap<String, Option<Vec<Text>>> = HashMap::new();
             // Rust: a module path and its callee to what it can name, apart for a caller whose id two
             // functions share; a list of candidates to the nearest of them.
             let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
@@ -7000,6 +7003,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             } else {
                 java_argc(r)
             };
+            let jvm_local = jvm_local_calls(r);
             let kt_calls = if is_kotlin(&r.file) {
                 kt_file_calls(r)
             } else {
@@ -7790,7 +7794,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     // D-564: an overload of the caller's own type, whatever another type declares.
                     tgt = id.to_string();
-                } else if let Some(id) = self.jvm_own_call(&c, java_argc, kt_calls.get(&i), &r.file)
+                } else if !jvm_local.contains(&i)
+                    && let Some(id) = self.jvm_own_call(&c, java_argc, kt_calls.get(&i), &r.file)
                 {
                     tgt = id;
                 } else if let Some(name) = scoped {
@@ -8075,6 +8080,28 @@ impl<'a, 'j> Binder<'a, 'j> {
                         };
                         here = Cow::Owned(keep(&here, free));
                         all = Cow::Owned(keep(&all, free));
+                    }
+                    if c.recv.is_empty() && has_ext(&r.file, ".java") {
+                        // #931: a name that `import static ext.Rest.given` binds is a member of a
+                        // type of that path, or of a type of this file.
+                        let kept = bare_java.entry(c.callee.clone());
+                        let kept = kept.or_insert_with(|| {
+                            let specs =
+                                r.imps.iter().filter_map(|i| i.spec.strip_suffix(&c.callee));
+                            let types: Vec<&str> =
+                                specs.filter_map(|s| s.strip_suffix('.')).collect();
+                            (!types.is_empty()).then(|| {
+                                keep(&all, |id| {
+                                    let f = text(id_file, id);
+                                    let stem = stem_name(f);
+                                    f == r.file
+                                        || types.iter().any(|t| t.split('.').any(|s| s == stem))
+                                })
+                            })
+                        });
+                        if let Some(kept) = kept {
+                            all = Cow::Borrowed(kept.as_slice());
+                        }
                     }
                     if c.recv.is_empty()
                         && matches!(lang_ext(&r.file), ".java" | ".kt" | ".kts")

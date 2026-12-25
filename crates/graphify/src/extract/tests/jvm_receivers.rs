@@ -462,3 +462,141 @@ fn test_a_java_typed_receiver_names_the_type_in_scope_931() {
         ],
     );
 }
+
+#[test]
+fn test_an_inherited_member_type_hides_the_type_of_the_package_931() {
+    let node =
+        |p: &str| format!("package {p};\npublic class Node {{ public void visit() {{}} }}\n");
+    let (a, b) = (node("a"), node("b"));
+    check_files(
+        &[
+            (
+                "a/Host.java",
+                "package a;\npublic class Host { public static class Builder { public void make() {} } }\n",
+            ),
+            (
+                "a/Builder.java",
+                "package a;\npublic class Builder { public void make() {} }\n",
+            ),
+            (
+                "a/Sub.java",
+                "package a;\npublic class Sub extends Host { Builder f = new Builder();\n void go(Builder b) { b.make(); }\n void h() { f.make(); } }\n",
+            ),
+            (
+                "a/Plain.java",
+                "package a;\npublic class Plain { void go(Builder b) { b.make(); } }\n",
+            ),
+            (
+                "a/Holder.java",
+                "package a;\npublic interface Holder { class Node { public void visit() {} } }\n",
+            ),
+            ("a/Node.java", &a),
+            ("b/Node.java", &b),
+            (
+                "a/IfaceUser.java",
+                "package a;\nclass IfaceUser implements Holder { void z(Node n) { n.visit(); } }\n",
+            ),
+        ],
+        &[
+            ["a/Sub.java:Sub.go()", "calls", "a/Host.java:Builder.make()"],
+            ["a/Sub.java:Sub.h()", "calls", "a/Host.java:Builder.make()"],
+            [
+                "a/Plain.java:Plain.go()",
+                "calls",
+                "a/Builder.java:Builder.make()",
+            ],
+            [
+                "a/IfaceUser.java:IfaceUser.z()",
+                "calls",
+                "a/Holder.java:Node.visit()",
+            ],
+        ],
+        &[
+            [
+                "a/Sub.java:Sub.go()",
+                "calls",
+                "a/Builder.java:Builder.make()",
+            ],
+            [
+                "a/Sub.java:Sub.h()",
+                "calls",
+                "a/Builder.java:Builder.make()",
+            ],
+            [
+                "a/IfaceUser.java:IfaceUser.z()",
+                "calls",
+                "a/Node.java:Node.visit()",
+            ],
+        ],
+    );
+}
+
+#[test]
+fn test_a_local_class_keeps_its_own_bare_calls_931() {
+    check(
+        &[(
+            "Dialog.java",
+            "public class Dialog {\n void close() {}\n void stop() {}\n void open() {\n  class Watcher extends Thread { public void run() { close(); } void close() { interrupt(); } }\n  new Watcher().start();\n }\n void ext() { class L2 extends ext.Base { void go() { stop(); } } }\n void plain() { class L3 { void go() { stop(); } } }\n void own() { stop(); }\n}\nclass FileDialog extends Dialog { void close() {} void stop() {} }\n",
+        )],
+        &[
+            ["Dialog.plain()", "calls", "Dialog.stop()"],
+            ["Dialog.own()", "calls", "Dialog.stop()"],
+        ],
+        &[
+            ["Dialog.open()", "calls", "Dialog.close()"],
+            ["Dialog.ext()", "calls", "Dialog.stop()"],
+        ],
+    );
+}
+
+#[test]
+fn test_a_scala_local_hides_the_method_of_its_name_931() {
+    check(
+        &[(
+            "W.scala",
+            "class Walker {\n  def loop(n: Int): Int = n\n  def step(): Int = 1\n  def sum(xs: List[Int]): Int = {\n    def loop(i: Int): Int = if (i == 0) 0 else loop(i - 1)\n    loop(xs.size)\n  }\n  def retry(loop: Int => Int): Int = loop(3)\n  def v(): Int = {\n    val step = () => 4\n    step()\n  }\n  def l(xs: List[() => Int]): Unit = xs.map(step => step())\n  def m(xs: Option[() => Int]): Unit = xs match { case Some(step) => step() }\n  def fr(xs: List[() => Int]): Unit = for (step <- xs) step()\n  def an(): Unit = new Thread { override def run() = step() }\n  def ok(xs: List[Int]): Int = { xs.map(step => 1); new Box(loop(2) + step()) }\n}\nclass Fast extends Walker { override def loop(n: Int): Int = 0; override def step(): Int = 2 }\n",
+        )],
+        &[
+            ["Walker.ok()", "calls", "Walker.loop()"],
+            ["Walker.ok()", "calls", "Walker.step()"],
+        ],
+        &[
+            ["Walker.sum()", "calls", "Walker.loop()"],
+            ["Walker.retry()", "calls", "Walker.loop()"],
+            ["Walker.v()", "calls", "Walker.step()"],
+            ["Walker.l()", "calls", "Walker.step()"],
+            ["Walker.m()", "calls", "Walker.step()"],
+            ["Walker.fr()", "calls", "Walker.step()"],
+            ["Walker.an()", "calls", "Walker.step()"],
+        ],
+    );
+}
+
+#[test]
+fn test_a_static_import_names_no_method_of_another_class_931() {
+    let user = |decl: &str, spec: &str| {
+        format!(
+            "package a;\nimport static {spec};\npublic class {decl} {{ void z() {{ given(1); }} }}\n"
+        )
+    };
+    let nested =
+        user("T extends Host.In", "ext.Rest.given") + "class Host { static class In {} }\n";
+    let top = user("T2 extends Top", "ext.Rest.given") + "class Top {}\n";
+    let own = user("T3", "a.User.given");
+    check(
+        &[
+            (
+                "a/User.java",
+                "package a;\npublic class User { public static void given(int x) {} }\n",
+            ),
+            ("a/T.java", &nested),
+            ("a/T2.java", &top),
+            ("a/T3.java", &own),
+        ],
+        &[["T3.z()", "calls", "User.given()"]],
+        &[
+            ["T.z()", "calls", "User.given()"],
+            ["T2.z()", "calls", "User.given()"],
+        ],
+    );
+}

@@ -13,7 +13,7 @@ use arborist::Node;
 use gostd::strings::equal_fold;
 
 use super::builder::{
-    Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk_kinds,
+    Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
 };
 use super::extract::{CallText, Def, INDIRECT_RECV, Imp, Result};
 use super::golang::field_text;
@@ -862,6 +862,7 @@ fn java_calls_in(
         inherited: init,
     };
     let mask = *JAVA_CALL_KINDS.get().expect("register_kinds");
+    let locals = java_local_types(body, src);
     let mut skip = Vec::new();
     for body in anon.iter().filter_map(|n| child_by_kind(*n, "class_body")) {
         java_member_spans(body, &mut skip);
@@ -897,6 +898,15 @@ fn java_calls_in(
             let object = c.child_by_field_name("object");
             // Upstream binds no bare call to a builtin global's name (`set(x)`, `max(a, b)`).
             if object.is_none() && MD_BUILTIN_GLOBALS.contains(&&*node_text(name, src)) {
+                return true;
+            }
+            // #931: a method of a local or an anonymous class around the call hides the caller's.
+            let mut around = (locals.iter()).filter(|t| t.span.contains(&c.start_byte()));
+            if object.is_none()
+                && around
+                    .clone()
+                    .any(|t| t.methods.contains(&*node_text(name, src)))
+            {
                 return true;
             }
             let mut recv = recv_text(Some(c), Some(name), src);
@@ -946,10 +956,56 @@ fn java_calls_in(
                         .count()
                 });
                 b.res.java_ovl.push(format!("c {n} {argc}"));
+                if object.is_none() && around.any(|t| t.open) {
+                    b.res.java_ovl.push(format!("l {n}"));
+                }
             }
         }
         true
     });
+}
+
+/// A local or an anonymous class: its bytes, the methods that it declares, and whether it can
+/// inherit others.
+struct LocalType {
+    span: std::ops::Range<u32>,
+    methods: HashSet<String>,
+    open: bool,
+}
+
+fn java_local_types(code: Node<'_>, src: &[u8]) -> Vec<LocalType> {
+    let mut out = Vec::new();
+    walk(Some(code), |n| {
+        let body = match n.kind() {
+            "object_creation_expression" => child_by_kind(n, "class_body"),
+            "class_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "interface_declaration" => n.child_by_field_name("body"),
+            _ => None,
+        };
+        if let Some(body) = body {
+            let members = (0..body.named_child_count()).filter_map(|i| body.named_child(i));
+            out.push(LocalType {
+                span: body.start_byte()..body.end_byte(),
+                methods: members
+                    .filter(|m| m.kind() == "method_declaration")
+                    .map(|m| field_text(m, "name", src))
+                    .collect(),
+                open: n.kind() != "class_declaration"
+                    || n.child_by_field_name("superclass").is_some()
+                    || n.child_by_field_name("interfaces").is_some(),
+            });
+        }
+        true
+    });
+    out
+}
+
+/// #931: the calls of `r` in a local type that can inherit the method (`l` lines).
+pub(crate) fn jvm_local_calls(r: &Result) -> HashSet<usize> {
+    let lines = r.java_ovl.iter().filter_map(|s| s.strip_prefix("l "));
+    lines.filter_map(|n| n.parse().ok()).collect()
 }
 
 /// Upstream `_java_method_reference`: the receiver and the name of `svc::run`; `None` for
@@ -2143,8 +2199,13 @@ pub(crate) fn resolve_java_chains(
             }
         }
     }
+    // The types that each type extends or implements.
+    let mut heritage: HashMap<&str, Vec<&str>> = HashMap::new();
     for p in edges {
         for e in p {
+            if matches!(e.relation, Relation::INHERITS | Relation::IMPLEMENTS) {
+                heritage.entry(&e.source).or_default().push(&e.target);
+            }
             if e.relation != Relation::CONTAINS {
                 continue;
             }
@@ -2330,10 +2391,63 @@ pub(crate) fn resolve_java_chains(
         }
         String::new()
     };
+    // The class of a method, or the type itself that an initializer sets up.
+    let class_of = |caller: &str| -> String {
+        let class = text(owner, caller);
+        if class.is_empty() || parent.contains_key(caller) {
+            return caller.to_string();
+        }
+        class.to_string()
+    };
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (id, p) in &parent {
+        children.entry(p).or_default().push(id);
+    }
+    let nested_in = |t: &str, name: &str| -> Option<String> {
+        let mut hit = (children.get(t)?.iter()).filter(|id| node_label.get(**id) == Some(&name));
+        let first = hit.next()?;
+        hit.next().is_none().then(|| first.to_string())
+    };
+    // #931: the type `name` that a type around `near`, the innermost first, declares or inherits: it
+    // hides the types of the package and the imports. "" when two are inherited.
+    let member_type = |name: &str, near: &str| -> Option<String> {
+        let mut class = class_of(near);
+        // Bounded so ids that own each other can't hang.
+        for _ in 0..64 {
+            let (mut level, mut seen) = (vec![class.as_str()], HashSet::new());
+            while !level.is_empty() {
+                let mut hits: Vec<&str> = (level.iter())
+                    .filter_map(|t| children.get(t))
+                    .flatten()
+                    .copied()
+                    .filter(|id| node_label.get(id) == Some(&name))
+                    .collect();
+                hits.sort();
+                hits.dedup();
+                if !hits.is_empty() {
+                    let one = <[&str; 1]>::try_from(hits);
+                    return Some(one.map_or(String::new(), |[id]| id.to_string()));
+                }
+                level = (level.iter())
+                    .filter_map(|t| heritage.get(t))
+                    .flatten()
+                    .copied()
+                    .filter(|t| seen.insert(*t))
+                    .collect();
+            }
+            class = parent.get(class.as_str())?.to_string();
+        }
+        None
+    };
     // The answer by name and near file: a name such as `Builder` has many definitions.
     let named: RefCell<HashMap<(String, String), String>> = RefCell::default();
     let type_named = |name: &str, near: &str| -> String {
         let near_file = text(id_file, near);
+        if types.get(name).is_some_and(|defs| defs.len() > 1)
+            && let Some(id) = member_type(name, near)
+        {
+            return id;
+        }
         let mut named = named.borrow_mut();
         (named.entry((name.to_string(), near_file.to_string())))
             .or_insert_with(|| find_type(name, near_file))
@@ -2405,23 +2519,6 @@ pub(crate) fn resolve_java_chains(
                 .collect();
         }
         None
-    };
-    // The class of a method, or the type itself that an initializer sets up.
-    let class_of = |caller: &str| -> String {
-        let class = text(owner, caller);
-        if class.is_empty() || parent.contains_key(caller) {
-            return caller.to_string();
-        }
-        class.to_string()
-    };
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (id, p) in &parent {
-        children.entry(p).or_default().push(id);
-    }
-    let nested_in = |t: &str, name: &str| -> Option<String> {
-        let mut hit = (children.get(t)?.iter()).filter(|id| node_label.get(**id) == Some(&name));
-        let first = hit.next()?;
-        hit.next().is_none().then(|| first.to_string())
     };
     let chain_type = |enc: &str, caller: &str| -> String {
         let links: Vec<&str> = enc.split('.').collect();
