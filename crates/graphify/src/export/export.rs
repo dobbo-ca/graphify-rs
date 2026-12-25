@@ -115,6 +115,9 @@ pub(super) struct JsonNode {
     pub(super) id: String,
     pub(super) label: String,
     pub(super) file_type: String,
+    /// Upstream's `type` and `external` of an import stub (#789); see [`import_stubs`].
+    pub(super) node_type: String,
+    pub(super) external: bool,
     pub(super) source_file: String,
     pub(super) source_location: String,
     pub(super) community: Option<i64>,
@@ -128,6 +131,8 @@ gostd::json_fields!(decode JsonNode, "export.jsonNode", {
     id => "id",
     label => "label",
     file_type => "file_type",
+    node_type => "type" omitempty,
+    external => "external" omitempty,
     source_file => "source_file",
     source_location => "source_location" omitempty,
     community => "community",
@@ -440,11 +445,17 @@ pub(super) fn write_json(
     w.write_all(&env[..at])?;
     w.write_all(b"\n  \"nodes\": ")?;
     let ids = g.node_ids();
+    let stubs = import_stubs(edges);
     write_chunks(w, ids.len(), workers, chunk, &|b, i| {
         let n = g.node(&ids[i]).expect("node of node_ids");
         let mut jn = to_json_node(n, &nc);
         if let Some(c) = jn.community {
             jn.community_name.clone_from(&names[&c]);
+        }
+        // Upstream `_mint_external_stub`, derived again on every write as there.
+        if jn.source_file.is_empty() && jn.file_type == "concept" && stubs.contains(n.id.as_str()) {
+            jn.node_type = "external".to_string();
+            jn.external = true;
         }
         append_json_node(b, &jn)
     })?;
@@ -455,6 +466,20 @@ pub(super) fn write_json(
     w.write_all(b",\n")?;
     w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
     Ok(())
+}
+
+/// The targets of the relations upstream mints an external stub for (`_EXTERNAL_STUB_RELATIONS`).
+fn import_stubs(edges: &[Edge]) -> std::collections::HashSet<&str> {
+    edges
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.relation.as_str(),
+                "imports" | "imports_from" | "re_exports"
+            )
+        })
+        .map(|e| e.target.as_str())
+        .collect()
 }
 
 /// Upstream `build.has_parallel_links` for an undirected graph (graph.json always says
@@ -530,6 +555,13 @@ fn append_json_node(b: &mut Vec<u8>, n: &JsonNode) -> Result<(), JsonError> {
     append_json_string(b, &n.label);
     b.extend_from_slice(b",\n      \"file_type\": ");
     append_json_string(b, &n.file_type);
+    if !n.node_type.is_empty() {
+        b.extend_from_slice(b",\n      \"type\": ");
+        append_json_string(b, &n.node_type);
+    }
+    if n.external {
+        b.extend_from_slice(b",\n      \"external\": true");
+    }
     b.extend_from_slice(b",\n      \"source_file\": ");
     append_json_string(b, &n.source_file);
     if !n.source_location.is_empty() {
@@ -612,6 +644,8 @@ pub(super) fn to_json_node(n: &Node, nc: &HashMap<Text, i64>) -> JsonNode {
         id: n.id.to_string(),
         label: n.label.to_string(),
         file_type: n.file_type.to_string(),
+        node_type: String::new(),
+        external: false,
         source_file: n.source_file.to_string(),
         source_location: n.source_location.to_string(),
         community: comm,

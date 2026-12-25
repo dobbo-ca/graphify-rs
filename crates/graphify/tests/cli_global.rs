@@ -325,3 +325,42 @@ fn parallel_links_of_a_multigraph_survive_merge_and_global_add() {
     );
     assert!(r.stdout.contains("4 edges"), "{}", r.stdout);
 }
+
+#[test]
+fn built_import_stubs_are_external_and_unify() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let graphs: Vec<_> = ["a", "b"]
+        .iter()
+        .map(|repo| {
+            dir.write(
+                &format!("{repo}/app.py"),
+                "import os\n\ndef f():\n    pass\n",
+            );
+            let path = dir.join(repo);
+            ok_in(dir.path(), &["build", s(&path)], &home);
+            path.join("graphify-out/graph.json")
+        })
+        .collect();
+    let first = read(&graphs[0]);
+    assert_eq!(first.matches(r#""external":true"#).count(), 1, "{first}");
+    assert!(
+        first.contains(r#""type":"external","external":true,"source_file":"""#),
+        "{first}"
+    );
+    let out = dir.join("merged.json");
+    ok_in(
+        dir.path(),
+        &[
+            "merge-graphs",
+            s(&graphs[0]),
+            s(&graphs[1]),
+            "--out",
+            s(&out),
+        ],
+        &home,
+    );
+    let merged = read(&out);
+    assert_eq!(merged.matches(r#""id":"os""#).count(), 1, "{merged}");
+    assert!(!merged.contains("::os"), "{merged}");
+}
