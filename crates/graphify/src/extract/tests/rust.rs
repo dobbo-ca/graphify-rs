@@ -6390,3 +6390,41 @@ fn test_rust_parking_lot_guard_is_read_through() {
         assert_eq!(call_files(&files, "go()"), ["src/db.rs"], "{app}");
     }
 }
+
+// D-413 (#751): a rename at one crate root says nothing about `crate::` under another.
+#[test]
+fn test_rust_rename_at_the_root_of_another_crate_is_not_read() {
+    let other = (
+        "store/src/lib.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let mine = (
+        "app/src/store.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let jobs = (
+        "app/src/jobs.rs",
+        "use crate::store::Pg;\nfn go(p: &Pg) { p.flush(); }\n",
+    );
+    let main = ("app/src/main.rs", "use acme_store as store;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [
+        ("store", "acme-store", &[]),
+        ("app", "app", &["acme-store"]),
+    ];
+    let lib = ("app/src/lib.rs", "pub mod store;\npub mod jobs;\n");
+    let got = run_crates(&[other, mine, jobs, main, lib], &pkgs);
+    let calls = |got: &Extraction| -> Vec<String> {
+        got.edges
+            .iter()
+            .filter(|e| e.relation == Relation::CALLS)
+            .map(|e| got.nodes.iter().find(|n| n.id == e.target).unwrap())
+            .map(|n| n.source_file.to_string())
+            .collect()
+    };
+    assert_eq!(calls(&got), ["app/src/store.rs"]);
+    // Both roots mount the caller, and one renames: the path has two meanings.
+    let lib = ("app/src/lib.rs", "pub mod store;\npub mod jobs;\n");
+    let main = ("app/src/main.rs", "use acme_store as store;\nmod jobs;\n");
+    let got = run_crates(&[other, mine, jobs, main, lib], &pkgs);
+    assert_eq!(calls(&got), Vec::<String>::new());
+}

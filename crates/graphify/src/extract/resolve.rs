@@ -4461,27 +4461,37 @@ impl RsCrates {
                 .contains(&lib)
                 .then(|| self.module_of(&lib, &format!("crate{rest}"), corpus))?;
         }
-        // `pub use my_core as core;` at the crate root: `crate::core::db` is `my_core::db`.
+        // `pub use my_core as core;` at the crate root: `crate::core::db` is `my_core::db`. Only
+        // the roots that mount `from` say so, and all of them.
         if let Some(below) = path.strip_prefix("crate::") {
             let (name, rest) = below.split_at(below.find("::").unwrap_or(below.len()));
-            let renamed: Vec<(&String, &str)> = rs_module_files(from, "crate", corpus)
-                .iter()
-                .filter_map(|root| {
-                    let (key, uses) = self.uses.get_key_value(&(root.clone(), name.to_string()))?;
-                    match uses.as_slice() {
+            let renamed: Vec<Option<(String, &str)>> = self
+                .roots(from, corpus)
+                .into_iter()
+                .map(|root| {
+                    let key = (root, name.to_string());
+                    match self.uses.get(&key)?.as_slice() {
                         [u] if !u.cfg
                             && u.path.is_empty()
                             && u.root.is_empty()
-                            && self.in_corpus(root, &u.orig) =>
+                            && self.in_corpus(&key.0, &u.orig) =>
                         {
-                            Some((&key.0, u.orig.as_str()))
+                            Some((key.0, u.orig.as_str()))
                         }
                         _ => None,
                     }
                 })
                 .collect();
-            if let [(root, package)] = renamed.as_slice() {
+            if let Some(Some((root, package))) = renamed.first()
+                && renamed
+                    .iter()
+                    .all(|r| r.as_ref().is_some_and(|(_, p)| p == package))
+            {
                 return self.module_of(root, &format!("{package}{rest}"), corpus);
+            }
+            // One root renames the name and another does not: the path has two meanings.
+            if renamed.iter().any(Option::is_some) {
+                return None;
             }
         }
         // With no `lib.rs` or `main.rs` in the corpus there is no declaration to follow.
