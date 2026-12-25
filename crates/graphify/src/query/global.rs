@@ -163,6 +163,10 @@ fn load(path: &Path) -> Result<Simple, Error> {
                 .ok_or_else(|| bad("a link without a source and target"))
         };
         let (u, v) = (end("_src", "source")?, end("_tgt", "target")?);
+        // A false flag is not proof: `merge-driver` copies it over parallel links (D-116).
+        if !g.multi && g.pairs.contains_key(&g.key(&u, &v, &attrs)) {
+            g.make_multi();
+        }
         g.add_edge(u, v, attrs);
     }
     Ok(g)
@@ -637,7 +641,8 @@ impl Global {
 
 /// Upstream `prune_repo_from_graph`: drops the nodes tagged `tag` and their edges. A stub of
 /// `tag` (no `source_file`) that another node's link reaches is shared: it stays, in the form of
-/// upstream's external nodes (no prefix, no `repo`).
+/// upstream's external nodes (no prefix, no `repo`). It keeps the prefix if a node of another
+/// label has the bare id, and goes with the last link to it.
 fn prune(g: &mut Simple, tag: &str) -> usize {
     let own = |a: &Attrs| matches!(a.get("repo"), Some(Value::String(r)) if r == tag);
     let mut next: HashMap<&str, Vec<&str>> = HashMap::new();
@@ -664,14 +669,21 @@ fn prune(g: &mut Simple, tag: &str) -> usize {
         .into_iter()
         .map(|id| {
             let to = match id.strip_prefix(&prefix) {
-                Some(local) if own(&g.nodes[id]) => local,
+                Some(local)
+                    if own(&g.nodes[id])
+                        && g.nodes
+                            .get(local)
+                            .is_none_or(|a| text(a, "label") == text(&g.nodes[id], "label")) =>
+                {
+                    local
+                }
                 _ => id,
             };
             (id.to_string(), to.to_string())
         })
         .collect();
 
-    let removed = g.ids.len() - names.len();
+    let mut removed = g.ids.len() - names.len();
     let mut kept = Simple {
         graph: std::mem::take(&mut g.graph),
         multi: g.multi,
@@ -687,11 +699,29 @@ fn prune(g: &mut Simple, tag: &str) -> usize {
         }
         kept.add_node(to, attrs);
     }
+    let mut lost = HashSet::new();
     for (u, v, attrs) in std::mem::take(&mut g.edges) {
-        if let (Some(u), Some(v)) = (names.get(&u), names.get(&v)) {
-            kept.add_edge(u.clone(), v.clone(), attrs);
+        match (names.get(&u), names.get(&v)) {
+            (Some(u), Some(v)) => kept.add_edge(u.clone(), v.clone(), attrs),
+            (u, v) => lost.extend(u.into_iter().chain(v).cloned()),
         }
     }
+    // A stub kept by an earlier prune goes when this one takes its last link. Upstream's
+    // `external` nodes stay.
+    for (u, v, _) in &kept.edges {
+        lost.remove(u);
+        lost.remove(v);
+    }
+    let nodes = &kept.nodes;
+    lost.retain(|id| {
+        let a = &nodes[id];
+        !a.contains_key("repo")
+            && text(a, "source_file").is_empty()
+            && !matches!(a.get("external"), Some(Value::Bool(true)))
+    });
+    removed += lost.len();
+    kept.ids.retain(|id| !lost.contains(id));
+    kept.nodes.retain(|id, _| !lost.contains(id));
     *g = kept;
     removed
 }

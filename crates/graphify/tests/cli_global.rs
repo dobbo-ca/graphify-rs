@@ -214,9 +214,46 @@ fn global_readd_and_remove_keep_other_repos_links_to_a_shared_stub() {
     let graph = read(&global);
     assert!(graph.contains(kept), "{graph}");
     assert!(!graph.contains("a::"), "{graph}");
-    // The last repo takes its links with it.
+    // The last repo takes its links with it, and the stub kept for them.
     run(&["global", "remove", "b"]);
-    assert!(!read(&global).contains("::"));
+    let graph = read(&global);
+    assert!(!graph.contains(r#""id""#), "{graph}");
+}
+
+#[test]
+fn global_remove_does_not_merge_stubs_of_different_labels() {
+    let dir = TempDir::new();
+    let home = [("HOME", s(dir.path()))];
+    let run = |args: &[&str]| ok_in(dir.path(), args, &home).stdout;
+    for (repo, label) in [
+        ("q1", "UUID"),
+        ("q2", "UUID"),
+        ("q3", "Uuid"),
+        ("q4", "Uuid"),
+    ] {
+        let graph = format!(
+            r#"{{"nodes":[{{"id":"k","label":"{repo}","source_file":"m.py"}},
+{{"id":"uuid","label":"{label}","source_file":""}}],
+"links":[{{"source":"k","target":"uuid","relation":"inherits"}}]}}"#
+        );
+        let path = dir.write(&format!("{repo}/graphify-out/graph.json"), &graph);
+        run(&["global", "add", s(&path)]);
+    }
+    run(&["global", "remove", "q1"]);
+    run(&["global", "remove", "q3"]);
+    let graph = read(&dir.join(".graphify/global-graph.json"));
+    for want in [
+        r#""source":"q2::k","target":"uuid""#,
+        r#""source":"q4::k","target":"q3::uuid""#,
+        r#""id":"uuid","label":"UUID""#,
+        r#""id":"q3::uuid","label":"Uuid""#,
+    ] {
+        assert!(graph.contains(want), "{want} in {graph}");
+    }
+    run(&["global", "remove", "q2"]);
+    run(&["global", "remove", "q4"]);
+    let graph = read(&dir.join(".graphify/global-graph.json"));
+    assert!(!graph.contains(r#""id""#), "{graph}");
 }
 
 #[test]
@@ -276,4 +313,15 @@ fn parallel_links_of_a_multigraph_survive_merge_and_global_add() {
         assert_eq!(text.matches(r#""relation":"calls""#).count(), 2, "{text}");
         assert!(text.contains(r#""relation":"references""#), "{text}");
     }
+
+    // A false flag over parallel links (`merge-driver` writes one) drops none.
+    let unflagged = graph.replace(r#""multigraph":true"#, r#""multigraph":false"#);
+    let c = dir.write("c/graphify-out/graph.json", &unflagged);
+    let out = dir.join("unflagged.json");
+    let r = ok_in(
+        dir.path(),
+        &["merge-graphs", s(&b), s(&c), "--out", s(&out)],
+        &[],
+    );
+    assert!(r.stdout.contains("4 edges"), "{}", r.stdout);
 }
