@@ -6258,21 +6258,27 @@ fn test_rust_wrapper_impl_with_a_met_bound_takes_the_call() {
 #[test]
 fn test_rust_blanket_impl_comes_before_a_later_inherent_method() {
     let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
-    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn owned(mut p: Pg) { p.flush(); }\nfn by_mut(p: &mut Pg) { p.flush(); }\n";
+    let app = "use crate::db::Pg;\nuse crate::ext::G;\nfn owned(mut p: Pg) { p.flush(); }\n\
+        fn by_mut(p: &mut Pg) { p.flush(); }\nfn by_ref(p: &Pg) { p.flush(); }\n\
+        struct H<'a> { m: &'a mut Pg, r: &'a Pg }\n\
+        impl H<'_> { fn field_mut(&mut self) { self.m.flush(); } fn field_ref(&self) { self.r.flush(); } }\n";
     let value = "pub trait G: Sized { fn flush(self); }\nimpl<T> G for T { fn flush(self) {} }";
     let default = "pub trait G: Sized { fn flush(self) {} }\nimpl<T> G for T {}";
     let by_ref = "pub trait G { fn flush(&self); }\nimpl<T> G for T { fn flush(&self) {} }";
     let mutable = "pub trait G { fn flush(&mut self) {} }\nimpl<T> G for T {}";
     let excluded =
         "pub trait G: Sized { fn flush(self) {} }\npub trait B {}\nimpl<T: B> G for T {}";
-    for (ext, inherent, owned, by_mut) in [
-        (value, "&self", false, false),
-        (default, "&self", false, false),
-        (by_ref, "&self", true, true),
-        (by_ref, "&mut self", false, true),
-        (mutable, "&self", true, false),
-        (mutable, "self", true, false),
-        (excluded, "&self", true, true),
+    let arc = "pub trait G { fn flush(self: std::sync::Arc<Self>) {} }\nimpl<T> G for T {}";
+    for (ext, inherent, binds) in [
+        (value, "&self", [false, false, true]),
+        (value, "self", [true, false, false]),
+        (default, "&self", [false, false, true]),
+        (by_ref, "&self", [true, false, true]),
+        (by_ref, "&mut self", [false, true, false]),
+        (mutable, "&self", [true, false, true]),
+        (mutable, "self", [true, false, false]),
+        (excluded, "&self", [true, true, true]),
+        (arc, "&self", [true, true, true]),
     ] {
         let db = format!("pub struct Pg;\nimpl Pg {{ pub fn flush({inherent}) {{}} }}\n");
         let files = [
@@ -6281,7 +6287,14 @@ fn test_rust_blanket_impl_comes_before_a_later_inherent_method() {
             ("src/ext.rs", ext),
             ("src/app.rs", app),
         ];
-        for (caller, binds) in [("owned()", owned), ("by_mut()", by_mut)] {
+        let callers = [
+            ("owned()", binds[0]),
+            ("by_mut()", binds[1]),
+            ("by_ref()", binds[2]),
+            ("H.field_mut()", binds[1]),
+            ("H.field_ref()", binds[2]),
+        ];
+        for (caller, binds) in callers {
             let want = if binds { vec!["src/db.rs"] } else { vec![] };
             assert_eq!(
                 call_files(&files, caller),
@@ -6289,6 +6302,97 @@ fn test_rust_blanket_impl_comes_before_a_later_inherent_method() {
                 "{ext} {inherent} {caller}"
             );
         }
+    }
+}
+
+// D-412 (#836): on a plain receiver a blanket `impl` counts only when the type has each trait of
+// its bounds, and only when the caller can name its trait.
+#[test]
+fn test_rust_blanket_impl_needs_its_bounds_and_its_trait() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod ext;\npub mod prelude;\npub mod app;\n",
+    );
+    let prelude = ("src/prelude.rs", "pub use crate::ext::G as X;\n");
+    let base = "use crate::db::Pg;\n";
+    let used = "use crate::db::Pg;\nuse crate::ext::G;\n";
+    let g = "pub trait G: Sized { fn flush(self) {} }\n";
+    let b = "pub trait B {}\n";
+    for (bounds, extra, import, binds) in [
+        ("<T: Iterator>", "", used, true),
+        ("<T> where T: Future", "", used, true),
+        ("<T: std::fmt::Display>", "", used, true),
+        ("<T: Fn(&mut u8) + Send + 'static>", "", used, true),
+        ("<T: Deref<Target = u8>>", "", used, true),
+        ("<T: Send + Clone>", "", used, false),
+        (
+            "<T: std::fmt::Display>",
+            "impl std::fmt::Display for crate::db::Pg {}",
+            used,
+            false,
+        ),
+        ("<T: Bb>", "use self::B as Bb;", used, true),
+        (
+            "<T: Bb>",
+            "use self::B as Bb;\nimpl B for crate::db::Pg {}",
+            used,
+            false,
+        ),
+        (
+            "<T: B>",
+            "use self::B as Bb;\nimpl Bb for crate::db::Pg {}",
+            used,
+            false,
+        ),
+        ("<T>", "", base, true),
+        (
+            "<T>",
+            "",
+            "use crate::db::Pg;\nuse std::collections::*;\n",
+            true,
+        ),
+        ("<T>", "", "use crate::db::*;\n", true),
+        (
+            "<T>",
+            "",
+            "use crate::db::Pg;\nthread_local! { static A: u8 = 0; }\n",
+            true,
+        ),
+        (
+            "<T>",
+            "",
+            "use crate::db::Pg;\nuse crate::prelude::*;\n",
+            false,
+        ),
+        (
+            "<T>",
+            "",
+            "use crate::db::Pg;\nuse crate::prelude::X as _;\n",
+            false,
+        ),
+        ("<T>", "", "use crate::db::Pg;\nuse crate::ext::*;\n", false),
+    ] {
+        let (params, clause) = bounds.split_once(" where ").unwrap_or((bounds, ""));
+        let clause = match clause {
+            "" => String::new(),
+            c => format!("where {c}"),
+        };
+        let ext = format!("{g}{b}{extra}\nimpl{params} G for T {clause} {{}}\n");
+        let db = "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n";
+        let app = format!("{import}fn go(p: Pg) {{ p.flush(); }}\n");
+        let files = [
+            lib,
+            ("src/db.rs", db),
+            prelude,
+            ("src/ext.rs", &ext),
+            ("src/app.rs", &app),
+        ];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(
+            call_files(&files, "go()"),
+            want,
+            "{bounds} {extra} {import}"
+        );
     }
 }
 

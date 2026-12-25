@@ -3455,6 +3455,9 @@ struct RsCrates {
     /// A method name to the [`RsCrates::trait_impls`] that write it on a wrapper, with its
     /// `self` there.
     written: HashMap<String, Vec<(usize, char)>>,
+    /// A method name to the blanket [`RsCrates::trait_impls`] that give it, written or by a
+    /// default, with its `self`. No more than [`RS_BLANKETS`] and one.
+    blankets: HashMap<String, Vec<(usize, char)>>,
     /// A trait name to the [`RsCrates::trait_impls`] of it on a wrapper or on every type.
     of_trait: HashMap<String, Vec<usize>>,
     /// A type and a trait that an `impl` of that type gives it.
@@ -3539,7 +3542,7 @@ struct RsTraitImpl {
     /// 1: the type is a type parameter, so every type and every wrapper. 2: it is a reference to
     /// one (`&T`), which reaches a wrapper only by a method that takes `self` by value.
     blanket: u8,
-    /// Each written method with its `self` (see `rust_self_kind`).
+    /// Each written method with its `self` (see `rs_probe_kind`).
     methods: Vec<(char, String)>,
     /// The traits that the type parameter must have: the type itself when `blanket`, else the one
     /// inside the wrapper.
@@ -3552,6 +3555,32 @@ struct RsTraitImpl {
     /// name it by.
     names: Vec<String>,
 }
+
+/// How many blanket `impl`s of one method name, or of one trait of a bound, are read.
+const RS_BLANKETS: usize = 64;
+
+/// Traits that a corpus type may have with no `impl` to read: auto ones and the derivable ones.
+const RS_MAY_HOLD: [&str; 19] = [
+    "Send",
+    "Sync",
+    "Sized",
+    "Unpin",
+    "Any",
+    "UnwindSafe",
+    "RefUnwindSafe",
+    "Clone",
+    "Copy",
+    "Debug",
+    "Default",
+    "PartialEq",
+    "Eq",
+    "PartialOrd",
+    "Ord",
+    "Hash",
+    "Serialize",
+    "Deserialize",
+    "DeserializeOwned",
+];
 
 /// The methods a `derive` gives.
 const RS_DERIVED: [&str; 7] = ["fmt", "eq", "ne", "cmp", "partial_cmp", "clone", "hash"];
@@ -3733,8 +3762,17 @@ impl RsCrates {
                 _ if matches!(i.ty.as_str(), "Arc" | "Rc" | "Box") => RS_POINTER,
                 _ => 0,
             };
-            if i.blanket == 0 {
-                self.concrete.insert((i.ty.clone(), i.of.clone()));
+            // `use B as Bb;`: a bound `Bb` is the corpus trait `B`.
+            for b in &mut i.bounds {
+                if !self.type_files.contains_key(b)
+                    && let Some(of) = stands_for
+                        .get(b.as_str())
+                        .into_iter()
+                        .flatten()
+                        .find(|of| self.type_files.contains_key(**of))
+                {
+                    *b = (*of).to_string();
+                }
             }
             // A `type` or `use .. as` chain of 16 names at most.
             i.traits = vec![i.of.clone()];
@@ -3750,6 +3788,11 @@ impl RsCrates {
                     }
                 }
                 next += 1;
+            }
+            if i.blanket == 0 {
+                for t in &i.traits {
+                    self.concrete.insert((i.ty.clone(), t.clone()));
+                }
             }
             if i.blanket != 0 {
                 i.names.clone_from(&i.traits);
@@ -3771,6 +3814,37 @@ impl RsCrates {
                 }
                 for (on, m) in &i.methods {
                     self.written.entry(m.clone()).or_default().push((at, *on));
+                }
+            }
+        }
+        // Cut at one past the limit, so that the lists and the work to make them stay short.
+        let mut of_blanket: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (at, i) in impls
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, i))| i.blanket == 1)
+        {
+            for (on, m) in &i.1.methods {
+                let list = self.blankets.entry(m.clone()).or_default();
+                if list.len() <= RS_BLANKETS {
+                    list.push((at, *on));
+                }
+            }
+            for t in &i.1.traits {
+                let list = of_blanket.entry(t).or_default();
+                if list.len() <= RS_BLANKETS {
+                    list.push(at);
+                }
+            }
+        }
+        for (m, traits) in &self.default_traits {
+            for (tr, on) in traits {
+                for at in of_blanket.get(tr.as_str()).into_iter().flatten() {
+                    let list = self.blankets.entry(m.clone()).or_default();
+                    if list.len() > RS_BLANKETS {
+                        break;
+                    }
+                    list.push((*at, *on));
                 }
             }
         }
@@ -3815,39 +3889,61 @@ impl RsCrates {
                 })
                 // A blanket one only of a trait that the caller can name.
                 && (i.blanket == 0 || self.may_name(caller, file, &i.names, near))
-                && self.meets(i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
+                && self.meets(false, i.blanket != 0, kinds, ty, &i.bounds, &mut memo)
         })
     }
 
     /// Whether `rustc` tries the method `m` that a blanket `impl<T> Tr for T` gives `ty` before
-    /// an inherent one, the latest of which has the rank `last` in the probe `order`.
+    /// an inherent one, the latest of which has the rank `last` in the probe `order`. An `impl`
+    /// with no bound is also one for a `reference` to `ty`, which comes before every method of
+    /// `ty` but the one that takes the reference (rank 0).
+    #[allow(clippy::too_many_arguments)]
     fn blanket_first(
         &self,
         ty: &str,
         m: &str,
         order: &str,
         last: usize,
+        reference: bool,
         caller: &str,
         near: &[(&str, &str)],
+        corpus: &Corpus,
     ) -> bool {
-        let written = self.written.get(m).into_iter().flatten().copied();
-        let defaults = self
-            .default_traits
-            .get(m)
-            .into_iter()
-            .flatten()
-            .flat_map(|(tr, on)| {
-                let impls = self.of_trait.get(tr).into_iter().flatten();
-                impls.map(move |at| (*at, *on))
-            });
+        let Some(list) = self.blankets.get(m).filter(|_| last > 0) else {
+            return false;
+        };
+        // ponytail: more blanket `impl`s of one name than this block the edge, unread.
+        if list.len() > RS_BLANKETS {
+            return true;
+        }
         let mut memo = HashMap::new();
-        written.chain(defaults).any(|(at, on)| {
-            let (file, i) = &self.trait_impls[at];
-            i.blanket == 1
-                && order.find(on).is_some_and(|rank| rank < last)
-                && self.may_name(caller, file, &i.names, near)
-                && self.meets(false, 0, ty, &i.bounds, &mut memo)
+        list.iter().any(|(at, on)| {
+            let (file, i) = &self.trait_impls[*at];
+            order
+                .find(*on)
+                .is_some_and(|rank| rank < last || reference && i.bounds.is_empty())
+                && self.meets(true, false, 0, ty, &i.bounds, &mut memo)
+                && self.blanket_seen(caller, file, i, near, corpus)
         })
+    }
+
+    /// Whether `caller` can name the trait of the blanket `impl` `i` of the file `from`. A glob
+    /// out of the crate or a macro does not count, unlike [`RsCrates::may_name`].
+    fn blanket_seen(
+        &self,
+        caller: &str,
+        from: &str,
+        i: &RsTraitImpl,
+        near: &[(&str, &str)],
+        corpus: &Corpus,
+    ) -> bool {
+        i.names.iter().any(|t| {
+            let key = (caller.to_string(), t.clone());
+            self.types.contains(&key) || self.named.contains_key(&key)
+        }) || near.iter().any(|(_, n)| i.names.iter().any(|t| t == n))
+            || caller == from
+            || self.in_scope(caller, from, &i.of, &i.names, corpus)
+            || self.near_scope(caller, from, &i.of, near, corpus)
     }
 
     /// Whether `caller` may have one of `traits` in scope for a method call. `false` only when
@@ -3866,9 +3962,11 @@ impl RsCrates {
     }
 
     /// Whether every trait of `bounds` holds for `ty` (`wrapper`: for a wrapper of `kinds` around
-    /// it). A trait out of the corpus may hold for any type.
+    /// it). A trait out of the corpus may hold for any type, unless `strict`: then only one of
+    /// [`RS_MAY_HOLD`] or one that an `impl` of `ty` gives it.
     fn meets<'a>(
         &'a self,
+        strict: bool,
         wrapper: bool,
         kinds: u8,
         ty: &str,
@@ -3876,7 +3974,14 @@ impl RsCrates {
         memo: &mut HashMap<(bool, &'a str), bool>,
     ) -> bool {
         bounds.iter().all(|b| {
-            if !self.type_files.contains_key(b) || !wrapper && ty == b {
+            let std = b.strip_prefix(':');
+            let name = std.unwrap_or(b);
+            if std.is_some() || !self.type_files.contains_key(name) {
+                return !strict
+                    || RS_MAY_HOLD.contains(&name)
+                    || self.concrete.contains(&(ty.to_string(), name.to_string()));
+            }
+            if !wrapper && ty == name {
                 return true;
             }
             if let Some(known) = memo.get(&(wrapper, b.as_str())) {
@@ -3889,14 +3994,27 @@ impl RsCrates {
             // A cycle of bounds holds for nothing.
             memo.insert((wrapper, b), false);
             let held = !wrapper && self.concrete.contains(&(ty.to_string(), b.clone()))
-                || self.of_trait.get(b).into_iter().flatten().any(|at| {
-                    let i = &self.trait_impls[*at].1;
-                    let on = match wrapper {
-                        true => i.kinds & kinds != 0 && i.blanket != 2,
-                        false => i.blanket == 1,
-                    };
-                    on && self.meets(wrapper && i.blanket != 0, kinds, ty, &i.bounds, memo)
-                });
+                || self
+                    .of_trait
+                    .get(b)
+                    .into_iter()
+                    .flatten()
+                    .take(if strict { RS_BLANKETS } else { usize::MAX })
+                    .any(|at| {
+                        let i = &self.trait_impls[*at].1;
+                        let on = match wrapper {
+                            true => i.kinds & kinds != 0 && i.blanket != 2,
+                            false => i.blanket == 1,
+                        };
+                        on && self.meets(
+                            strict,
+                            wrapper && i.blanket != 0,
+                            kinds,
+                            ty,
+                            &i.bounds,
+                            memo,
+                        )
+                    });
             memo.insert((wrapper, b), held);
             held
         })
@@ -4102,7 +4220,7 @@ impl RsCrates {
         &self,
         id: &str,
         caller: &str,
-        by_mut: bool,
+        reference: Option<char>,
         near: &[(&str, &str)],
         corpus: &Corpus,
     ) -> bool {
@@ -4123,22 +4241,33 @@ impl RsCrates {
         // `rustc` tries `self`, then `&self`, then `&mut self`: a default method of a trait of
         // the type can come before the inherent one, with no `impl` method to show it, and so can
         // a blanket `impl`'s method. A `&mut` receiver is taken by `&mut self` as it is, before
-        // both.
-        // ponytail: a `&T` receiver is read as a `T`, so a by-value one also blocks it there.
-        let order = if by_mut { "mvr" } else { "vrm" };
+        // both, and a `&` receiver by `&self`.
+        let order = match reference {
+            Some('\x08') => "mvr",
+            Some(_) => "rvm",
+            None => "vrm",
+        };
         let rank = |on: char| order.find(on).unwrap_or(3);
         let m = label.split_once('.').map_or("", |(_, m)| m);
         if let Some(last) = inherent.iter().map(|on| rank(*on)).max()
-            && (self.blanket_first(ty, m, order, last, caller, near)
-                || self.implers.get(ty).into_iter().flatten().any(|(f, tr)| {
-                    self.of(f) == self.of(file)
-                        && (f == file || !self.types.contains(&(f.clone(), ty.to_string())))
-                        && self
-                            .defaults
-                            .get(&(tr.clone(), m.to_string()))
-                            .is_some_and(|on| rank(*on) < last)
-                        && self.trait_seen(caller, f, tr, near, corpus)
-                }))
+            && (self.blanket_first(
+                ty,
+                m,
+                order,
+                last,
+                reference.is_some(),
+                caller,
+                near,
+                corpus,
+            ) || self.implers.get(ty).into_iter().flatten().any(|(f, tr)| {
+                self.of(f) == self.of(file)
+                    && (f == file || !self.types.contains(&(f.clone(), ty.to_string())))
+                    && self
+                        .defaults
+                        .get(&(tr.clone(), m.to_string()))
+                        .is_some_and(|on| rank(*on) < last)
+                    && self.trait_seen(caller, f, tr, near, corpus)
+            }))
         {
             return false;
         }
@@ -4160,7 +4289,7 @@ impl RsCrates {
         if !own && caller != file {
             if inherent.is_empty()
                 && !impls.iter().any(|i| {
-                    self.in_scope(caller, file, &i.of, corpus)
+                    self.in_scope(caller, file, &i.of, &[], corpus)
                         || self.near_scope(caller, file, &i.of, near, corpus)
                 })
             {
@@ -4188,8 +4317,15 @@ impl RsCrates {
 
     /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
     /// same declaration, not a namesake. For a trait out of the crate, a `use` that names it or a
-    /// glob of this crate, which may re-export it.
-    fn in_scope(&self, caller: &str, from: &str, tr: &str, corpus: &Corpus) -> bool {
+    /// glob of this crate, which may re-export it. `also`: other names a re-export gives it.
+    fn in_scope(
+        &self,
+        caller: &str,
+        from: &str,
+        tr: &str,
+        also: &[String],
+        corpus: &Corpus,
+    ) -> bool {
         let declared = |file: &str, name: &str| {
             let mut out = HashSet::new();
             let mut seen = HashSet::new();
@@ -4206,6 +4342,7 @@ impl RsCrates {
         let aliases = self.named.get(&key).map_or(&[][..], Vec::as_slice);
         if !theirs.is_empty() {
             return std::iter::once(tr)
+                .chain(also.iter().map(String::as_str))
                 .chain(aliases.iter().map(String::as_str))
                 .any(|n| !declared(caller, n).is_disjoint(&theirs));
         }
@@ -4302,7 +4439,7 @@ impl RsCrates {
         corpus: &Corpus,
     ) -> bool {
         caller == file
-            || self.in_scope(caller, file, tr, corpus)
+            || self.in_scope(caller, file, tr, &[], corpus)
             || self.near_scope(caller, file, tr, near, corpus)
     }
 
@@ -5877,11 +6014,6 @@ impl<'a> Binder<'a, '_> {
                     .split('\x05')
                     .filter_map(|u| u.split_once('\x06'))
                     .collect();
-                // Rust: `\x08` marks a receiver written `&mut T`.
-                let by_mut = rs_typed && typed.starts_with('\x08');
-                if by_mut {
-                    typed.remove(0);
-                }
                 let is_new = c.recv == JS_NEW_RECV;
                 if is_new {
                     c.recv.clear();
@@ -6095,6 +6227,14 @@ impl<'a> Binder<'a, '_> {
                         continue;
                     }
                 }
+                // Rust: `\x08` marks a receiver written `&mut T`, `\x10` one written `&T`.
+                let reference = typed
+                    .chars()
+                    .next()
+                    .filter(|c| rs_typed && matches!(c, '\x08' | '\x10'));
+                if reference.is_some() {
+                    typed.remove(0);
+                }
                 // Rust: `\x04` marks a type found behind layers or a type parameter: that or nothing.
                 let strict = typed.starts_with('\x04');
                 if strict {
@@ -6182,7 +6322,7 @@ impl<'a> Binder<'a, '_> {
                     }
                     if cls.len() == 1 && hits.len() == 1 {
                         let rs = &self.rs_crates;
-                        if rust && !rs.method_of(&hits[0], &r.file, by_mut, &near, corpus) {
+                        if rust && !rs.method_of(&hits[0], &r.file, reference, &near, corpus) {
                             continue;
                         }
                         tgt.clone_from(&hits[0]);

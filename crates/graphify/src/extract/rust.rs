@@ -1599,6 +1599,54 @@ fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
     'n'
 }
 
+/// The `self` of `m` as a plain receiver meets it: `a` for one that it does not have
+/// (`self: Arc<Self>`), else as [`rust_self_kind`].
+fn rs_probe_kind(m: Node<'_>, src: &[u8]) -> char {
+    let odd = m.child_by_field_name("parameters").is_some_and(|ps| {
+        (0..ps.named_child_count())
+            .filter_map(|i| ps.named_child(i))
+            .filter(|p| {
+                p.child_by_field_name("pattern")
+                    .is_some_and(|x| node_text(x, src) == "self")
+            })
+            .filter_map(|p| p.child_by_field_name("type"))
+            .any(|t| {
+                let t = node_text(t, src);
+                t.trim_start_matches('&').split_whitespace().last() != Some("Self")
+            })
+    });
+    match odd {
+        true => 'a',
+        false => rust_self_kind(m, src),
+    }
+}
+
+/// The receiver key `key` of a value of the written type `written`, marked `\x08` for `&mut T` and
+/// `\x10` for `&T`: `rustc` probes a reference before the type it points to. A key that already
+/// has a mark of its own stays.
+fn rs_ref_key(written: &str, key: &str) -> String {
+    let Some(t) = written
+        .strip_prefix('&')
+        .filter(|_| !key.is_empty() && !key.starts_with(['\x02', '\x03', '\x04', '\x07']))
+    else {
+        return key.to_string();
+    };
+    let mut t = t.trim_start();
+    if t.starts_with('\'') {
+        t = t
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, r)| r.trim_start());
+    }
+    match t
+        .strip_prefix("mut")
+        .filter(|r| r.starts_with(char::is_whitespace))
+    {
+        Some(r) if r.trim_start().starts_with('&') => key.to_string(),
+        Some(_) => format!("\x08{key}"),
+        None => format!("\x10{key}"),
+    }
+}
+
 /// Names that `Arc`, `Rc` and `Box`, or a trait they implement, answer themselves: a call of one
 /// through a typed receiver may not reach the type inside.
 pub(crate) const RS_POINTER_METHODS: [&str; 19] = [
@@ -2321,8 +2369,9 @@ impl Ex<'_> {
             .filter_map(|(k, ty)| {
                 let (scope, rest) = k.split_once('\0')?;
                 let (name, field) = rest.split_once('\0')?;
+                let written = self.declared.get(k).map_or("", String::as_str);
                 (scope == top.to_string() && self.type_decls.get(name) == Some(&1))
-                    .then(|| format!(".f\t{name}\t{field}\t{ty}"))
+                    .then(|| format!(".f\t{name}\t{field}\t{}", rs_ref_key(written, ty)))
             })
             .collect();
         out.sort();
@@ -2660,13 +2709,7 @@ impl Ex<'_> {
                     ) {
                         // `let x: _` writes no type.
                         (Some(p), Some(mut t)) if node_text(t, src) != "_" => {
-                            // `&mut T`, not `&mut &T`: `&mut self` takes it as it is.
-                            let by_mut = t
-                                .child_by_field_name("type")
-                                .is_some_and(|x| x.kind() != "reference_type")
-                                && (0..t.child_count())
-                                    .filter_map(|i| t.child(i))
-                                    .any(|c| c.kind() == "mutable_specifier");
+                            let as_written = node_text(t, src);
                             // `other: &Self` is the type of the `impl`.
                             let mut inner = t;
                             while inner.kind() == "reference_type"
@@ -2700,21 +2743,19 @@ impl Ex<'_> {
                             {
                                 ty.clear();
                             }
-                            // `\x08`: written `&mut`.
-                            if by_mut && !ty.is_empty() && !ty.starts_with(['\x02', '\x07']) {
-                                ty.insert(0, '\x08');
-                            }
+                            ty = rs_ref_key(&as_written, &ty);
                             // `\x02`: a written type that does not bind, or two of them.
                             let p = node_text(p, src);
                             let at = out
                                 .entry(p.trim_start_matches("r#").to_string())
                                 .or_insert_with(|| ty.clone());
-                            if at.trim_start_matches('\x08') != ty.trim_start_matches('\x08')
+                            let marks = ['\x08', '\x10'];
+                            if at.trim_start_matches(marks) != ty.trim_start_matches(marks)
                                 || ty.is_empty()
                             {
                                 *at = "\x02".to_string();
                             } else if *at != ty {
-                                *at = at.trim_start_matches('\x08').to_string();
+                                *at = at.trim_start_matches(marks).to_string();
                             }
                         }
                         _ => rest.extend(pat),
@@ -2954,7 +2995,7 @@ impl Ex<'_> {
                         {
                             self.rust_method(&name, &id, m, true);
                             // `.D`: a default that a method call can reach, at any depth.
-                            let on = rust_self_kind(m, self.src);
+                            let on = rs_probe_kind(m, self.src);
                             if m.kind() == "function_item" && on != 'n' {
                                 let m = field_text(m, "name", self.src);
                                 self.b.res.rs_mods.push(format!(".D\t{name}\t{m}\t{on}"));
@@ -3080,7 +3121,7 @@ impl Ex<'_> {
                 let name = field_text(m, "name", self.src);
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
-                written_methods.push((name.to_string(), on));
+                written_methods.push((name.to_string(), rs_probe_kind(m, self.src)));
                 let seen_by = (0..m.child_count())
                     .filter_map(|i| m.child(i))
                     .find(|c| c.kind() == "visibility_modifier")
@@ -3128,7 +3169,7 @@ impl Ex<'_> {
         }
         // `.w`: a trait's `impl` as the wrapper check reads it: whether the type is written from
         // `std`, whether it is a type parameter (`1`, `impl<T> Tr for T`) or a reference to one
-        // (`2`, `for &T`), its methods, each after its `self` (see `rust_self_kind`), and the
+        // (`2`, `for &T`), its methods, each after its `self` (see `rs_probe_kind`), and the
         // bounds of the parameter behind the wrappers.
         if let (Some(tr), Some(t)) = (&trait_, n.child_by_field_name("type")) {
             let mut inner = t;
@@ -3149,7 +3190,7 @@ impl Ex<'_> {
             // A reference gives a wrapper only what takes `self` by value.
             let methods: Vec<String> = written_methods
                 .iter()
-                .filter(|(_, on)| blanket != 2 || *on == 'v')
+                .filter(|(_, on)| blanket != 2 || matches!(on, 'v' | 'a'))
                 .map(|(m, on)| format!("{on}{m}"))
                 .collect();
             let methods = methods.join(",");
@@ -3165,9 +3206,16 @@ impl Ex<'_> {
                     !matches!(
                         b.kind(),
                         "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
-                    ) && !rs_std_path(&node_text(**b, self.src))
+                    )
                 })
-                .map(|b| rust_type_name(Some(*b), self.src))
+                .map(|b| {
+                    let name = rust_type_name(Some(*b), self.src);
+                    // `:`: written from `std`, so no namesake of the corpus.
+                    match rs_std_path(&node_text(*b, self.src)) {
+                        true => format!(":{name}"),
+                        false => name,
+                    }
+                })
                 .collect();
             let bounds = bounds.join(",");
             self.b.res.rs_mods.push(format!(
@@ -3250,7 +3298,9 @@ impl Ex<'_> {
             }
             return Some(format!("\x04{}", rs_mark(wrapped, &key)));
         }
-        let ty = self.field_types.get(&at).filter(|t| !t.is_empty()).cloned();
+        let written = self.declared.get(&at).map_or("", String::as_str);
+        let ty = self.field_types.get(&at).filter(|t| !t.is_empty());
+        let ty = ty.map(|t| rs_ref_key(written, t));
         // A declared field of a type that does not bind (`HashMap`, a clash): no edge.
         ty.or_else(|| self.declared.contains_key(&at).then(|| "\x02".to_string()))
     }
