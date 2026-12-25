@@ -193,6 +193,9 @@ impl Marshal for Context {
     fn marshal_json(&self, e: &mut EncodeState) -> Result<(), JsonError> {
         self.0.marshal_json(e)
     }
+    fn is_empty_value(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl Unmarshal for Context {
