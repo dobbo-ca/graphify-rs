@@ -503,8 +503,10 @@ fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<Stri
                     if name == "*" || mods.contains(&name) {
                         continue;
                     }
+                    // Each `use` through the name takes a copy: a path past 256 bytes is not
+                    // followed, so that the facts stay linear in the source.
                     let full = rs_rooted(&path, mods)
-                        .filter(|_| !chosen)
+                        .filter(|p| !chosen && p.len() + orig.len() <= 256)
                         .map(|p| format!("{p}::{orig}"))
                         .unwrap_or_default();
                     let at = out.entry(name).or_insert_with(|| full.clone());
@@ -2850,9 +2852,10 @@ impl Ex<'_> {
                         {
                             self.rust_method(&name, &id, m, true);
                             // `.D`: a default that a method call can reach, at any depth.
-                            if m.kind() == "function_item" && rust_self_kind(m, self.src) != 'n' {
+                            let on = rust_self_kind(m, self.src);
+                            if m.kind() == "function_item" && on != 'n' {
                                 let m = field_text(m, "name", self.src);
-                                self.b.res.rs_mods.push(format!(".D\t{name}\t{m}"));
+                                self.b.res.rs_mods.push(format!(".D\t{name}\t{m}\t{on}"));
                             }
                         }
                     }
@@ -2973,9 +2976,9 @@ impl Ex<'_> {
                 let cfg = std::mem::take(&mut cfg) || cfg_body;
                 self.rust_method(type_name, &type_id, m, false);
                 let name = field_text(m, "name", self.src);
-                written_methods.push(name.to_string());
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
+                written_methods.push((name.to_string(), on));
                 let seen_by = (0..m.child_count())
                     .filter_map(|i| m.child(i))
                     .find(|c| c.kind() == "visibility_modifier")
@@ -3022,7 +3025,8 @@ impl Ex<'_> {
             }
         }
         // `.w`: a trait's `impl` as the wrapper check reads it: whether the type is written from
-        // `std`, whether it is a bare type parameter (`impl<T> Tr for T`), and its methods.
+        // `std`, whether it is a type parameter (`1`, `impl<T> Tr for T`) or a reference to one
+        // (`2`, `for &T`), its methods, and the bounds of the parameter behind the wrappers.
         if let (Some(tr), Some(t)) = (&trait_, n.child_by_field_name("type")) {
             let mut inner = t;
             while inner.kind() == "reference_type"
@@ -3031,11 +3035,40 @@ impl Ex<'_> {
                 inner = x;
             }
             let std = u8::from(rs_std_path(&node_text(inner, self.src)));
-            let blanket =
-                u8::from(t.kind() == "type_identifier" && self.tparams.contains(type_name));
-            let methods = written_methods.join(",");
+            let param = |x: Node<'_>| {
+                x.kind() == "type_identifier" && self.tparams.contains(&*node_text(x, self.src))
+            };
+            let blanket = match (param(t), param(inner)) {
+                (true, _) => 1,
+                (_, true) => 2,
+                _ => 0,
+            };
+            // A reference gives a wrapper only what takes `self` by value.
+            let methods: Vec<&str> = written_methods
+                .iter()
+                .filter(|(_, on)| blanket != 2 || *on == 'v')
+                .map(|(m, _)| m.as_str())
+                .collect();
+            let methods = methods.join(",");
+            let mut arg = inner;
+            while let Some(x) = rs_behind(arg, self.src) {
+                arg = x;
+            }
+            let bounds: Vec<String> = rs_bounds(&[Some(n)], self.src)
+                .get(&*node_text(arg, self.src))
+                .into_iter()
+                .flatten()
+                .filter(|b| {
+                    !matches!(
+                        b.kind(),
+                        "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment"
+                    ) && !rs_std_path(&node_text(**b, self.src))
+                })
+                .map(|b| rust_type_name(Some(*b), self.src))
+                .collect();
+            let bounds = bounds.join(",");
             self.b.res.rs_mods.push(format!(
-                ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}"
+                ".w\t{type_name}\t{tr}\t{std}\t{blanket}\t{methods}\t{bounds}"
             ));
         }
     }

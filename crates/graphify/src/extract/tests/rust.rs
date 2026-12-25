@@ -6144,3 +6144,142 @@ fn test_rust_type_declared_by_a_macro_in_a_body_hides_an_unimported_one() {
         assert_eq!(call_files(&files, "go()"), want, "{body}");
     }
 }
+
+// D-412 (#751): an `impl` on a wrapper takes a call only when `rustc` can pick it there: not from
+// its own trait's method, past an unmet bound, or for a trait the caller cannot name.
+#[test]
+fn test_rust_wrapper_impl_takes_no_call_it_cannot_answer() {
+    let lib = (
+        "src/lib.rs",
+        "pub mod db;\npub mod ext;\npub mod app;\npub mod store;\n",
+    );
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn close(&self) {} pub fn flush(&self) {} }\n",
+    );
+    let store = (
+        "src/store.rs",
+        "pub trait Store { fn get(&self); }\npub trait StoreExt: Store { fn get_all(&self) {} }\nimpl<T: Store + ?Sized> StoreExt for T {}\npub trait Repo { fn find(&self); fn find_all(&self) { self.find() } }\nimpl<T: Repo + ?Sized> Repo for std::sync::Arc<T> { fn find(&self) {} }\n",
+    );
+    let ext = (
+        "src/ext.rs",
+        "pub trait Service { fn close(&self) {} }\nimpl<S: Service + ?Sized> Service for Box<S> {}\npub trait Sink { fn flush(&self) {} }\nimpl<T: Clone> Sink for T {}\n",
+    );
+    let app = (
+        "src/app.rs",
+        "use std::sync::{Arc, Mutex};\nuse crate::db::Pg;\nuse crate::store::{Repo, StoreExt};\nuse crate::ext::Service;\nfn generic<T: StoreExt>(s: Arc<T>) { s.get_all(); }\nfn boxed(s: Box<dyn StoreExt>) { s.get_all(); }\nfn locked(s: Mutex<Box<dyn StoreExt>>) { s.lock().unwrap().get_all(); }\npub struct S { s: Arc<dyn StoreExt>, m: Mutex<Box<dyn StoreExt>> }\nimpl S { fn field(&self) { self.s.get_all(); } fn chain(&self) { self.m.lock().unwrap().get_all(); } }\nfn all(r: Arc<dyn Repo>) { r.find_all(); }\nfn find(r: Arc<dyn Repo>) { r.find(); }\nfn close(p: Arc<Pg>) { p.close(); }\nfn flush(p: Arc<Pg>) { p.flush(); }\n",
+    );
+    let files = [lib, db, store, ext, app];
+    for (caller, want) in [
+        ("generic()", "src/store.rs"),
+        ("boxed()", "src/store.rs"),
+        ("S.field()", "src/store.rs"),
+        ("S.chain()", "src/store.rs"),
+        ("all()", "src/store.rs"),
+        ("find()", "src/store.rs"),
+        ("close()", "src/db.rs"),
+        ("flush()", "src/db.rs"),
+    ] {
+        assert_eq!(call_files(&files, caller), [want], "{caller}");
+    }
+}
+
+// D-412 (#751): a bound that is met, or a trait that the caller can name, still takes the call.
+#[test]
+fn test_rust_wrapper_impl_with_a_met_bound_takes_the_call() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let g = "pub trait G { fn flush(&self) {} }\n";
+    let base = "use std::sync::Arc;\nuse crate::db::Pg;\npub trait B {}\n";
+    let app = "use std::sync::Arc;\nuse crate::db::Pg;\nuse crate::ext::G;\nfn go(p: Arc<Pg>) { p.flush(); }\n";
+    let glob = "use std::sync::Arc;\nuse crate::db::Pg;\nuse crate::ext::*;\nfn go(p: Arc<Pg>) { p.flush(); }\n";
+    for (ext, app, binds) in [
+        ("impl<T: B> G for Arc<T> {}", app, true),
+        ("impl<T: B> G for Arc<T> {}\nimpl B for Pg {}", app, false),
+        (
+            "impl<T> G for Arc<T> where T: B {}\nimpl<T: Clone> B for T {}",
+            app,
+            false,
+        ),
+        ("impl<T: B> G for T {}", app, true),
+        ("impl<T: B> G for T {}\nimpl<T> B for Arc<T> {}", app, false),
+        ("impl<T: std::io::Read> G for Arc<T> {}", app, false),
+        ("impl<T> G for T {}", glob, false),
+    ] {
+        let ext = format!("{base}{g}{ext}\n");
+        let files = [lib, db, ("src/ext.rs", &ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{ext}");
+    }
+}
+
+// D-412 (#751): `impl<T> Tr for &T` comes before the deref, but only for a method that takes
+// `self` by value.
+#[test]
+fn test_rust_reference_impl_takes_a_by_value_call_on_a_wrapper() {
+    let lib = ("src/lib.rs", "pub mod db;\npub mod ext;\npub mod app;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let app = "use std::sync::MutexGuard;\nuse crate::db::Pg;\nuse crate::ext::G;\nfn go(p: MutexGuard<'_, Pg>) { p.flush(); }\n";
+    for (ext, binds) in [
+        (
+            "pub trait G: Sized { fn flush(self) {} }\nimpl<T> G for &T {}",
+            false,
+        ),
+        (
+            "pub trait G { fn flush(self); }\nimpl<T> G for &T { fn flush(self) {} }",
+            false,
+        ),
+        (
+            "pub trait G { fn flush(&self) {} }\nimpl<T> G for &T {}",
+            true,
+        ),
+        (
+            "pub trait G { fn flush(&self); }\nimpl<T> G for &T { fn flush(&self) {} }",
+            true,
+        ),
+    ] {
+        let files = [lib, db, ("src/ext.rs", ext), ("src/app.rs", app)];
+        let want = if binds { vec!["src/db.rs"] } else { vec![] };
+        assert_eq!(call_files(&files, "go()"), want, "{ext}");
+    }
+}
+
+// D-413 (#751): a long `use` head is not copied into each `use` that goes through it.
+#[test]
+fn test_rust_long_use_head_is_not_copied_into_every_use() {
+    let mut src = format!("use crate::{} as z;\n", "a".repeat(10_000));
+    for i in 0..1000 {
+        src.push_str(&format!("use z::b{i};\n"));
+    }
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src.as_bytes()).unwrap();
+    let facts: usize = r.rs_mods.iter().map(String::len).sum();
+    assert!(facts < 4 * src.len(), "{facts} for {}", src.len());
+}
+
+// D-412 (#751): the type of a file's wrapper `impl`s is looked up once, not once for each through
+// every glob of the file that it comes from.
+#[test]
+fn test_rust_wrapper_namesake_of_many_impls_is_looked_up_once() {
+    let n = 3000;
+    let b = "pub use crate::c::*;\n".repeat(n);
+    let mut d = "use crate::b::Arc;\n".to_string();
+    for i in 0..n {
+        d.push_str(&format!("impl T{i} for Arc {{}}\n"));
+    }
+    let files = [
+        ("src/lib.rs", "pub mod b;\npub mod c;\npub mod d;\n"),
+        ("src/b.rs", b.as_str()),
+        ("src/c.rs", "pub struct Arc;\n"),
+        ("src/d.rs", d.as_str()),
+    ];
+    let start = std::time::Instant::now();
+    run(&files);
+    let took = start.elapsed();
+    assert!(took.as_secs() < 30, "{took:?}");
+}
