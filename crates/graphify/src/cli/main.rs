@@ -2709,6 +2709,60 @@ fn callflow_flag<'a>(
     Ok(true)
 }
 
+/// Upstream `tree` (0.9.126 `cli.py`): a D3 collapsible-tree HTML of graph.json.
+pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
+    let args = strs(args);
+    let (mut graph, mut out, mut root, mut label) = (None, None, None, None);
+    let mut max = 200;
+    let int =
+        |flag: &str, v: &str| atoi(v).map_err(|_| Error::Msg(format!("{flag} must be an integer")));
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, value) = (args[i].as_str(), args.get(i + 1));
+        i += 2;
+        match (flag, value) {
+            ("--graph", Some(v)) => graph = Some(v.clone()),
+            ("--output", Some(v)) => out = Some(v.clone()),
+            ("--root", Some(v)) => root = Some(v.as_str()),
+            ("--label", Some(v)) => label = Some(v.as_str()),
+            ("--max-children", Some(v)) => max = int(flag, v)?,
+            // Accepted and unused, as upstream.
+            ("--top-k-edges", Some(v)) => {
+                int(flag, v)?;
+            }
+            ("-h" | "--help", _) => {
+                return w!(
+                    stdout,
+                    "Usage: graphify tree [--graph PATH] [--output HTML]\n  \
+                     --graph PATH         path to graph.json (default graphify-out/graph.json)\n  \
+                     --output HTML        output path (default GRAPH_TREE.html beside the graph)\n  \
+                     --root PATH          filesystem root (default: longest common dir of all source_files)\n  \
+                     --max-children N     cap visible children per node (default 200)\n  \
+                     --top-k-edges N      ignored\n  \
+                     --label NAME         project label shown in the page header\n"
+                );
+            }
+            _ => i -= 1,
+        }
+    }
+    let max = usize::try_from(max)
+        .map_err(|_| Error::Msg("--max-children must be nonnegative".to_string()))?;
+    let graph = graph.unwrap_or_else(default_graph_path);
+    ensure_graph(&graph, &[], stderr)?;
+    if !Path::new(&graph).is_file() {
+        return Err(no_graph(&graph));
+    }
+    let out = out.unwrap_or_else(|| join(&[&dir(&graph), "GRAPH_TREE.html"]));
+    let size = export::tree_from_json(Path::new(&graph), Path::new(&out), root, max, label)
+        .map_err(msg)?;
+    let full = abs(Path::new(&out)).map_or_else(|_| out.clone(), |p| path_str(&p));
+    w!(
+        stdout,
+        "wrote {out} ({:.1} KB)\nopen with: xdg-open {out}  (or file://{full})\n",
+        size as f64 / 1024.0
+    )
+}
+
 /// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`).
 pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
     r.split(b'\n')

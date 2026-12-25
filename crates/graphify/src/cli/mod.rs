@@ -163,6 +163,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             );
         }
         b"export" => main::cmd_export(rest, stdout, stderr),
+        b"tree" => main::cmd_tree(rest, stdout, stderr),
         b"affected" => main::cmd_affected(rest, stdout, stderr),
         b"diff" => main::cmd_diff(rest, stdout, stderr),
         b"merge-driver" => main::cmd_merge_driver(rest, stdout, stderr),
@@ -243,6 +244,7 @@ usage:
   graphify serve [graph.json]  MCP stdio server: load graph.json once, answer many queries
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, Cypher (neo4j, falkordb) a Markdown wiki, an Obsidian vault, graph.html, graph.svg or a call-flow page (callflow-html: [--report f] [--sections f] [--output f] [--lang l] [--max-sections n] [--diagram-scale x] [--max-diagram-nodes n] [--max-diagram-edges n]) [--graph path] [--labels path] [--dir path] [--node-limit n] [--no-viz] [--push uri --user u --password p, loopback only]
+  graphify tree                collapsible-tree HTML of graph.json [--graph path --output html --root path --max-children N --label name]
   graphify save-result --question Q --answer A  file a Q&A result into graphify-out/memory/ so the next update graphs it [--answer-file F --memory-dir D --type T --nodes N... --outcome useful|dead_end|corrected --correction TEXT]
   graphify reflect             aggregate the save-result outcomes into graphify-out/reflections/LESSONS.md [--memory-dir D --out F --graph path --half-life-days N --min-corroboration N --if-stale]
   graphify clone <github-url>  clone a GitHub repo into ~/.graphify/repos/<owner>/<repo> (pull if it is there) and print the path [--branch B --out DIR]
