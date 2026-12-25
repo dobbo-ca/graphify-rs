@@ -291,8 +291,9 @@ pub(crate) fn new_cs_index<'a>(
                         arity = f;
                         continue;
                     }
-                    // D-393: the arity of a delegate, for `cs_first_decl` only.
-                    b'<' => continue,
+                    // For `resolve.rs` only: the arity of a delegate (D-393), and the namespace
+                    // the next `using`s are in (#674).
+                    b'<' | b'|' => continue,
                     b'@' => {
                         if !upper
                             && let Some((m, t)) = rest.split_once('/')

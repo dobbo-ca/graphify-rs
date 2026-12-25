@@ -230,6 +230,329 @@ fn copies_of_two_projects_leave_a_third_its_stub() {
     );
 }
 
+/// #674: [`binds`] of the lone `decl` in `A.cs`, and `e` in `E.cs`.
+fn with_one(decl: &str, e: &str) -> Vec<String> {
+    binds(&[("A.cs", decl), ("E.cs", e)])
+}
+
+/// `E` and its method, both naming `t`.
+fn uses_of(t: &str) -> String {
+    format!("public class E : {t} {{ public void M({t} b) {{ this.A(); }} }}")
+}
+
+const BOX_T: &str = "namespace N { public class Box<T> { public void A() {} } }\n";
+const SUB: &str = "namespace N.Sub { public class Box { public void A() {} } }\n";
+
+#[test]
+fn a_lone_candidate_that_the_written_name_rules_out_is_a_stub() {
+    let (e, sub, int) = (uses_of("Box"), uses_of("Sub.Box"), uses_of("Box<int>"));
+    let mut bad = Vec::new();
+    for (decl, src) in [
+        // An alias of the name to another type.
+        (
+            BOX,
+            format!("using Box = Ext.Crate;\nnamespace Q {{ {e} }}"),
+        ),
+        (
+            BOX,
+            format!("using N; using Box = N.Crate;\nnamespace Q {{ {e} }}"),
+        ),
+        (
+            BOX,
+            format!("namespace Q {{ using N; using Box = Ext.Crate; {e} }}"),
+        ),
+        (BOX, format!("using Box = Ext.Crate;\nnamespace Q; {e}")),
+        (
+            BOX,
+            format!("using Box = Ext.Box<int>;\nnamespace Q {{ {e} }}"),
+        ),
+        (
+            BOX,
+            format!("using Ext = Other;\nnamespace Q {{ using Box = Ext.Box; {e} }}"),
+        ),
+        // In the namespace of the type itself: legal only where that type is not referenced.
+        (BOX, format!("namespace N {{ using Box = Ext.Crate; {e} }}")),
+        // The nearest alias decides.
+        (
+            BOX,
+            format!(
+                "using L = N;\nnamespace Q {{ using L = Ext.Lib; {} }}",
+                uses_of("L.Box")
+            ),
+        ),
+        // A qualifier.
+        (BOX, format!("namespace N {{ {} }}", uses_of("Ext.Lib.Box"))),
+        (BOX, format!("namespace N {{ {} }}", uses_of("System.Box"))),
+        (
+            BOX,
+            format!("namespace N {{ {} }}", uses_of("Map<int>.Box")),
+        ),
+        (BOX, format!("namespace App {{ {} }}", uses_of("App.Box"))),
+        (SUB, format!("namespace Q {{ {} }}", uses_of("N.Box"))),
+        (
+            SUB,
+            format!("namespace N {{ {} }}", uses_of("global::Sub.Box")),
+        ),
+        (
+            BOX,
+            format!("using N = Ext;\nnamespace Q {{ {} }}", uses_of("N.Box")),
+        ),
+        (SUB, format!("using Sub = Ext;\nnamespace Q {{ {sub} }}")),
+        // The arity.
+        (BOX, format!("namespace N {{ {int} }}")),
+        (BOX, format!("namespace N {{ {} }}", uses_of("N.Box<int>"))),
+        (BOX_T, format!("namespace Q {{ {} }}", uses_of("N.Box"))),
+        (
+            BOX_T,
+            format!("namespace N {{ {} }}", uses_of("Box<int, int>")),
+        ),
+    ] {
+        if with_one(decl, &src) != STUBS {
+            bad.push(src);
+        }
+    }
+    assert_eq!(bad, NONE);
+    // `global::Box` is of no namespace.
+    let field = "namespace N { public class E { global::Box b; } }\n";
+    assert!(!with_one(BOX, field).contains(&"E references Box[A.cs]".to_string()));
+}
+
+#[test]
+fn a_lone_candidate_the_written_name_allows_binds() {
+    let (e, sub, int) = (uses_of("Box"), uses_of("Sub.Box"), uses_of("Box<int>"));
+    let mut bad = Vec::new();
+    for (decl, src) in [
+        // An alias that names the type, also with its arguments.
+        (BOX, format!("using Box = N.Box;\nnamespace Q {{ {e} }}")),
+        (
+            BOX,
+            format!("using Box = global::N.Box;\nnamespace Q {{ {e} }}"),
+        ),
+        (BOX, format!("using Box = N . Box;\nnamespace Q {{ {e} }}")),
+        (
+            BOX_T,
+            format!("using Box = N.Box<int>;\nnamespace Q {{ {e} }}"),
+        ),
+        (SUB, format!("namespace N {{ using Box = Sub.Box; {e} }}")),
+        (
+            BOX,
+            format!("using X = N;\nnamespace Q {{ using Box = X.Box; {e} }}"),
+        ),
+        (
+            BOX,
+            format!("using X = N.Box;\nnamespace Q {{ using Box = X; {e} }}"),
+        ),
+        // C# finds these before the alias of the file: a type of a namespace around the class,
+        // and one of a `using` inside it.
+        (
+            BOX,
+            format!("using Box = Ext.Crate;\nnamespace N {{ {e} }}"),
+        ),
+        (BOX, format!("using Box = Ext.Crate;\nnamespace N.Sub; {e}")),
+        (
+            BOX,
+            format!("using Box = Ext.Crate;\nnamespace Q {{ using N; {e} }}"),
+        ),
+        (
+            SUB,
+            format!("using Box = Ext.Crate;\nnamespace N {{ using Sub; {e} }}"),
+        ),
+        (SUB, format!("using Sub = Ext;\nnamespace N {{ {sub} }}")),
+        // An alias has no type arguments.
+        (
+            BOX_T,
+            format!("using Box = Ext.Crate; using N;\nnamespace Q {{ {int} }}"),
+        ),
+        // A branch that may not be the one built.
+        (
+            BOX,
+            format!("using N;\n#if X\nusing Box = Ext.Crate;\n#endif\nnamespace Q {{ {e} }}"),
+        ),
+        // Qualifiers.
+        (BOX, uses_of("N.Box")),
+        (BOX, uses_of("global::N.Box")),
+        (BOX, format!("namespace N {{ {} }}", uses_of("@N.Box"))),
+        (SUB, format!("namespace N {{ {sub} }}")),
+        (SUB, format!("namespace N.Other {{ {sub} }}")),
+        (
+            SUB,
+            format!("namespace N {{ namespace Other {{ {sub} }} }}"),
+        ),
+        (
+            BOX,
+            format!("using X = N;\nnamespace Q {{ {} }}", uses_of("X.Box")),
+        ),
+        (
+            SUB,
+            format!("using X = N;\nnamespace Q {{ {} }}", uses_of("X.Sub.Box")),
+        ),
+        (
+            SUB,
+            format!("namespace N {{ using X = Sub; {} }}", uses_of("X.Box")),
+        ),
+        (
+            SUB,
+            format!(
+                "extern alias X;\nnamespace Q {{ {} }}",
+                uses_of("X::N.Sub.Box")
+            ),
+        ),
+        (
+            BOX_T,
+            format!("namespace Q {{ {} }}", uses_of("N.Box<int>")),
+        ),
+        // A comment is no type argument.
+        (
+            BOX_T,
+            format!("namespace N {{ {} }}", uses_of("Box<int /* n */>")),
+        ),
+        // No `using` in sight: a global one can be in another file, or in the project.
+        (BOX, format!("namespace Q {{ {e} }}")),
+        (BOX_T, format!("namespace Q {{ {int} }}")),
+        // A namespace that the parser or a directive leaves in doubt.
+        (BOX, format!("namespace Q {{ {} }} }}", uses_of("Ext.Box"))),
+    ] {
+        if with_one(decl, &src) != BOUND {
+            bad.push(src);
+        }
+    }
+    assert_eq!(bad, NONE);
+    for decl in [
+        "#if X\nnamespace M {\n#else\nnamespace N {\n#endif\npublic class Box { public void A() {} } }\n",
+        "#if X\nnamespace M;\n#else\nnamespace N;\n#endif\npublic class Box { public void A() {} }\n",
+        "namespace N;\npublic class Box { public void A() {} }\n",
+        "namespace N { public partial class Box { public void A() {} } }\nnamespace N { public partial class Box { } }\n",
+    ] {
+        let e = format!("namespace Q {{ {} }}", uses_of("N.Box"));
+        assert_eq!(with_one(decl, &e), BOUND, "{decl}");
+    }
+}
+
+#[test]
+fn a_reference_without_a_base_binds_as_written() {
+    // `global::Box`, an alias of the name is not it.
+    let decl = "public class Box { public void A() {} }\n";
+    let e = "using Box = Ext.Crate;\nnamespace Q { public class E { global::Box b; } }\n";
+    let to = |v: Vec<String>| v.contains(&"E references Box[A.cs]".to_string());
+    assert!(to(with_one(decl, e)));
+    // `X::Box`, `X` an alias of the namespace.
+    let e = "using X = N; using Box = Ext.Crate;\nnamespace Q { public class E { X::Box b; } }\n";
+    assert!(to(with_one(BOX, e)));
+    assert!(!to(with_one(BOX, &e.replace("= N", "= Ext"))));
+    let generic = "public class Box<T> { public void A() {} }\n";
+    let e = "namespace Q { public class E { global::Box<int> b; } }\n";
+    assert!(to(with_one(generic, e)));
+    // An attribute.
+    let foo = "namespace N { public class Foo : System.Attribute {} }\n";
+    let e = |a: &str| format!("namespace N {{ public class E {{ [{a}] void M() {{}} }} }}\n");
+    let to = |a: &str| with_one(foo, &e(a)).contains(&"E.M() references Foo[A.cs]".to_string());
+    assert!(to("Foo") && to("N.Foo"));
+    assert!(!to("Ext.Lib.Foo"));
+    // The file's own type of the name: a stub beside it.
+    let own = "namespace N { class Version {} class E { System.Version a; N.Version b; } }\n";
+    let both = ["E references Version[E.cs]", "E references Version[]"];
+    assert_eq!(binds(&[("E.cs", own)]), both);
+    // `R` in the file of `R<T>`: as before, no edge.
+    let generic = "namespace N { public class Box<T> : Box {} }\n";
+    assert_eq!(binds(&[("A.cs", generic)]), NONE);
+}
+
+#[test]
+fn a_candidate_of_the_directory_is_read_as_a_lone_one() {
+    let other = BOX.replace("namespace N ", "namespace P ");
+    let of = |t: &str| {
+        let e = format!("namespace Q {{ {} }}", uses_of(t));
+        binds(&[("p/A.cs", BOX), ("q/B.cs", &other), ("p/E.cs", &e)])
+    };
+    assert_eq!(of("Box"), BOUND.map(|b| b.replace("A.cs", "p/A.cs")));
+    assert_eq!(of("N.Box"), BOUND.map(|b| b.replace("A.cs", "p/A.cs")));
+    assert_eq!(of("global::P.Box"), STUBS);
+}
+
+/// An alias of the project can be declared where no file read here has it: a `.props` file, a
+/// folder outside the graph, or a `using` in a spelling that is not read.
+#[test]
+fn a_name_that_an_unseen_alias_can_stand_for_binds() {
+    let e = format!("namespace Q {{ {} }}", uses_of("L.Box"));
+    let bound = |a: &str, e: &str, g: &str| {
+        let files = [("A.cs", a), ("E.cs", e), ("G.cs", g)];
+        assert_eq!(binds(&files), BOUND, "{e} {g}");
+    };
+    bound(BOX, &e, "");
+    bound(BOX_T, &format!("namespace Q {{ {} }}", uses_of("Box")), "");
+    let nested = uses_of("Box");
+    bound(
+        BOX,
+        &format!("namespace Q {{ using Box = L.Box; {nested} }}"),
+        "",
+    );
+    bound(
+        BOX,
+        &format!("namespace Q {{ using Box = L; {nested} }}"),
+        "",
+    );
+    for g in [
+        "global using L = N;",
+        "global\tusing L = N;",
+        "global\nusing L = N;",
+        "global using @L = N;",
+        "global using L/*c*/= N;",
+        "global using unsafe L = N;",
+        "using L /* the ns */ = N;",
+        "using /* the ns */ L = N;",
+        "using L/**/=N;",
+    ] {
+        if g.starts_with("global") {
+            bound(BOX, &e, g);
+        }
+        bound(BOX, &format!("{g}\n{e}"), "");
+    }
+    // An alias that is not read, nearer than one that is.
+    let near = uses_of("L.Box");
+    let near = format!("using L = Ext;\nnamespace Q {{ using L /*c*/ = N; {near} }}");
+    bound(BOX, &near, "");
+    // A name that is no alias's.
+    let system = format!("namespace Q {{ {} }}", uses_of("System.Box"));
+    assert_eq!(with_one(BOX, &system), STUBS);
+}
+
+/// The `global::` of a nested type or a type parameter, which has no reference, is not that of
+/// its first type argument.
+#[test]
+fn the_type_argument_of_a_skipped_name_keeps_its_own_qualifier() {
+    let a = "public class Box<T> {}\nnamespace N { public class Foo {} }\n";
+    for e in [
+        "class E { class Box {} global::Box<Foo> f; }",
+        "class E { class Lazy {} global::Lazy<Foo> f; }",
+        "class E<Box> { global::Box<Foo> f; }",
+    ] {
+        let got = with_one(a, &format!("namespace N {{ {e} }}\n"));
+        assert!(got.contains(&"E references Foo[A.cs]".to_string()), "{e}");
+    }
+}
+
+/// `A.B<C.D<int>>` is read as a reference to `D`: `A.B` says nothing of it.
+#[test]
+fn a_type_argument_read_from_a_qualified_generic_binds() {
+    for t in [
+        "System.Lazy<N.Box<int>>",
+        "global::System.Func<string, N.Box<int>>",
+    ] {
+        let e = format!("using Box = Ext.Crate;\nnamespace Q {{ public class E {{ {t} f; }} }}\n");
+        assert_eq!(with_one(BOX_T, &e), ["E references Box[A.cs]"], "{t}");
+    }
+}
+
+/// Each level doubled the time.
+#[test]
+fn an_alias_declared_again_at_each_level_is_read_once_a_level() {
+    let open: String = (0..40)
+        .map(|i| format!("namespace n{i} {{ using L = L.S; "))
+        .collect();
+    let e = format!("{open} {} {}", uses_of("L.Box"), "}".repeat(40));
+    assert_eq!(with_one(BOX, &e), STUBS);
+}
+
 /// The scopes of a file are read once, not once per reference (a debug build took 6.5 s for 8000
 /// types, and four times that for twice as many).
 #[test]
@@ -531,4 +854,22 @@ fn a_bare_call_in_deep_types_stays_fast() {
         time(format!("class C0 {{ }}\n{bases}{}{last}", names(5000))),
     ];
     assert!(times.iter().all(|t| t.as_secs() < 8), "{times:?}");
+}
+
+#[test]
+fn deep_and_wide_using_lists_stay_cheap_and_bind_as_unread() {
+    let deep: String = (0..200)
+        .map(|i| format!("namespace n{i} {{ using L = L.S; "))
+        .collect();
+    let wide: String = (0..2000).map(|i| format!("using U{i}; ")).collect();
+    for head in [deep, format!("{wide}using L = Ext.L; namespace Q {{ ")] {
+        let close = "}".repeat(head.matches('{').count());
+        let e =
+            format!("{head}public class E : L.Box {{ public void M() {{ this.A(); }} }} {close}\n");
+        let got = binds(&[("A.cs", BOX), ("E.cs", &e)]);
+        assert_eq!(got, ["E inherits Box[A.cs]", "E.M() calls Box.A()[A.cs]"]);
+        let r = crate::extract::csharp::extract_csharp("E.cs", e.as_bytes()).unwrap();
+        let held: usize = r.cs_types.iter().map(String::len).sum();
+        assert!(held < 8 * e.len(), "{held} for {}", e.len());
+    }
 }
