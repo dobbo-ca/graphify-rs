@@ -1,11 +1,13 @@
 //! Port of graphify-go `internal/export`. Filled by graphify-rs-ihc.12 (plan Task 11).
 
+mod cypher;
 #[allow(clippy::module_inception)]
 mod export;
 mod formats;
 mod okf;
 mod oldnodes;
 
+pub use cypher::cypher_from_json;
 pub use export::{
     ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, pretty_json,
     read_shrink_guard, to_json,
