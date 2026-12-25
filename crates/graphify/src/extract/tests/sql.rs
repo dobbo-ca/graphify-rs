@@ -150,3 +150,75 @@ fn sql_names_bind_across_files() {
         .collect();
     assert_eq!(ids, BTreeSet::from(["dbo_orders"]));
 }
+
+/// D-971: upstream gives `a()` the tables of `b()` too, and `one` the references of `two`.
+#[test]
+fn test_statements_on_one_line_end_each_other() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE PROCEDURE a @x INT AS SELECT * FROM t1; CREATE PROCEDURE b @x INT AS SELECT * FROM t2;\n",
+    )]);
+    assert_eq!(
+        edges(&ext),
+        set(&["a() -reads_from-> t1", "b() -reads_from-> t2"])
+    );
+    let ext = run(&[(
+        "a.sql",
+        "CREATE TABLE one (id int); CREATE TABLE two (id int REFERENCES one(id));\n",
+    )]);
+    assert_eq!(edges(&ext), set(&["two -references-> one"]));
+}
+
+/// Python's `\s`, `\b` and offsets know all of Unicode.
+#[test]
+fn test_scan_of_text_that_is_not_ascii() {
+    let gap = "\u{8868}".repeat(90);
+    let src = format!(
+        "CREATE PROCEDURE\u{a0}p @x INT AS\n\
+         SELECT EXTRACT(year {gap} FROM d) FROM\u{3000}t1;\n\
+         SELECT \u{e9}FROM t2;\n\
+         UPDATE t3\u{a0}SET x = 1\n"
+    );
+    let ext = run(&[("a.sql", &src)]);
+    assert_eq!(
+        edges(&ext),
+        set(&["p() -reads_from-> t1", "p() -writes_to-> t3"])
+    );
+}
+
+/// An END inside the header of `b` closes it before its body starts.
+#[test]
+fn test_package_member_that_ends_in_its_header() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE PACKAGE BODY k IS\n FUNCTION b(x int)END RETURN int IS BEGIN DELETE FROM t; END;\nEND;\n",
+    )]);
+    assert!(labels(&ext).contains("k.b()"));
+}
+
+/// `_`, `$$`, a missing name and the grammar's `""` of `"""b"` would all take the file's id.
+#[test]
+fn test_names_an_id_cannot_hold() {
+    let ext = run(&[(
+        "a.sql",
+        "CREATE FUNCTION \"\"\"b\"() RETURNS INT AS $$ SELECT 1 $$ LANGUAGE sql;\n\
+         CREATE TABLE a (id INT);\nCREATE TABLE   (id INT, a INT REFERENCES a);\n",
+    )]);
+    assert_eq!(labels(&ext), set(&["a.sql", "a", "\"\"\"b\"()"]));
+    assert_eq!(edges(&ext), set(&[]));
+}
+
+/// `Users` and `users` share a stub id, but each file binds the table it spells.
+#[test]
+fn test_each_file_binds_its_own_spelling() {
+    let ext = run(&[
+        ("a.sql", "CREATE TABLE Users (id int);"),
+        ("b.sql", "CREATE TABLE users (id int);"),
+        ("c.sql", "CREATE VIEW v AS SELECT * FROM Users;"),
+        ("d.sql", "CREATE VIEW w AS SELECT * FROM users;"),
+    ]);
+    assert_eq!(
+        edges(&ext),
+        set(&["v -reads_from-> Users", "w -reads_from-> users"])
+    );
+}

@@ -21,17 +21,23 @@ use crate::model::{Confidence, Edge, Loc, Node as GraphNode, line, rel};
 /// One name part: double-quoted, T-SQL bracketed (`]]` is a literal `]`) or bare.
 const PART: &str = r#"(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\p{L}\p{N}_$]+)"#;
 
-/// A pattern with `WORD` (Python's `[\w$]`), `IDENT` (a dotted name) and `TABLE` (a name with
-/// an optional dblink suffix) filled in.
+/// The characters of Python's `\s`; RE2's is ASCII, without `\v`.
+const SPACE: &str = r"\t-\r\x1c-\x1f \x{85}\p{Z}";
+
+/// A pattern with `NONWORD` (`\W`), `WORD` (Python's `[\w$]`), `IDENT` (a dotted name) and `TABLE` (a name with
+/// an optional dblink suffix) filled in, and `\s` as Python reads it.
 fn re(pattern: &str) -> Regexp {
     let ident = format!(r"{PART}(?:\s*\.\s*{PART})*");
     let link = r#"(?:@(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\p{L}\p{N}_$.]+))"#;
     let table = format!("{ident}(?:{link})?");
     Regexp::must_compile(
         &pattern
+            .replace("NONWORD", r"[^\p{L}\p{N}_]")
             .replace("WORD", r"[\p{L}\p{N}_$]")
             .replace("IDENT", &ident)
-            .replace("TABLE_NAME", &table),
+            .replace("TABLE_NAME", &table)
+            .replace(r"\s", &format!("[{SPACE}]"))
+            .replace(r"\S", &format!("[^{SPACE}]")),
     )
 }
 
@@ -43,22 +49,22 @@ macro_rules! patterns {
 
 patterns! {
     ROUTINE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:FUNCTION|PROC(?:EDURE)?)\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
-    TRIGGER = r"(?is)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT).*?\bON\s+(IDENT)";
+    TRIGGER = r"(?is)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)(?:\b|.*?NONWORD)ON\s+(IDENT)";
     TABLE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
     PACKAGE = r"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE\s+(BODY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
-    BODY_END = r"(?im)^[ \t]*(?:GO(?:[ \t]+[0-9]+)?[ \t\r]*;?[ \t\r]*$|(?:CREATE|ALTER)\b)";
+    BODY_END = r"(?im)^[ \t]*(?:GO(?:[ \t]+\p{Nd}+)?[ \t\r]*;?[ \t\r]*$|CREATE|ALTER)";
     TEMP_TABLE = r"(?i)^\s+TABLE\s+[#@]";
     BODY_READ = r"(?i)\b(?:FROM|JOIN)\s+(TABLE_NAME)";
     BODY_WRITE = r"(?i)\b(INSERT(?:\s+INTO)?|UPDATE(?:\s+TOP\s*\([^)]*\))?|DELETE(?:\s+TOP\s*\([^)]*\))?(?:\s+FROM)?|MERGE(?:\s+INTO)?|INTO)\s+(TABLE_NAME)";
     BODY_COMMA_TABLE = r"(?i)^\s*,\s*(TABLE_NAME)";
     BODY_ALIAS = r"(?i)^\s+(?:AS\s+)?([A-Za-z_]WORD*)";
     CTE = r"(?i)(?:\bWITH\s+(?:RECURSIVE\s+)?|,\s*)(WORD+)\s*(?:\([^()]*\))?\s+AS\s*\(";
-    EVENT = r"(?i)(?:\b(?:ON|FOR|AFTER|BEFORE|OF)|,)\s*$";
-    FROM_NOT_TABLE = r"(?i)(?:\b(?:EXTRACT|TRIM|SUBSTRING|OVERLAY|POSITION)\s*\([^()]*|\bDISTINCT\s+|\bFETCH\s+(?:NEXT|PRIOR|FIRST|LAST|(?:ABSOLUTE|RELATIVE)\s+\S+)\s+)$";
+    EVENT = r"(?i)(?:(?:^|NONWORD)(?:ON|FOR|AFTER|BEFORE|OF)|,)\s*$";
+    FROM_NOT_TABLE = r"(?i)(?:(?:^|NONWORD)(?:EXTRACT|TRIM|SUBSTRING|OVERLAY|POSITION)\s*\([^()]*|(?:^|NONWORD)DISTINCT\s+|(?:^|NONWORD)FETCH\s+(?:NEXT|PRIOR|FIRST|LAST|(?:ABSOLUTE|RELATIVE)\s+\S+)\s+)$";
     PLSQL_BLOCK = r#"(?i)(?:(?:PROCEDURE|FUNCTION)\s+("(?:[^"\n]|"")+"|[\p{L}\p{N}_$#]+)|(BEGIN|CASE)|END(?:\s+(IF|LOOP)|\s+CASE)?)"#;
     PLSQL_HEAD_END = r"(?i);|IS|AS";
     PLSQL_CALL_SPEC = r"(?i)^\s*(?:LANGUAGE|EXTERNAL)\b";
-    GO_LINE = r"(?im)^[ \t]*(GO(?:[ \t]+[0-9]+)?)[ \t\r]*;?[ \t\r]*$";
+    GO_LINE = r"(?im)^[ \t]*(GO(?:[ \t]+\p{Nd}+)?)[ \t\r]*;?[ \t\r]*$";
     COLUMN_REFERENCES = r"(?i)\bREFERENCES\s+(WORD+)";
     CREATE_TABLE_PAREN = r"(?i)CREATE\s+TABLE\s+(WORD+)\s*\(";
     STATEMENT_START = r"(?i)(?:^|\n)(?:CREATE|SET\s+TERM|ALTER)\s";
@@ -90,7 +96,8 @@ fn find(re: &Regexp, s: &str, pos: usize) -> Option<Vec<Option<Span>>> {
 }
 
 /// Python `finditer`: every non-overlapping match `keep` accepts, giving the end it accepted. A
-/// refused match is retried one character on, as a failed lookaround is.
+/// refused match is retried one character on, as a failed lookaround is. So is a keyword right
+/// after a letter that is not ASCII, which RE2's `\b` takes for a boundary.
 fn find_all(
     re: &Regexp,
     s: &str,
@@ -100,7 +107,9 @@ fn find_all(
     while pos <= s.len() {
         let Some(m) = find(re, s, pos) else { return };
         let Some((start, _)) = m[0] else { return };
-        pos = match keep(&m) {
+        let glued = s[start..].starts_with(|c: char| c.is_ascii_alphabetic())
+            && s[..start].ends_with(|c| is_word(c) && !c.is_ascii());
+        pos = match (!glued).then(|| keep(&m)).flatten() {
             Some(end) if end > start => end,
             _ => start + s[start..].chars().next().map_or(1, char::len_utf8),
         };
@@ -137,6 +146,9 @@ fn body_end(masked: &str, pos: usize) -> usize {
     let mut found = false;
     find_all(&BODY_END, masked, pos, |m| {
         let (start, end) = m[0]?;
+        if masked[end..].starts_with(is_word) {
+            return None;
+        }
         let temp = !to_upper(&masked[start..end])
             .trim_start_matches(is_space)
             .starts_with("GO")
@@ -326,11 +338,10 @@ fn go_separators(text: &str) -> Vec<Span> {
     spans
 }
 
-fn floor(s: &str, mut i: usize) -> usize {
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
+/// The last `n` characters of `s`.
+fn tail(s: &str, n: usize) -> &str {
+    let start = s.char_indices().rev().take(n).last();
+    &s[start.map_or(s.len(), |(i, _)| i)..]
 }
 
 /// Upstream `_routine_body_refs`: `(relation, table, offset)` of each table a masked routine
@@ -355,8 +366,7 @@ fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize)> {
         if plsql && verb == "INTO" {
             return Some(end);
         }
-        let before = &masked[floor(masked, start.saturating_sub(30))..start];
-        if verb != "INTO" && EVENT.match_string(before) {
+        if verb != "INTO" && EVENT.match_string(tail(&masked[..start], 30)) {
             return Some(end);
         }
         let name = group(masked, m, 2);
@@ -382,7 +392,7 @@ fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize)> {
         if writes.get(w).is_some_and(|&(s, _, _)| s <= start) {
             return Some(end);
         }
-        if FROM_NOT_TABLE.match_string(&masked[floor(masked, start.saturating_sub(200))..start]) {
+        if FROM_NOT_TABLE.match_string(tail(&masked[..start], 200)) {
             return Some(end);
         }
         let name = group(masked, m, 1);
@@ -453,7 +463,15 @@ struct Member<'s> {
 /// and `limit`. A member whose END is not found has no body.
 fn package_members(masked: &str, start: usize, limit: usize) -> Vec<Member<'_>> {
     let s = &masked[..limit];
-    let head_end = |pos: usize| {
+    // The header end found last holds for each `pos` up to it.
+    let mut last: Option<(usize, Option<Span>)> = None;
+    let mut head_end = |pos: usize| {
+        if let Some((from, found)) = last
+            && from <= pos
+            && found.is_none_or(|(a, _)| pos <= a)
+        {
+            return found;
+        }
         let mut found = None;
         find_all(&PLSQL_HEAD_END, s, pos, |m| {
             let (a, b) = m[0]?;
@@ -466,6 +484,7 @@ fn package_members(masked: &str, start: usize, limit: usize) -> Vec<Member<'_>> 
             found = Some((a, b));
             Some(s.len() + 1)
         });
+        last = Some((pos, found));
         found
     };
     let mut members: Vec<Member<'_>> = Vec::new();
@@ -559,6 +578,12 @@ fn preorder<'t>(top: Node<'t>, mut f: impl FnMut(Node<'t>)) {
     }
 }
 
+/// Whether an id can hold `name`. `_`, `$$` and the empty name of a parse error leave nothing, so
+/// the id would be the file's own.
+fn names(name: &str) -> bool {
+    !make_id(&[name]).is_empty()
+}
+
 fn row(n: Node<'_>) -> usize {
     n.start_position().row as usize + 1
 }
@@ -580,6 +605,8 @@ struct Sql<'s> {
     routine_lines: HashMap<String, usize>,
     /// Structured routines whose node holds an ERROR.
     error_routines: HashSet<String>,
+    /// Dropped ids -> how many nodes and edges there were: [`Sql::sweep`] takes those out.
+    dropped: HashMap<String, (usize, usize)>,
 }
 
 impl<'s> Sql<'s> {
@@ -593,6 +620,12 @@ impl<'s> Sql<'s> {
 
     fn object_ref<'t>(&self, n: Node<'t>) -> Option<Node<'t>> {
         kids(n).into_iter().find(|c| c.kind() == "object_reference")
+    }
+
+    /// The name `n` declares, unless it [`names`] nothing.
+    fn name_of(&self, n: Node<'_>) -> Option<&'s str> {
+        let name = self.object_ref(n).map(|c| self.read(c));
+        name.filter(|name| names(name))
     }
 
     /// The first `object_reference` after the `keyword_references` of `n`.
@@ -647,12 +680,27 @@ impl<'s> Sql<'s> {
     }
 
     fn drop_node(&mut self, id: &str) {
-        self.b.res.nodes.retain(|n| n.id != *id);
-        self.b
-            .res
-            .edges
-            .retain(|e| e.source != *id && e.target != *id);
+        let counts = (self.b.res.nodes.len(), self.b.res.edges.len());
+        self.dropped.insert(id.to_string(), counts);
         self.b.seen.remove(id);
+    }
+
+    /// Takes the dropped nodes and their edges out, all in one pass. What came after the drop stays.
+    fn sweep(&mut self) {
+        let dropped = &self.dropped;
+        let mut i = 0;
+        self.b.res.nodes.retain(|n| {
+            i += 1;
+            dropped
+                .get(n.id.as_str())
+                .is_none_or(|&(count, _)| i > count)
+        });
+        let mut i = 0;
+        self.b.res.edges.retain(|e| {
+            i += 1;
+            let keep = |id: &str| dropped.get(id).is_none_or(|&(_, count)| i > count);
+            keep(&e.source) && keep(&e.target)
+        });
     }
 
     /// The node of a table named here: the definition in this file, else a node with no source
@@ -677,7 +725,7 @@ impl<'s> Sql<'s> {
         let at = row(n);
         match n.kind() {
             "create_table" => {
-                if let Some(name) = self.object_ref(n).map(|c| self.read(c)) {
+                if let Some(name) = self.name_of(n) {
                     let id = make_id(&[&self.b.file, name]);
                     self.add_node(&id, &clean_ident(name), at);
                     self.tables.insert(norm_ident(name), id.clone());
@@ -689,7 +737,7 @@ impl<'s> Sql<'s> {
                 }
             }
             "create_view" => {
-                if let Some(name) = self.object_ref(n).map(|c| self.read(c)) {
+                if let Some(name) = self.name_of(n) {
                     let id = make_id(&[&self.b.file, name]);
                     self.add_node(&id, &clean_ident(name), at);
                     self.tables.insert(norm_ident(name), id.clone());
@@ -697,8 +745,9 @@ impl<'s> Sql<'s> {
                 }
             }
             "create_function" | "create_procedure" => {
-                if let Some(obj) = self.object_ref(n) {
-                    let name = self.read(obj);
+                if let Some(obj) = self.object_ref(n)
+                    && let Some(name) = self.name_of(n)
+                {
                     // The name's line: junk before the statement can open the node.
                     let at = row(obj);
                     let id = make_id(&[&self.b.file, name]);
@@ -713,7 +762,7 @@ impl<'s> Sql<'s> {
                 }
             }
             "alter_table" => {
-                if let Some(name) = self.object_ref(n).map(|c| self.read(c)) {
+                if let Some(name) = self.name_of(n) {
                     let table = self.table_ref(name);
                     self.tables.insert(norm_ident(name), table.clone());
                     for child in kids(n) {
@@ -746,7 +795,7 @@ impl<'s> Sql<'s> {
                         _ => {}
                     }
                 }
-                if let Some(index) = index.filter(|i| !i.is_empty()) {
+                if let Some(index) = index.filter(|i| names(i)) {
                     let id = make_id(&[&self.b.file, index]);
                     self.add_node(&id, index, at);
                     if let Some(table) = table {
@@ -805,7 +854,7 @@ impl<'s> Sql<'s> {
                 // The table follows ON, not FOR (`FOR EACH ROW`).
                 "keyword_on" => after_on = true,
                 "keyword_execute" => after_execute = true,
-                "object_reference" => {
+                "object_reference" if !self.read(c).is_empty() => {
                     if after_trigger && name.is_none() {
                         name = Some(self.read(c));
                     } else if after_on && table.is_none() {
@@ -817,7 +866,9 @@ impl<'s> Sql<'s> {
                 _ => {}
             }
         }
-        let Some(name) = name else { return };
+        let Some(name) = name.filter(|n| names(n)) else {
+            return;
+        };
         let id = make_id(&[&self.b.file, name]);
         self.add_node(&id, name, at);
         if let Some(table) = table {
@@ -837,6 +888,9 @@ impl<'s> Sql<'s> {
             return;
         };
         let (kind, name) = (to_upper(group(text, &head, 1)), group(text, &head, 2));
+        if !names(name) {
+            return;
+        }
         let id = make_id(&[&self.b.file, name]);
         if kind == "TRIGGER" {
             self.add_node(&id, name, at);
@@ -1063,7 +1117,7 @@ impl<'s> Sql<'s> {
         // Every table and view of the file first, so a forward reference finds it.
         preorder(root, |n| {
             if matches!(n.kind(), "create_table" | "create_view")
-                && let Some(name) = self.object_ref(n).map(|c| self.read(c))
+                && let Some(name) = self.name_of(n)
             {
                 let id = make_id(&[&self.b.file, name]);
                 self.tables.insert(norm_ident(name), id);
@@ -1073,8 +1127,8 @@ impl<'s> Sql<'s> {
         // A CREATE TABLE inside an ERROR never reaches the walk; its node comes later.
         if let Some((masked, idents)) = &scan {
             for m in captures(&TABLE, masked) {
-                if !in_ident(idents, &m) {
-                    let name = group(masked, &m, 1);
+                let name = group(masked, &m, 1);
+                if !in_ident(idents, &m) && names(name) {
                     let id = make_id(&[&self.b.file, name]);
                     self.tables.entry(norm_ident(name)).or_insert(id);
                 }
@@ -1131,13 +1185,16 @@ impl<'s> Sql<'s> {
             .filter(|e| e.relation == references)
             .map(|e| (e.source.to_string(), e.target.to_string()))
             .collect();
-        for m in captures(&CREATE_TABLE_PAREN, src) {
+        let tables = captures(&CREATE_TABLE_PAREN, src);
+        for (i, m) in tables.iter().enumerate() {
             let Some((start, _)) = m[0] else { continue };
-            let Some(table) = self.tables.get(&norm_ident(group(src, &m, 1))).cloned() else {
+            let Some(table) = self.tables.get(&norm_ident(group(src, m, 1))).cloned() else {
                 continue;
             };
             let at = self.line_at(start);
-            let tail = &src[start..];
+            // D-971: a CREATE TABLE further on in the line ends the block too.
+            let next = tables.get(i + 1).and_then(|m| m[0]);
+            let tail = &src[start..next.map_or(src.len(), |(next, _)| next)];
             let end = STATEMENT_START
                 .find_string_index(&tail[1..])
                 .map_or(tail.len(), |(a, _)| a + 1);
@@ -1160,7 +1217,9 @@ impl<'s> Sql<'s> {
         plsql: bool,
         seen: &mut HashSet<(&'static str, String)>,
     ) {
-        for (relation, table, at) in body_refs(&masked[from..to], plsql) {
+        // An END inside a broken header ends the body before it starts.
+        let text = masked.get(from..to).unwrap_or("");
+        for (relation, table, at) in body_refs(text, plsql) {
             let target = match self.tables.get(&norm_ident(&table)) {
                 Some(id) => id.clone(),
                 None => self.stub(&clean_ident(&table)),
@@ -1174,61 +1233,19 @@ impl<'s> Sql<'s> {
 
     /// What a failed parse lost: routines, packages, triggers and tables, from the text.
     fn recover(&mut self, masked: &str, idents: &[Span]) {
+        let mut starts = Vec::new();
         let routines: Vec<(usize, usize, &str)> = captures(&ROUTINE, masked)
             .iter()
-            .filter(|m| !in_ident(idents, m))
+            .filter(|m| !in_ident(idents, m) && names(group(masked, m, 1)))
             .filter_map(|m| {
                 let (start, end) = m[0]?;
+                starts.push(start);
                 Some((self.line_at(start), end, group(masked, m, 1)))
             })
             .collect();
-        // Two routines can share a line.
-        let mut on_line: HashMap<usize, HashSet<String>> = HashMap::new();
-        for &(at, _, name) in &routines {
-            (on_line.entry(at).or_default()).insert(make_id(&[&self.b.file, name]));
-        }
-        // The walk's routines by line: one under another id than the scan's is a misread header.
-        let mut walked: HashMap<usize, Vec<String>> = HashMap::new();
-        for (id, at) in &self.routine_lines {
-            walked.entry(*at).or_default().push(id.clone());
-        }
-        for &(at, end, name) in &routines {
-            for dup in walked.remove(&at).unwrap_or_default() {
-                if on_line[&at].contains(&dup) {
-                    continue;
-                }
-                self.drop_node(&dup);
-                self.routine_lines.remove(&dup);
-            }
-            let id = make_id(&[&self.b.file, name]);
-            // A routine the tree parsed cleanly keeps the tree's edges.
-            let from_tree = self.b.seen.contains(&id);
-            self.add_node(&id, &format!("{}()", clean_ident(name)), at);
-            if from_tree && !self.error_routines.contains(&id) {
-                continue;
-            }
-            let mut seen: HashSet<(&'static str, String)> = self
-                .b
-                .res
-                .edges
-                .iter()
-                // A node the scan made has no edge yet.
-                .filter(|e| from_tree && e.source == *id)
-                .filter_map(|e| {
-                    let relation = ["reads_from", "writes_to"]
-                        .into_iter()
-                        .find(|r| e.relation == rel(r))?;
-                    Some((relation, e.target.to_string()))
-                })
-                .collect();
-            let to = body_end(masked, end);
-            self.body(&id, masked, (end, to), false, &mut seen);
-        }
-
-        // Bodies before specs, so a member has the line of its definition.
         let mut packages: Vec<(bool, usize, usize, &str)> = Vec::new();
         for m in captures(&PACKAGE, masked) {
-            if in_ident(idents, &m) {
+            if in_ident(idents, &m) || !names(group(masked, &m, 2)) {
                 continue;
             }
             let (Some((start, mut end)), mut name) = (m[0], group(masked, &m, 2)) else {
@@ -1248,13 +1265,65 @@ impl<'s> Sql<'s> {
             }
             packages.push((is_body, start, end, name));
         }
+        starts.extend(packages.iter().map(|p| p.1));
+        starts.sort();
+        // D-971: a routine or package further on in the line ends the body too.
+        let body_end = |pos: usize| {
+            let next = starts.get(starts.partition_point(|&s| s < pos));
+            body_end(&masked[..next.map_or(masked.len(), |&s| s)], pos)
+        };
+        // Two routines can share a line.
+        let mut on_line: HashMap<usize, HashSet<String>> = HashMap::new();
+        for &(at, _, name) in &routines {
+            (on_line.entry(at).or_default()).insert(make_id(&[&self.b.file, name]));
+        }
+        // The walk's routines by line: one under another id than the scan's is a misread header.
+        let mut walked: HashMap<usize, Vec<String>> = HashMap::new();
+        for (id, at) in &self.routine_lines {
+            walked.entry(*at).or_default().push(id.clone());
+        }
+        // What the walk found of each routine with an ERROR; the scan adds the rest.
+        let mut refs: HashMap<String, HashSet<(&'static str, String)>> = HashMap::new();
+        for e in &self.b.res.edges {
+            let relation = ["reads_from", "writes_to"]
+                .into_iter()
+                .find(|r| e.relation == rel(r));
+            if let Some(relation) = relation
+                && self.error_routines.contains(e.source.as_str())
+            {
+                let seen = refs.entry(e.source.to_string()).or_default();
+                seen.insert((relation, e.target.to_string()));
+            }
+        }
+        for &(at, end, name) in &routines {
+            for dup in walked.remove(&at).unwrap_or_default() {
+                if on_line[&at].contains(&dup) {
+                    continue;
+                }
+                self.drop_node(&dup);
+                self.routine_lines.remove(&dup);
+                refs.remove(&dup);
+            }
+            let id = make_id(&[&self.b.file, name]);
+            // A routine the tree parsed cleanly keeps the tree's edges.
+            let from_tree = self.b.seen.contains(&id);
+            self.add_node(&id, &format!("{}()", clean_ident(name)), at);
+            if from_tree && !self.error_routines.contains(&id) {
+                continue;
+            }
+            let seen = refs.entry(id.clone()).or_default();
+            let to = body_end(end);
+            self.body(&id, masked, (end, to), false, seen);
+        }
+
+        // Bodies before specs, so a member has the line of its definition.
         packages.sort_by_key(|p| !p.0);
         let mut member_seen: HashMap<String, HashSet<(&'static str, String)>> = HashMap::new();
         for (is_body, start, end, package) in packages {
             let package_id = make_id(&[&self.b.file, package]);
             let first = self.line_at(start);
             self.add_node(&package_id, &clean_ident(package), first);
-            let limit = body_end(masked, end);
+            let limit = body_end(end);
             let last = self.line_at(limit);
             for m in package_members(masked, end, limit) {
                 if is_body && !m.is_def {
@@ -1310,6 +1379,7 @@ impl<'s> Sql<'s> {
             let id = make_id(&[&self.b.file, name]);
             self.add_node(&id, &clean_ident(name), at);
         }
+        self.sweep();
     }
 }
 
@@ -1337,6 +1407,7 @@ pub(super) fn extract_sql(rel_path: &str, raw: &[u8]) -> Option<Result> {
         routines: HashMap::new(),
         routine_lines: HashMap::new(),
         error_routines: HashSet::new(),
+        dropped: HashMap::new(),
     };
     parse_root(&patched, arborist_grammars::sql::language(), |root| {
         sql.walk(root)
@@ -1346,19 +1417,19 @@ pub(super) fn extract_sql(rel_path: &str, raw: &[u8]) -> Option<Result> {
 
 /// Upstream `_rewire_unique_stub_nodes` for the tables a `.sql` file names and does not define:
 /// each binds to the one definition of the corpus with its label, unless that is of another
-/// language. The stubs of one name share an id, so an unbound one is one node.
+/// language. The stubs of one name share an id, so an unbound one is one node, but each file binds
+/// its own spelling: `Users` and `users` can be two tables.
 pub(crate) fn bind_stubs(
     results: &[Cow<'_, Result>],
     nodes: &mut [Vec<GraphNode>],
     edges: &mut [Vec<Edge>],
 ) {
     let is_sql = |f: &str| to_lower(langfamily::lang_ext(f)) == ".sql";
-    let stubs: HashMap<&str, &str> = results
+    let stubs: Vec<(&str, &GraphNode)> = results
         .iter()
         .filter(|r| is_sql(&r.file))
-        .flat_map(|r| &r.nodes)
-        .filter(|n| n.source_file.is_empty())
-        .map(|n| (n.id.as_str(), n.label.as_str()))
+        .flat_map(|r| r.nodes.iter().map(|n| (r.file.as_str(), n)))
+        .filter(|(_, n)| n.source_file.is_empty())
         .collect();
     if stubs.is_empty() {
         return;
@@ -1418,11 +1489,11 @@ pub(crate) fn bind_stubs(
             types.entry(k).or_default().push(n);
         }
     }
-    let remap: HashMap<&str, String> = stubs
-        .iter()
-        .filter(|(id, _)| !defined.contains(*id))
-        .filter_map(|(&id, label)| {
-            let k = key(label);
+    let remap: HashMap<(&str, &str), String> = stubs
+        .into_iter()
+        .filter(|(_, n)| !defined.contains(n.id.as_str()))
+        .filter_map(|(from, n)| {
+            let k = key(&n.label);
             let one = |m: &HashMap<String, Vec<&GraphNode>>, k: &str| match m.get(k)?.as_slice() {
                 [n] => Some((n.id.to_string(), n.source_file.to_string())),
                 _ => None,
@@ -1430,23 +1501,23 @@ pub(crate) fn bind_stubs(
             let (to, file) = one(&types, &k)
                 .or_else(|| one(&folded, &to_lower(&k)))
                 .or_else(|| one(&functions, &k))?;
-            (matches!(langfamily::of(&file), "" | "sql") && !k.is_empty()).then_some((id, to))
+            (matches!(langfamily::of(&file), "" | "sql") && !k.is_empty())
+                .then_some(((from, n.id.as_str()), to))
         })
         .collect();
     if remap.is_empty() {
         return;
     }
     for e in edges.iter_mut().flatten() {
-        if !is_sql(e.source_file.as_str()) {
-            continue;
-        }
-        if let Some(to) = remap.get(e.source.as_str()) {
+        let from = e.source_file;
+        if let Some(to) = remap.get(&(from.as_str(), e.source.as_str())) {
             e.source = to.into();
         }
-        if let Some(to) = remap.get(e.target.as_str()) {
+        if let Some(to) = remap.get(&(from.as_str(), e.target.as_str())) {
             e.target = to.into();
         }
     }
+    let bound: HashSet<&str> = remap.keys().map(|&(_, id)| id).collect();
     let used: HashSet<&str> = edges
         .iter()
         .flatten()
@@ -1455,7 +1526,7 @@ pub(crate) fn bind_stubs(
     for part in nodes {
         part.retain(|n| {
             !(n.source_file.is_empty()
-                && remap.contains_key(n.id.as_str())
+                && bound.contains(n.id.as_str())
                 && !used.contains(n.id.as_str()))
         });
     }
