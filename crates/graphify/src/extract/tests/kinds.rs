@@ -21,6 +21,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("cpp", include_str!("../cpp.rs")),
     ("cpp_blank", include_str!("../cpp_blank.rs")),
     ("csharp", include_str!("../csharp.rs")),
+    ("css", include_str!("../css.rs")),
     ("cpp_resolve", include_str!("../cpp_resolve.rs")),
     ("csharp_resolve", include_str!("../csharp_resolve.rs")),
     ("dispatch", include_str!("../dispatch.rs")),

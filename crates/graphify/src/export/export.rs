@@ -740,7 +740,8 @@ impl ShrinkGuard {
     ///
     /// `excluded` is what the walk pruned or ignored (D-122): a path, or a directory ending in
     /// `/`, relative to the root. A lost node from a file under one of them was excluded on
-    /// purpose, so it may go without `--force`.
+    /// purpose, so it may go without `--force`. The caller lists the walked files there too: a
+    /// processed file may have no node left.
     pub fn check(
         &self,
         g: &Graph,
@@ -805,8 +806,8 @@ impl ShrinkGuard {
             // source, so a still-present directory must not block the shrink: mirrors upstream
             // skipping nodes with no file extractor.
             let on_disk = gostd::filepath::join(&[root, n.source_file.as_str()]);
-            if !walk_excluded(excluded, &n.source_file)
-                && fs::metadata(on_disk).is_ok_and(|m| m.is_file())
+            if fs::metadata(on_disk).is_ok_and(|m| m.is_file())
+                && !walk_excluded(excluded, &n.source_file)
             {
                 // Source still on disk but absent from the corpus: excluded by a new ignore
                 // rule, not deleted. Fail closed so its nodes are not evicted.

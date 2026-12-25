@@ -16,6 +16,7 @@ mod cpp_blank;
 mod cpp_resolve;
 mod csharp;
 mod csharp_resolve;
+mod css;
 mod dispatch;
 #[allow(clippy::module_inception)]
 mod extract;
@@ -60,6 +61,7 @@ mod yaml;
 mod zig;
 
 pub use cargo::introspect_cargo;
+pub(crate) use css::theme_state;
 pub(crate) use extract::is_cpp_header;
 pub use extract::{
     Call, Def, Imp, ImportAlias, LabelInputs, MdRef, ModInvoke, ModRef, NullLabelRef, Result,

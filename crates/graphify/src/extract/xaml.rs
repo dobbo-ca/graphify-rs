@@ -80,12 +80,25 @@ pub fn set_scan(root: &Path, files: &[String]) {
     *SCAN.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Scan::new(root, files)));
 }
 
+/// The root of the run, for `css.rs`.
+pub(super) fn scan_root() -> Option<PathBuf> {
+    let scan = SCAN.read().unwrap_or_else(PoisonError::into_inner).clone();
+    scan.map(|s| s.root.clone())
+}
+
 /// The digest of the C# files a XAML result reads (its code-behind and view models, all in the
 /// project directory): the cache key of a `.xaml` file covers them, so a changed `.cs` re-extracts
-/// the views. Empty for any other file or with no scan.
+/// the views. A `.css` file of a Shopify theme has one too (D-480): `layout/theme.liquid` decides
+/// what it gives. Empty for any other file or with no scan.
 pub(crate) fn deps_digest(rel: &str) -> String {
     let scan = SCAN.read().unwrap_or_else(PoisonError::into_inner).clone();
-    scan.map_or_else(String::new, |s| deps_digest_in(&s, rel))
+    scan.map_or_else(String::new, |s| {
+        if super::css::in_theme(&s.root, rel) {
+            "shopify theme".to_string()
+        } else {
+            deps_digest_in(&s, rel)
+        }
+    })
 }
 
 pub(super) fn deps_digest_in(scan: &Scan, rel: &str) -> String {

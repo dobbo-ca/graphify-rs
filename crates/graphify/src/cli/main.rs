@@ -872,7 +872,13 @@ pub(crate) fn write_outputs(
     // is left as it is, so graphify-out stays consistent.
     if !force
         && let Some(guard) = &old
-        && let Err(e) = guard.check(&g, &skipped, root, &[&walk.ignored, &walk.pruned])
+        // `files`: one processed this run (a skipped one is refused first) may lose every node.
+        && let Err(e) = guard.check(
+            &g,
+            &skipped,
+            root,
+            &[&walk.ignored, &walk.pruned, files],
+        )
     {
         drop_cache(&mut saved);
         // A shrink/unverifiable refusal is a fail-safe, not a build failure.
