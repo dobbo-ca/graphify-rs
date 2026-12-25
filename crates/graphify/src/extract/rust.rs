@@ -12,7 +12,8 @@ use arborist::Node;
 use gostd::strings::trim_space;
 
 use super::builder::{
-    Builder, bind_type, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds,
+    Builder, bind_type, climb, climb_in, go_text, line, node_text, parse_root, recv_text, walk,
+    walk_kinds,
 };
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
@@ -654,40 +655,31 @@ fn use_tree_hit(n: Node<'_>, prefix: &str, depth: usize, name: &str, src: &[u8])
 
 /// How many inline `mod` bodies enclose `n`.
 fn mod_depth(n: Node<'_>) -> usize {
-    let mut depth = 0;
-    let mut up = n.parent();
-    while let Some(p) = up {
-        depth += usize::from(p.kind() == "mod_item");
-        up = p.parent();
-    }
-    depth
+    mods_in(&climb(n))
 }
 
-/// Whether a `use` of a function body, a block or an inline `mod` that encloses `n` may bind
-/// `name`, by name, alias or glob. Where the name comes from is then not known here, so the call
-/// keeps the candidates of main.
-fn use_in_scope(n: Node<'_>, name: &str, src: &[u8]) -> bool {
-    let mut up = n.parent();
-    while let Some(a) = up {
-        if matches!(a.kind(), "block" | "declaration_list")
+/// How many of the nodes `ups` are a `mod`.
+fn mods_in(ups: &[Node<'_>]) -> usize {
+    ups.iter().filter(|p| p.kind() == "mod_item").count()
+}
+
+/// Whether a `use` of a function body, a block or an inline `mod` of `ups`, the [`climb`] of a
+/// node, may bind `name`, by name, alias or glob. Where the name comes from is then not known
+/// here, so the call keeps the candidates of main.
+fn use_in_scope(ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
+    ups.iter().enumerate().any(|(at, a)| {
+        matches!(a.kind(), "block" | "declaration_list")
             && (0..a.child_count()).filter_map(|i| a.child(i)).any(|s| {
-                s.kind() == "use_declaration" && use_tree_hit(s, "", mod_depth(s), name, src)
+                s.kind() == "use_declaration" && use_tree_hit(s, "", mods_in(&ups[at..]), name, src)
             })
-        {
-            return true;
-        }
-        up = a.parent();
-    }
-    false
+    })
 }
 
 /// `\x05path\x06name` for each name, `*` for a glob, that a `use` of a block or an inline `mod`
-/// around `n` binds; `path` is empty for one out of the crate.
-fn rs_near_uses(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, String>) -> String {
+/// of `ups`, the [`climb`] of a node, binds; `path` is empty for one out of the crate.
+fn rs_near_uses(ups: &[Node<'_>], src: &[u8], seen: &mut HashMap<u32, String>) -> String {
     let mut out = String::new();
-    let mut up = n.parent();
-    while let Some(a) = up {
-        up = a.parent();
+    for (at, a) in ups.iter().enumerate() {
         if a.kind() == "declaration_list" || a.kind() == "block" {
             // Each scope is read once: a large one holds many calls.
             if let Some(known) = seen.get(&a.start_byte()) {
@@ -695,8 +687,8 @@ fn rs_near_uses(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, String>) -> Str
                 continue;
             }
             let from = out.len();
-            let mods = rs_child_mods(a, src);
-            let depth = mod_depth(a);
+            let mods = rs_child_mods(*a, src);
+            let depth = mods_in(&ups[at + 1..]);
             let mut items = Vec::new();
             a.children(&mut items);
             for c in items.into_iter().filter(|c| c.kind() == "use_declaration") {
@@ -833,18 +825,6 @@ fn file_root(path: &str, depth: usize) -> Option<String> {
         0 => "self".to_string(),
         n => vec!["super"; n].join("::"),
     })
-}
-
-/// Whether `n` sits inside a `mod` with a body.
-fn in_inline_mod(n: Node<'_>) -> bool {
-    let mut up = n.parent();
-    while let Some(p) = up {
-        if p.kind() == "mod_item" {
-            return true;
-        }
-        up = p.parent();
-    }
-    false
 }
 
 /// Each name that the `use` argument `n` binds, with the first segment of the path it comes by
@@ -989,9 +969,9 @@ fn same(a: Node<'_>, b: Node<'_>) -> bool {
     a.start_byte() == b.start_byte() && a.end_byte() == b.end_byte() && a.kind() == b.kind()
 }
 
-fn rust_bound(c: Node<'_>, name: &str, src: &[u8]) -> bool {
+fn rust_bound(c: Node<'_>, ups: &[Node<'_>], name: &str, src: &[u8]) -> bool {
     let mut prev = c;
-    while let Some(a) = prev.parent() {
+    for &a in ups {
         let hit = match a.kind() {
             "function_item" => {
                 return rust_params_bind(a.child_by_field_name("parameters"), name, src);
@@ -1221,6 +1201,7 @@ fn field_type_name(
 fn local_type<'l>(
     locals: &'l HashMap<String, String>,
     f: Node<'_>,
+    ups: &[Node<'_>],
     func: Option<Node<'_>>,
     src: &[u8],
 ) -> Option<&'l String> {
@@ -1229,11 +1210,8 @@ fn local_type<'l>(
         return None;
     }
     let t = locals.get(&*node_text(x, src)).filter(|t| !t.is_empty())?;
-    let mut p = x.parent();
-    while let Some(n) = p.filter(|n| n.kind() != "function_item") {
-        p = n.parent();
-    }
-    (p == func).then_some(t)
+    let of = ups.iter().find(|n| n.kind() == "function_item");
+    (of == func.as_ref()).then_some(t)
 }
 
 /// Whether the type path `path`, written under `depth` inline `mod`s of `file`, names a type of
@@ -1454,21 +1432,10 @@ fn rs_wrapped(mut t: Node<'_>, src: &[u8]) -> bool {
             .is_some_and(|n| RS_DEREF_TYPES.contains(&n))
 }
 
-/// Whether `n` sits inside an `impl` or a trait declared within `body`: there `self` is another
-/// type than the one of the method that holds `body`.
-fn nested_impl(n: Node<'_>, body: Option<Node<'_>>) -> bool {
-    let Some(body) = body else { return false };
-    let mut p = n.parent();
-    while let Some(x) = p {
-        if x == body {
-            return false;
-        }
-        if matches!(x.kind(), "impl_item" | "trait_item") {
-            return true;
-        }
-        p = x.parent();
-    }
-    false
+/// Whether a node with the [`climb`] `ups` sits inside an `impl` or a trait declared within
+/// `body`: there `self` is another type than the one of the method that holds `body`.
+fn nested_impl(ups: &[Node<'_>], body: Node<'_>) -> bool {
+    (ups.iter().take_while(|x| **x != body)).any(|x| matches!(x.kind(), "impl_item" | "trait_item"))
 }
 
 /// What a file or an inline `mod` can name, for the types of fields, parameters and `let`s.
@@ -2355,6 +2322,7 @@ impl Ex<'_> {
         };
         let mut rest = Vec::new();
         let mut hidden = Vec::new();
+        let outer = climb(f);
         walk(Some(f), |n| {
             match n.kind() {
                 "function_item" => return n == f,
@@ -2382,9 +2350,10 @@ impl Ex<'_> {
                             let bare = ty.rsplit(['\x01', '\x02']).next().unwrap_or("");
                             let written = rust_type_name(Some(t), src);
                             // The body may bind the type name, or the type parameter, itself.
+                            let ups = climb_in(f, &outer, n);
                             if n.kind() == "let_declaration"
-                                && (use_in_scope(n, bare, src)
-                                    || use_in_scope(n, &written, src)
+                                && (use_in_scope(&ups, bare, src)
+                                    || use_in_scope(&ups, &written, src)
                                     || bounds.contains_key(&written)
                                         && self.type_decls.contains_key(&written)
                                     || !decls.contains(bare)
@@ -2965,34 +2934,36 @@ impl Ex<'_> {
         }
     }
 
-    /// A bare call `name(..)` whose callee identifier is `f`, at the call node `c`.
-    fn bare_call(&mut self, f: Node<'_>, c: Node<'_>, caller_id: &str) {
+    /// A bare call `name(..)` whose callee identifier is `f`. `c` is the call node, or the macro
+    /// that holds the call, and `ups` its [`climb`].
+    fn bare_call(&mut self, f: Node<'_>, c: Node<'_>, ups: &[Node<'_>], caller_id: &str) {
         let src = self.src;
         let name = node_text(f, src);
         // A local names no free function. A name that a `use` binds
         // is the item of the module that the path names, or no item.
         // A `use` of the file does not reach into an inline module.
-        let imp = self.used.get(&*name).filter(|_| !in_inline_mod(c));
-        if rust_bound(c, &name, src) {
+        let imp = self.used.get(&*name).filter(|_| mods_in(ups) == 0);
+        if rust_bound(c, ups, &name, src) {
             self.b
-                .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(c));
-        } else if use_in_scope(c, &name, src) || imp.is_some_and(String::is_empty) {
-            self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(c));
+                .call_recv(caller_id, &name, RS_SHADOWED_RECV, line(f));
+        } else if use_in_scope(ups, &name, src) || imp.is_some_and(String::is_empty) {
+            self.b.call_recv(caller_id, &name, RS_LOCAL_RECV, line(f));
         } else if let Some(path) = imp {
             let recv = format!("{RS_USED_RECV}{path}");
-            self.b.call_recv(caller_id, &name, &recv, line(c));
+            self.b.call_recv(caller_id, &name, &recv, line(f));
         } else {
-            self.b.call(caller_id, &name, line(c));
+            self.b.call(caller_id, &name, line(f));
         }
     }
 
     /// B44: a call `name(..)` among the tokens of an expression macro's arguments is a bare call.
     /// A name after `.`, `::` or `#`, before `!`, or starting uppercase is no call.
-    fn token_tree_calls(&mut self, t: Node<'_>, caller_id: &str) {
+    /// `c` is the macro, and `ups` its [`climb`].
+    fn token_tree_calls(&mut self, t: Node<'_>, c: Node<'_>, ups: &[Node<'_>], caller_id: &str) {
         for i in 0..t.child_count() {
             let Some(n) = t.child(i) else { continue };
             if n.kind() == "token_tree" {
-                self.token_tree_calls(n, caller_id);
+                self.token_tree_calls(n, c, ups, caller_id);
             } else if n.kind() == "identifier"
                 && t.child(i + 1).is_some_and(|x| {
                     x.kind() == "token_tree" && self.src.get(x.start_byte() as usize) == Some(&b'(')
@@ -3004,7 +2975,7 @@ impl Ex<'_> {
                 && !RUST_TRAIT_METHOD_BLOCKLIST
                     .contains(&gostd::strings::to_lower(&node_text(n, self.src)).as_str())
             {
-                self.bare_call(n, n, caller_id);
+                self.bare_call(n, c, ups, caller_id);
             }
         }
     }
@@ -3022,22 +2993,25 @@ impl Ex<'_> {
             .expect("kinds::register_kinds not called before extract_rust");
         // B44: macro-argument calls come after every parsed call, so a parsed call wins the dedupe.
         let mut deferred = Vec::new();
-        let func = body.and_then(|b| b.parent());
+        let Some(body) = body else { return };
+        let outer = climb(body);
+        let func = outer.first().copied();
         let locals = func.map(|f| self.local_types(f)).unwrap_or_default();
         let parsed = self.b.res.calls.len();
-        walk_kinds(body, mask, |c| {
+        walk_kinds(Some(body), mask, |c| {
+            let ups = climb_in(body, &outer, c);
             match c.kind() {
                 "call_expression" => {
                     let Some(f) = c.child_by_field_name("function") else {
                         return true;
                     };
                     match f.kind() {
-                        "identifier" => self.bare_call(f, c, caller_id),
+                        "identifier" => self.bare_call(f, c, &ups, caller_id),
                         "scoped_identifier" => {
                             if let Some(name) = f.child_by_field_name("name") {
                                 let mut recv = recv_text(Some(f), Some(name), src);
                                 if rs_root_path(&recv) {
-                                    let Some(root) = file_root(&recv, mod_depth(c)) else {
+                                    let Some(root) = file_root(&recv, mods_in(&ups)) else {
                                         return true;
                                     };
                                     recv = root;
@@ -3056,11 +3030,13 @@ impl Ex<'_> {
                         "field_expression" => {
                             if let Some(fld) = f.child_by_field_name("field") {
                                 let mut recv = recv_text(Some(f), Some(fld), src);
-                                if !nested_impl(c, body)
+                                if !nested_impl(&ups, body)
                                     && let Some(t) = self
                                         .self_field_type(owner, f)
                                         .or_else(|| self.layered_type(owner, f))
-                                        .or_else(|| local_type(&locals, f, func, src).cloned())
+                                        .or_else(|| {
+                                            local_type(&locals, f, &ups, func, src).cloned()
+                                        })
                                 {
                                     // `\x02`: the pointer answers these itself, so a bare `\x02`
                                     // tells the resolver that the call binds to nothing.
@@ -3073,7 +3049,7 @@ impl Ex<'_> {
                                     };
                                     let near = match t {
                                         "\x02" => String::new(),
-                                        _ => rs_near_uses(c, src, &mut self.near_uses),
+                                        _ => rs_near_uses(&ups, src, &mut self.near_uses),
                                     };
                                     recv = format!("{RS_TYPED_RECV}{t}{near}\0{recv}");
                                 }
@@ -3102,7 +3078,7 @@ impl Ex<'_> {
                         let at = self.b.res.calls.len();
                         for i in 0..c.child_count() {
                             if let Some(t) = c.child(i).filter(|t| t.kind() == "token_tree") {
-                                self.token_tree_calls(t, caller_id);
+                                self.token_tree_calls(t, c, &ups, caller_id);
                             }
                         }
                         deferred.extend(self.b.res.calls.drain(at..));
