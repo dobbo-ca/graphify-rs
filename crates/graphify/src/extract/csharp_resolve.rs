@@ -52,6 +52,8 @@ pub(crate) struct CsIndex<'a> {
     mkey: HashMap<String, Vec<String>>,
     /// type id\0field -> type id\0field type, as self_target reads
     fields: HashMap<String, Vec<String>>,
+    /// D-233: type id\0field\0field type -> the files that declare it. Empty without a project file.
+    field_files: HashMap<String, Vec<&'a str>>,
     /// type id -> the namespaces its usings bring in
     usings: HashMap<String, Vec<String>>,
     /// type id\0alias -> the names its usings alias
@@ -113,8 +115,8 @@ pub(crate) struct CsIndex<'a> {
     members: HashSet<String>,
     /// D-392: the types with 64 or more types around them
     deep: HashSet<String>,
-    /// #364: type id\0method name -> (type parameters, return type) of each declaration
-    returns: HashMap<String, Vec<(usize, String)>>,
+    /// #364: type id\0method name -> (type parameters, return type, file) of each declaration
+    returns: HashMap<String, Vec<(usize, String, &'a str)>>,
     /// D-127: type id -> its instance constructors, as (id, fewest, most)
     ctors: HashMap<String, Vec<(String, usize, usize)>>,
     /// cs_key -> other languages' types upstream counts (Go `sync.OnceValue`)
@@ -169,6 +171,7 @@ pub(crate) fn new_cs_index<'a>(
         by_key: HashMap::new(),
         mkey: HashMap::new(),
         fields: HashMap::new(),
+        field_files: HashMap::new(),
         usings: HashMap::new(),
         alias: HashMap::new(),
         aliased: HashSet::new(),
@@ -362,6 +365,10 @@ pub(crate) fn new_cs_index<'a>(
                     name = base;
                     val = format!("{id}\0[]");
                 }
+                if !x.projects.is_empty() {
+                    let at = format!("{id}\0{name}\0{typ}");
+                    x.field_files.entry(at).or_default().push(&r.file);
+                }
                 let vals = x.fields.entry(format!("{id}\0{name}")).or_default();
                 if !contains(vals, &val) {
                     vals.push(val);
@@ -414,10 +421,11 @@ pub(crate) fn new_cs_index<'a>(
                 }
                 ["R", t, n, rest] => {
                     let (k, ret) = rest.split_once(' ').unwrap_or((rest, ""));
-                    x.returns
-                        .entry(format!("{t}\0{n}"))
-                        .or_default()
-                        .push((k.parse().unwrap_or(0), ret.to_string()));
+                    x.returns.entry(format!("{t}\0{n}")).or_default().push((
+                        k.parse().unwrap_or(0),
+                        ret.to_string(),
+                        &r.file,
+                    ));
                 }
                 ["M", t, n, id] => {
                     let ids = x.mkey.entry(format!("{t}\0{}", cs_key(n))).or_default();
@@ -612,6 +620,20 @@ impl CsIndex<'_> {
         }
     }
 
+    /// The declared type of the field or property `name` that `lookup` gave `hit` for, read in the
+    /// project that declares it: that of `file` if it does, as the halves of a top-level type of
+    /// several projects are one (D-233).
+    fn field_type(&self, hit: &str, name: &str, file: &str) -> String {
+        let (o, typ) = hit.split_once('\0').unwrap_or((hit, ""));
+        let project = |f| super::idsalt::cs_project(f, &self.projects);
+        let files = self.field_files.get(&format!("{o}\0{name}\0{typ}"));
+        let at = files.map_or(file, |fs| {
+            let own = fs.iter().find(|f| project(f) == project(file));
+            own.unwrap_or(&fs[0])
+        });
+        self.resolve_type(typ, o, at)
+    }
+
     fn resolve(&self, name: &str, from: &str, unique: bool) -> String {
         let in_ns = |name: &str, ns: &str| text(&self.by_ns, &format!("{name}\0{ns}")).to_string();
         let ns = text(&self.ns, from);
@@ -795,8 +817,7 @@ impl CsIndex<'_> {
             }
             if !t.is_empty() && t != "^" && chain {
                 let hit = self.lookup(&t, None, f, &self.fields, None);
-                let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-                t = self.resolve_type(typ, o, file);
+                t = self.field_type(&hit, f, file);
             }
         }
         (t, conf, tw, untyped)
@@ -870,14 +891,14 @@ impl CsIndex<'_> {
         }
         let mid = self.lookup(&owner, None, &cs_key(m), &self.mkey, None);
         let decl = text(self.owner, &mid);
-        let decls: Vec<&(usize, String)> = self
+        let decls: Vec<&(usize, String, &str)> = self
             .returns
             .get(&format!("{decl}\0{m}"))
             .into_iter()
             .flatten()
             .filter(|d| args.is_empty() || d.0 == args.len())
             .collect();
-        let [(_, ret)] = decls[..] else {
+        let [(_, ret, declared)] = decls[..] else {
             return String::new();
         };
         match ret.strip_prefix('#') {
@@ -886,7 +907,8 @@ impl CsIndex<'_> {
                 _ => String::new(),
             },
             None if ret.is_empty() => String::new(),
-            None => self.type_named(ret, decl, file),
+            // D-233: the type is one of the project of M, not of the caller's.
+            None => self.type_named(ret, decl, declared),
         }
     }
 
@@ -1025,8 +1047,7 @@ impl CsIndex<'_> {
                 return none;
             }
             let hit = self.lookup(&t, None, s, &self.fields, None);
-            let (o, typ) = hit.split_once('\0').unwrap_or((&hit, ""));
-            t = self.resolve_type(typ, o, file);
+            t = self.field_type(&hit, s, file);
             if t.is_empty() || t == "^" {
                 return none;
             }
@@ -1206,7 +1227,7 @@ impl CsIndex<'_> {
                 }
                 unfit.extend(ids.iter().cloned());
                 if ids.is_empty()
-                    && let Some(delegate) = self.value(&t, &at, own)
+                    && let Some(delegate) = self.value(&t, &at, own, file)
                 {
                     if !delegate {
                         return None;
@@ -1240,22 +1261,24 @@ impl CsIndex<'_> {
     }
 
     /// D-392: whether the event, field or property `at` (type id\0name) of type `t` is surely a
-    /// delegate; `None` without one that `own` (its type is around the call) can see.
-    fn value(&self, t: &str, at: &str, own: bool) -> Option<bool> {
+    /// delegate; `None` without one that `own` (its type is around the call) can see. The call is in
+    /// `file`.
+    fn value(&self, t: &str, at: &str, own: bool, file: &str) -> Option<bool> {
         match self.values.get(at).map(String::as_str) {
             Some("!") => return Some(true),
             Some("-") => return own.then_some(true),
-            Some(typ) => return Some(own && self.is_delegate(typ, t)),
+            Some(typ) => return Some(own && self.is_delegate(typ, t, file)),
             None => {}
         }
         let vals = list(&self.fields, at);
         let typ = |v: &String| v.split_once('\0').map_or("", |x| x.1).to_string();
         // A base's can be private.
-        (!vals.is_empty()).then(|| own && vals.iter().all(|v| self.is_delegate(&typ(v), t)))
+        (!vals.is_empty()).then(|| own && vals.iter().all(|v| self.is_delegate(&typ(v), t, file)))
     }
 
-    /// D-392: whether `typ`, read in type `t`, is a delegate of the corpus or one of .NET's.
-    fn is_delegate(&self, typ: &str, t: &str) -> bool {
+    /// D-392: whether `typ`, read in type `t` of `file`, is a delegate of the corpus or one of
+    /// .NET's.
+    fn is_delegate(&self, typ: &str, t: &str, file: &str) -> bool {
         let mut at = t;
         // 64, as in `bare`.
         for _ in 0..64 {
@@ -1267,7 +1290,7 @@ impl CsIndex<'_> {
             }
             at = text(self.owner, at);
         }
-        let id = self.resolve_type(typ, at, text(self.id_file, at));
+        let id = self.resolve_type(typ, at, file);
         if !id.is_empty() {
             return self.delegates.contains(&id);
         }

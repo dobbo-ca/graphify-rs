@@ -582,3 +582,46 @@ fn a_nested_type_of_two_projects_binds_in_the_callers_own() {
         }
     }
 }
+
+/// D-233: the declared type of a method, field or property is read in the project that declares
+/// it, not in the caller's, which has a nested type of the same path.
+#[test]
+fn a_declared_type_is_read_in_the_project_that_declares_it() {
+    let none: [&str; 0] = [];
+    let proj = "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n";
+    let nested = |body: &str| format!("public partial class Program {{ {body} }}\n");
+    let p1 =
+        nested("public partial class Options { public void Both() {} } public delegate void D();");
+    let p2 = nested(
+        "public partial class Options { public void C() {} public void Both() {} } public class D {}",
+    );
+    let more1 = "public class Base { public void Run() {} }\n\
+        public partial class Program : Base { D Run; void Go() { Run(); } }\n";
+    let more2 = "public partial class Program { public Options Opt; }\n\
+        public class Sub : Program { public static Sub One; }\n\
+        public class Svc { public static Program.Options Make() { return null; } }\n";
+    for (one, two) in [("P1", "P2"), ("P2", "P1")] {
+        let at = |p: &str, f: &str| format!("{p}/{f}");
+        for m in ["C", "Both"] {
+            let user = format!(
+                "class U {{ void Ret() {{ var o = Svc.Make(); o.{m}(); }} void Field(Sub s) {{ s.Opt.{m}(); }} void Path() {{ Sub.One.Opt.{m}(); }} }}\n"
+            );
+            let ext = run(&[
+                (&at(one, "p.csproj"), proj),
+                (&at(one, "Program.cs"), &p1),
+                (&at(one, "More.cs"), more1),
+                (&at(one, "U.cs"), &user),
+                (&at(two, "p.csproj"), proj),
+                (&at(two, "Program.cs"), &p2),
+                (&at(two, "More.cs"), more2),
+            ]);
+            let call = format!("Options.{m}() {two}/Program.cs");
+            let make = format!("Svc.Make() {two}/More.cs");
+            assert_eq!(called(&ext, "U.Ret()"), [&*call, &make], "{one}");
+            assert_eq!(called(&ext, "U.Field()"), [&*call], "{one}");
+            assert_eq!(called(&ext, "U.Path()"), [&*call], "{one}");
+            // `D` is a delegate here and a class there: the call is of the field.
+            assert_eq!(called(&ext, "Program.Go()"), none, "{one}");
+        }
+    }
+}
