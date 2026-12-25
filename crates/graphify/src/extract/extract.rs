@@ -42,7 +42,8 @@ pub struct Def {
     pub returns: Text,
     /// D-394: a Kotlin `inner class`, which sees the instance of the type around it.
     pub inner: bool,
-    /// D-394: a Kotlin `object`, or a `fun` of a companion: reached without an instance.
+    /// D-394: a Kotlin `object`, a `fun` of a companion, or a `static` method of Java or Groovy:
+    /// reached without an instance.
     pub is_static: bool,
     /// D-394: a Kotlin extension function that a type declares (`fun Kind.isOp()`).
     pub extension: bool,
@@ -435,6 +436,7 @@ pub struct Result {
     pub exports: Vec<String>,
     pub java_rets: Vec<String>,
     /// D-128: Java overloads as `m first id arity` and each call's argument count as `c index n`.
+    /// D-394: `p name` is a `package` clause of a Scala file.
     pub java_ovl: Vec<String>,
     // A COBOL file's facts for `copybook_performs`: `K program`, `O paragraph owner label`,
     // `C owner copybook-path`, `P caller name line` (an unresolved `PERFORM`).

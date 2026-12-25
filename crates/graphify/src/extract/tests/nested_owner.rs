@@ -1141,6 +1141,118 @@ fn test_kotlin_a_java_base_outside_the_corpus_is_no_namesake() {
     }
 }
 
+/// #433 (D-394): a Java base whose full name several types of the corpus have, or a Groovy or Scala
+/// one, is the type that its `inherits` edge names.
+#[test]
+fn test_kotlin_a_java_base_of_several_modules_or_another_language() {
+    let java = "package p;\npublic class Base {\n public void go() {}\n public void hop() {}\n}\n";
+    let groovy = java.replace("package p;", "package p");
+    let scala =
+        "package p\nclass Base {\n def go(): Unit = {}\n def hop(): Unit = {}\n}\nobject Base\n";
+    let braced = "package o {\n class Other\n}\npackage p {\n class Base {\n  def go(): Unit = {}\n  def hop(): Unit = {}\n }\n}\n";
+    let sub = "package p;\npublic class JSub extends Base {}\n";
+    let user = "package p\nclass K : JSub() {\n inner class Inn {\n  val v = go()\n  init {\n   hop()\n  }\n  fun g() {\n   go()\n  }\n }\n}\n";
+    let want = |base: &str| {
+        BTreeSet::from([
+            format!("m1_use_kt_k_inn calls {base}_go"),
+            format!("m1_use_kt_k_inn calls {base}_hop"),
+            format!("m1_use_kt_k_inn_g calls {base}_go"),
+        ])
+    };
+    let calls = |srcs: &[(&str, &str)]| {
+        let mut srcs = srcs.to_vec();
+        srcs.extend([("m1/JSub.java", sub), ("m1/Use.kt", user)]);
+        kt_edges(&srcs, &["calls"])
+    };
+    let twice = [("m1/Base.java", java), ("m2/Base.java", java)];
+    assert_eq!(calls(&twice), want("m1_base_java_base"));
+    assert_eq!(
+        calls(&[("m1/Base.groovy", &groovy)]),
+        want("m1_base_groovy_base")
+    );
+    for src in [scala, braced] {
+        assert_eq!(calls(&[("m1/Base.scala", src)]), want("m1_base_scala_base"));
+    }
+    // One of another package is no base.
+    let far = groovy.replace("package p", "package x");
+    assert_eq!(calls(&[("m1/Base.groovy", &far)]), BTreeSet::new());
+}
+
+/// #433 (D-394): a Java base that is a member type its owner, or a type around, inherits.
+#[test]
+fn test_kotlin_a_java_base_that_is_an_inherited_member_type() {
+    let adapter =
+        "public static class Adapter {\n  public void go() {}\n  public static class Item {}\n }";
+    let base = format!("package p;\npublic class Base {{\n {adapter}\n}}\n");
+    let far = format!("package x;\npublic class Base {{\n {adapter}\n}}\n");
+    let iface = format!("package p;\npublic interface Base {{\n {adapter}\n}}\n");
+    let item = "package p\nopen class Item {\n fun size() {}\n}\n";
+    let sub = "package p;\npublic class Sub extends Base {}\n";
+    for (base, sub, outer, k) in [
+        (
+            &base,
+            sub,
+            "public class JSub extends Sub.Adapter {}",
+            "JSub",
+        ),
+        (
+            &far,
+            "package x;\npublic class Sub extends Base {}\n",
+            "import x.Sub;\npublic class JSub extends Sub.Adapter {}",
+            "JSub",
+        ),
+        (
+            &base,
+            sub,
+            "import java.util.*;\npublic class JOut extends Sub {\n public static class JSub extends Adapter {}\n}",
+            "JOut.JSub",
+        ),
+        (
+            &iface,
+            "package p;\npublic class Sub implements p.Base {}\n",
+            "import java.util.*;\npublic class JOut extends Sub {\n public static class JSub extends Adapter {}\n}",
+            "JOut.JSub",
+        ),
+    ] {
+        let outer = format!("package p;\n{outer}\n");
+        let user = format!(
+            "package p\nclass K : {k}() {{\n class In {{\n  fun f(i: Item) {{}}\n }}\n class Own : Item()\n}}\n"
+        );
+        let srcs = [
+            ("Base.java", base.as_str()),
+            ("Sub.java", sub),
+            ("J.java", &outer),
+            ("Item.kt", item),
+            ("Use.kt", &user),
+        ];
+        let mut got = kt_edges(&srcs, &["references", "inherits"]);
+        got.retain(|e| e.starts_with("use_kt_k_"));
+        // The `Item` of `Adapter` has no definition: a stub.
+        let want = [
+            "use_kt_k_in_f references use_kt_item",
+            "use_kt_k_own inherits use_kt_item",
+        ];
+        assert_eq!(got, set(&want), "{outer}");
+    }
+}
+
+/// #433 (D-394): a `static` method of a Java or Groovy superclass is in scope in every nested type.
+#[test]
+fn test_kotlin_nested_call_of_an_inherited_java_static() {
+    let base = "package p;\npublic class Base {\n public int stat(int n) { return n; }\n public static int stat() { return 1; }\n public void inst() {}\n}\n";
+    let user = "package p\nclass K : Base() {\n object O {\n  val s = stat()\n  val i = inst()\n }\n class N {\n  val s = stat()\n  fun f() {\n   stat()\n   inst()\n  }\n }\n}\n";
+    for (file, id) in [("Base.java", "base_java"), ("Base.groovy", "base_groovy")] {
+        let got = kt_edges(&[(file, base), ("Use.kt", user)], &["calls"]);
+        let want: BTreeSet<_> = ["o", "n", "n_f"]
+            .map(|k| format!("use_kt_k_{k} calls {id}_base_stat"))
+            .into();
+        let first: BTreeSet<_> = (got.iter())
+            .map(|e| e.trim_end_matches("_int").to_string())
+            .collect();
+        assert_eq!(first, want, "{file}: {got:?}");
+    }
+}
+
 /// #433 (D-394): below 64 levels a nested type has a node only for the calls of its initializers,
 /// as before, so the ids do not grow with the depth (38 s at 10,000 levels).
 #[test]

@@ -447,6 +447,7 @@ impl G<'_> {
             id: (&id).into(),
             name: name.into(),
             file: (&b.file).into(),
+            is_static: mods.contains(&"static"),
             ..Def::default()
         });
         self.calls(b, &id, body);
