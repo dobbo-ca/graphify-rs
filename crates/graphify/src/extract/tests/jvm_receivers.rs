@@ -311,3 +311,139 @@ fn test_a_java_parameter_hides_the_field_of_its_name() {
         check(&[("Name.java", name), ("Order.java", &order)], &edge, &[]);
     }
 }
+
+/// Checks edges as `file:label`.
+fn check_files(srcs: &[(&str, &str)], want: &[[&str; 3]], unwanted: &[[&str; 3]]) {
+    let (_, edges) = crate::extract::tests::util::resolve_src(srcs);
+    let has = |w: &[&str; 3]| edges.contains(&w.map(str::to_string));
+    for w in want {
+        assert!(has(w), "missing {w:?}; got {edges:#?}");
+    }
+    for w in unwanted {
+        assert!(!has(w), "unexpected {w:?}");
+    }
+}
+
+#[test]
+fn test_a_scala_bare_call_names_the_own_abstract_method_931() {
+    check_files(
+        &[
+            (
+                "A.scala",
+                "package a\nabstract class Job {\n  def step(): Int\n  def go(): Int = step()\n}\n",
+            ),
+            (
+                "B.scala",
+                "package b\nobject Unrelated {\n  def step(): Int = 1\n}\n",
+            ),
+        ],
+        &[["A.scala:Job.go()", "calls", "A.scala:Job.step()"]],
+        &[["A.scala:Job.go()", "calls", "B.scala:Unrelated.step()"]],
+    );
+}
+
+#[test]
+fn test_a_java_nested_type_binds_its_nested_base_931() {
+    let user = "package p;\npublic class User {\n  static class Base { void up() {} }\n  static class Impl extends Base { void z() { up(); } }\n  interface Named { String nm(); }\n  enum Role implements Named { A; public String nm() { return \"\"; } }\n}\n";
+    // A top-level namesake of another package is no rival.
+    let other = "package q;\npublic class Base { void up() {} }\n";
+    check_files(
+        &[("p/User.java", user), ("q/Base.java", other)],
+        &[
+            ["p/User.java:Impl", "inherits", "p/User.java:Base"],
+            ["p/User.java:Impl.z()", "calls", "p/User.java:Base.up()"],
+            ["p/User.java:Role", "implements", "p/User.java:Named"],
+            [
+                "p/User.java:Named.nm()",
+                "dispatches_to",
+                "p/User.java:.nm()",
+            ],
+        ],
+        &[["p/User.java:Impl", "inherits", "q/Base.java:Base"]],
+    );
+}
+
+#[test]
+fn test_a_bare_call_names_the_own_method_before_an_override_931() {
+    check(
+        &[(
+            "Cmd.java",
+            "package p;\npublic class Cmd {\n  String label() { return \"b\"; }\n  void c() { label(); }\n  void one(int a) {}\n}\nclass Go extends Cmd {\n  String label() { return \"g\"; }\n  void one() {}\n  void d() { one(1); }\n}\n",
+        )],
+        &[
+            ["Cmd.c()", "calls", "Cmd.label()"],
+            ["Go.d()", "calls", "Cmd.one()"],
+        ],
+        &[
+            ["Cmd.c()", "calls", "Go.label()"],
+            ["Go.d()", "calls", "Go.one()"],
+        ],
+    );
+    check(
+        &[(
+            "A.kt",
+            "package app\nopen class Cmd {\n  open fun label(): String = \"b\"\n  fun c() { label() }\n  fun d(s: Go) { s.apply { label() } }\n}\nclass Go : Cmd() {\n  override fun label(): String = \"g\"\n}\n",
+        )],
+        &[["Cmd.c()", "calls", "Cmd.label()"]],
+        &[
+            ["Cmd.c()", "calls", "Go.label()"],
+            ["Cmd.d()", "calls", "Cmd.label()"],
+        ],
+    );
+}
+
+#[test]
+fn test_a_java_typed_receiver_names_the_type_in_scope_931() {
+    let user = |pkg: &str| {
+        format!(
+            "package {pkg};\npublic class User {{ public String describe() {{ return \"\"; }} }}\n"
+        )
+    };
+    let repo = |head: &str| {
+        format!(
+            "{head}\npublic class Repo {{\n  private User f;\n  void save(User u) {{ u.describe(); }}\n  void other() {{ f.describe(); }}\n}}\n"
+        )
+    };
+    let (a, b) = (user("a"), user("b"));
+    let own = repo("package a;\nimport b.*;");
+    let wild = repo("package r;\nimport b.*;");
+    let tie = repo("package t;\nimport a.*;\nimport b.*;");
+    check_files(
+        &[
+            ("a/User.java", &a),
+            ("b/User.java", &b),
+            ("a/Repo.java", &own),
+            ("r/Repo.java", &wild),
+            ("t/Repo.java", &tie),
+        ],
+        &[
+            [
+                "a/Repo.java:Repo.save()",
+                "calls",
+                "a/User.java:User.describe()",
+            ],
+            [
+                "a/Repo.java:Repo.other()",
+                "calls",
+                "a/User.java:User.describe()",
+            ],
+            [
+                "r/Repo.java:Repo.save()",
+                "calls",
+                "b/User.java:User.describe()",
+            ],
+        ],
+        &[
+            [
+                "t/Repo.java:Repo.save()",
+                "calls",
+                "a/User.java:User.describe()",
+            ],
+            [
+                "t/Repo.java:Repo.save()",
+                "calls",
+                "b/User.java:User.describe()",
+            ],
+        ],
+    );
+}

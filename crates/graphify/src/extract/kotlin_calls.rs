@@ -456,6 +456,12 @@ pub(crate) struct KtCall {
     args: Vec<(String, String, Option<i128>)>,
 }
 
+impl KtCall {
+    pub(super) fn in_lambda(&self) -> bool {
+        self.in_lambda
+    }
+}
+
 /// The line of `Result::java_ovl` for the call `c`, number `i`: `c`, the number, `c` when only
 /// functions of a companion are in scope and `l` when in a lambda, the trailing lambdas, then `name:type` of each argument,
 /// `Int=5` for a known value.

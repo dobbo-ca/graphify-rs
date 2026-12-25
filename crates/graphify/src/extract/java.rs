@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -19,7 +19,7 @@ use super::extract::{CallText, Def, INDIRECT_RECV, Imp, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
 use super::python::set;
-use super::resolve::{MD_BUILTIN_GLOBALS, NamesIn, contains, keep, text};
+use super::resolve::{MD_BUILTIN_GLOBALS, NamesIn, contains, keep, text, unique};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, File, Relation, Text, file_of};
 
@@ -2203,7 +2203,44 @@ pub(crate) fn resolve_java_chains(
             in_file.entry((name, file)).or_default().push(id);
         }
     }
-    // A name defined twice is the near file's.
+    // #931: the types of a name and the package or type that declares them, for the names of more
+    // than one definition.
+    let mut declared: HashMap<(&str, String), Vec<&String>> = HashMap::new();
+    for (name, defs) in types.iter().filter(|(_, defs)| defs.len() > 1) {
+        for id in defs.iter().filter(|id| !id.starts_with('#')) {
+            let file = node_file.get(id).map_or("", String::as_str);
+            if crate::langfamily::of(file) != "jvm" {
+                continue;
+            }
+            let chain = chain_of(id);
+            let pkg = file_pkg.get(file).copied().unwrap_or("");
+            let at = std::iter::once(pkg).chain(chain[..chain.len() - 1].iter().copied());
+            let at: Vec<&str> = at.filter(|s| !s.is_empty()).collect();
+            declared.entry((name, at.join("."))).or_default().push(id);
+        }
+    }
+    let file_wild: HashMap<&str, BTreeSet<&str>> = results
+        .iter()
+        .map(|r| {
+            let wild = r.java_ovl.iter().filter_map(|s| s.strip_prefix("w "));
+            (r.file.as_str(), wild.collect())
+        })
+        .collect();
+    // The one that `near_file` sees by its simple name: of its package, else of its wildcard imports.
+    let by_scope = |name: &str, near_file: &str| -> String {
+        let at = |of: &str| {
+            let key = (name, of.to_string());
+            declared.get(&key).map_or(&[][..], Vec::as_slice)
+        };
+        let own = at(file_pkg.get(near_file).copied().unwrap_or(""));
+        if !own.is_empty() {
+            return unique(own, |_| true);
+        }
+        let wild = file_wild.get(near_file).into_iter().flatten();
+        let all: Vec<&String> = wild.flat_map(|w| at(w)).copied().collect();
+        unique(&all, |_| true)
+    };
+    // A name defined twice is the near file's, else the one that the file sees.
     let find_type = |name: &str, near_file: &str| -> String {
         let all = types.get(type_tail(name)).map_or(&[][..], Vec::as_slice);
         // D-162: `Item/Builder` keeps the `Builder` nested in an `Item`, and, with none, the
@@ -2258,8 +2295,10 @@ pub(crate) fn resolve_java_chains(
         };
         // With no qualifier and no import each one fits, and the near file picks.
         let all: Vec<&String> = if all.len() > 1 && quals.is_empty() && want.is_empty() {
-            let own = in_file.get(&(type_tail(name), near_file));
-            own.cloned().unwrap_or_default()
+            match in_file.get(&(type_tail(name), near_file)) {
+                Some(own) => own.clone(),
+                None => return by_scope(name, near_file),
+            }
         } else {
             all.iter().collect()
         };
@@ -2306,7 +2345,10 @@ pub(crate) fn resolve_java_chains(
         }
         let bases = supers.get(t).cloned().unwrap_or_default();
         for b in &bases {
-            if b == t || crate::langfamily::of(text(id_file, b)) != "jvm" {
+            // A type nested in a Java one has no def, so no file here.
+            let file = text(id_file, b);
+            let nested = file.is_empty() && parent.contains_key(b.as_str());
+            if b == t || !nested && crate::langfamily::of(file) != "jvm" {
                 return None;
             }
         }

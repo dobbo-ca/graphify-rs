@@ -1355,6 +1355,11 @@ fn resolve_all(
     // by Java file and place, what each type reference written with a qualifier names, "" outside
     // the corpus.
     type JavaPaths<'a> = HashMap<&'a str, HashMap<usize, String>>;
+    let java_nested: HashSet<Text> = java_types
+        .values()
+        .flat_map(HashMap::keys)
+        .copied()
+        .collect();
     let kt_bases: OnceLock<(HashMap<String, Vec<String>>, JavaPaths<'_>)> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
@@ -1486,6 +1491,10 @@ fn resolve_all(
                             let at = written.entry(r.file.as_str()).or_default();
                             at.insert(i, id.clone());
                         }
+                    } else if java && !id.is_empty() && !id_file.contains_key(id.as_str()) {
+                        // #931: a base named without a qualifier: a member type in scope.
+                        let at = written.entry(r.file.as_str()).or_default();
+                        at.insert(i, id.clone());
                     }
                     if parent && !id.is_empty() {
                         if base {
@@ -1566,12 +1575,16 @@ fn resolve_all(
                 }
             }
         }
-        // D-162: what the Java references written with a qualifier name.
+        // D-162: what the Java references written with a qualifier, and the bases that a nested type
+        // may be (#931), name.
         let written = (has_ext(&r.file, ".java")
             && (r.java_ovl.iter().any(|s| s.starts_with("q "))
-                || r.type_refs
-                    .iter()
-                    .any(|t| !t.qual.is_empty() || t.name.contains('.'))))
+                || r.type_refs.iter().any(|t| {
+                    !t.qual.is_empty()
+                        || t.name.contains('.')
+                        || matches!(t.relation.as_str(), "inherits" | "implements")
+                            && java_nested.contains(&t.name)
+                })))
         .then(|| kt_bases.get_or_init(kt_bases_of).1.get(r.file.as_str()))
         .flatten();
         for (at, t) in r.type_refs.iter().enumerate() {
@@ -2271,13 +2284,7 @@ fn resolve_all(
                             out.cs_unsure.insert(t.from_id.to_string());
                         }
                     }
-                    // One nested in a Java type has no def, so no call sees its methods.
-                    if ext == ".java" && !id_file.contains_key(tgt.as_str()) {
-                        out.open_super.insert(t.from_id.to_string());
-                        out.edged_super.insert(t.from_id.to_string());
-                    } else {
-                        out.supers.push((t.from_id.to_string(), tgt.clone(), true));
-                    }
+                    out.supers.push((t.from_id.to_string(), tgt.clone(), true));
                 } else if t.relation == "mixes_in" && langfamily::of(&t.file) == "php" {
                     out.php_traits.push((t.from_id.to_string(), tgt.clone()));
                 }
@@ -2698,11 +2705,7 @@ fn resolve_all(
         }
     }
     let anon = anon_ids(results);
-    let arities = if anon.is_empty() {
-        HashMap::new()
-    } else {
-        java_arities(results)
-    };
+    let arities = java_arities(results);
     let kt_sigs = kt_sigs(results.iter().map(|r| &**r));
     let kt_types = KtTypes::new(results, &inherit, &id_file);
     let no_recursion: HashSet<&str> = results
@@ -5908,7 +5911,7 @@ struct Binder<'a, 'j> {
     py_bases: &'a HashSet<Key2>,
     /// D-242: the Java anonymous classes.
     anon: &'a HashSet<&'a str>,
-    /// D-242: see [`java_arities`]; empty without an anonymous class.
+    /// D-242: see [`java_arities`].
     arities: &'a HashMap<String, Vec<(usize, bool)>>,
     abs_go: &'a HashMap<Text, Text>,
     go_fields: &'a HashMap<String, String>,
@@ -6167,13 +6170,57 @@ impl<'a, 'j> Binder<'a, 'j> {
                 })
                 .find(|t| !t.is_empty())
         };
-        // A method with no recorded arity (of another language) fits.
+        find(&|id| self.java_fits(id, argc)).or_else(|| find(&|_| true).map(|_| String::new()))
+    }
+
+    /// #931: a bare Java, Kotlin or Scala call names a method of the caller's own type or of a base
+    /// of it before any other type's, an override in a subclass included. `None` leaves the call to
+    /// its name: no such method takes the arguments, or Kotlin can mean another (in a lambda or an
+    /// extension function, the receiver's).
+    fn jvm_own_call(
+        &self,
+        c: &CallText,
+        argc: Option<usize>,
+        args: Option<&KtCall>,
+        file: &str,
+    ) -> Option<String> {
+        let kotlin = is_kotlin(file);
+        if !c.recv.is_empty()
+            || !(is_jvm(file) || has_ext(file, ".scala"))
+            || kotlin
+                && (args.is_none_or(KtCall::in_lambda)
+                    || self.kt_ext.contains(c.caller_id.as_str()))
+        {
+            return None;
+        }
         let fits = |id: &str| {
-            argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
-                (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
-            })
+            if kotlin {
+                let is_static = |id: &str| self.kt_static.contains(id);
+                return !self.rs_not_fn.contains(id)
+                    && (is_static(id) || !is_static(&c.caller_id))
+                    && self.kt_fits(id, args);
+            }
+            self.java_fits(id, argc)
         };
-        find(&fits).or_else(|| find(&|_| true).map(|_| String::new()))
+        let id = self_target_where(
+            text(self.owner, &c.caller_id),
+            &c.callee,
+            false,
+            self.methods,
+            self.supers,
+            self.open_super,
+            [self.nested, self.stubs],
+            &fits,
+        );
+        Some(id).filter(|id| !id.is_empty())
+    }
+
+    /// Whether the Java method `id`, or an overload of it, takes `argc` arguments. What is not known
+    /// fits.
+    fn java_fits(&self, id: &str, argc: Option<usize>) -> bool {
+        argc.zip(self.arities.get(id)).is_none_or(|(n, group)| {
+            (group.iter()).any(|&(k, varargs)| if varargs { n + 1 >= k } else { n == k })
+        })
     }
 
     /// D-564: whether a call with `args` fits the Kotlin method `id` or an overload of it. What is
@@ -7648,6 +7695,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     // D-564: an overload of the caller's own type, whatever another type declares.
                     tgt = id.to_string();
+                } else if let Some(id) = self.jvm_own_call(&c, java_argc, kt_calls.get(&i), &r.file)
+                {
+                    tgt = id;
                 } else if let Some(name) = scoped {
                     let cls = self.py.nested_in(self_class(), &name);
                     tgt = self_target(
@@ -7746,7 +7796,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
                     let mut all: Cow<'_, [Text]> = Cow::Borrowed(ids(self.global_c, &c.callee));
                     // A Go receiver typed as an interface binds to the interface method.
-                    if all.iter().all(|id| foreign(id)) || has_ext(&r.file, ".go") {
+                    // #931: nor is an abstract Scala method out of a bare call's sight.
+                    if all.iter().all(|id| foreign(id))
+                        || has_ext(&r.file, ".go")
+                        || c.recv.is_empty() && has_ext(&r.file, ".scala")
+                    {
                         here = Cow::Borrowed(ids2(self.local, &r.file, &c.callee));
                         all = Cow::Borrowed(ids(self.global, &c.callee));
                     }
