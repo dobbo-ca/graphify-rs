@@ -63,8 +63,8 @@ same() {
       g=$(mktemp)
       sed -E 's/^(  [0-9]+\. .*[^ ]) +([0-9]+ edges)$/\1 - \2/' "$1" > "$g"
       cmp -s "$g" "$2"; r=$?
-      # D-206: Rust ranks no Markdown heading, so its list has rows from below Go's cut. Without the
-      # rows Rust lacks whose label is a heading in Go's graph.json, the Go rows must be its first
+      # D-206, D-662: Rust ranks no Markdown heading and no method, so its list has rows from below
+      # Go's cut. Without the rows Rust lacks whose label is one of those in Go's graph.json, the Go rows must be its first
       # ones, in order. One row per line, without the rank and the title (Rust prints none for an
       # empty list).
       rows() {
@@ -72,10 +72,14 @@ same() {
           !j { print; next }
           /^  }/ { print r; r = ""; next } { r = r $0 }'
       }
-      # the labels of Go's headings: JSON strings, and as the text rows print them
+      # the labels of Go's headings, and of its methods (D-662: the targets of `method` links): JSON
+      # strings, and as the text rows print them
       heads() {
-        awk '/^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l) }
-          /^      "file_type": "heading"/ { print l }' "$1" |
+        awk '/^      "id": / { id = $0; sub(/^      "id": /, "", id) }
+          /^      "label": / { l = $0; sub(/^      "label": "/, "", l); sub(/",$/, "", l); label[id] = l }
+          /^      "file_type": "heading"/ { print l }
+          /^      "target": / { t = $0; sub(/^      "target": /, "", t) }
+          /^      "relation": "method"/ { if (label[t] ~ /\(\)$/) print label[t] }' "$1" |
           sed -e p -e 's/\\u0026/\&/g; s/\\u003c/</g; s/\\u003e/>/g; s/\\\(["\\]\)/\1/g'
       }
       if [ $r != 0 ]; then

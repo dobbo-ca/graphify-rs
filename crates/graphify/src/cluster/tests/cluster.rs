@@ -479,7 +479,9 @@ fn test_cluster_splits_low_cohesion_community() {
 #[test]
 fn test_cluster_halves_ambiguous_edges() {
     let mut g = Graph::new();
-    let ids: Vec<String> = (0..10).map(|i| format!("{}{}", ["a", "b"][i / 5], i % 5)).collect();
+    let ids: Vec<String> = (0..10)
+        .map(|i| format!("{}{}", ["a", "b"][i / 5], i % 5))
+        .collect();
     for id in &ids {
         g.add_node(Node {
             id: id.as_str().into(),

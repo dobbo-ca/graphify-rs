@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::analyze::{is_concept_node, is_file_node};
+use super::analyze::{is_concept_node, is_file_node, method_ids};
 use crate::cluster::{cohesion, node_community};
 use crate::model::{Confidence, Graph, Relation, Text, is_value};
 
@@ -29,6 +29,7 @@ pub fn suggest_questions(
     top_n: usize,
 ) -> Vec<Question> {
     let ids = g.node_ids();
+    let methods = method_ids(g);
     let node = |id: &str| g.node(id).unwrap();
     let label = |id: &str| g.node(id).unwrap().label.as_str();
     let community = node_community(communities);
@@ -76,7 +77,7 @@ pub fn suggest_questions(
         bridges.sort_by(|a, b| b.1.total_cmp(&a.1));
         let bridges = bridges
             .into_iter()
-            .filter(|(id, _)| !is_file_node(g, id) && !is_concept_node(g, id));
+            .filter(|(id, _)| !is_file_node(g, id, &methods) && !is_concept_node(g, id));
         for (id, score) in bridges.take(3) {
             let cid = community.get(id).copied();
             let others: BTreeSet<i64> = g
@@ -110,7 +111,11 @@ pub fn suggest_questions(
 
     let mut top: Vec<&Text> = ids.iter().collect();
     top.sort_by_cached_key(|id| Reverse(g.degree(id)));
-    for id in top.into_iter().filter(|id| !is_file_node(g, id)).take(5) {
+    for id in top
+        .into_iter()
+        .filter(|id| !is_file_node(g, id, &methods))
+        .take(5)
+    {
         // The neighbours an INFERRED edge reaches, each once, in edge order.
         let mut others: Vec<&str> = Vec::new();
         let mut seen: HashSet<&str> = HashSet::new();
@@ -211,6 +216,7 @@ pub fn suggest_questions(
 /// most one connection, and not a file, concept, rationale or value node, nor a declaration
 /// whose only edge is its file's `contains`.
 pub fn isolated_nodes(g: &Graph) -> Vec<&Text> {
+    let methods = method_ids(g);
     let mut not_contained: HashSet<&str> = HashSet::new();
     for e in g.edges() {
         if e.relation != Relation::CONTAINS {
@@ -228,7 +234,7 @@ pub fn isolated_nodes(g: &Graph) -> Vec<&Text> {
                 .source_location
                 .strip_prefix('L')
                 .is_some_and(|l| l.starts_with(|c: char| c.is_ascii_digit()));
-            !is_file_node(g, id)
+            !is_file_node(g, id, &methods)
                 && !is_concept_node(g, id)
                 && !(ast && g.degree(id) == 1 && !not_contained.contains(id.as_str()))
                 && n.file_type != "rationale"

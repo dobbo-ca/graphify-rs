@@ -737,8 +737,7 @@ impl McpServer {
         };
         let found = analyze::surprising(&self.ctx.god, &self.ctx.communities, top_n);
         if found.is_empty() {
-            return "No surprising connections - all connections are within the same source files."
-                .to_string();
+            return "No surprising connections found.".to_string();
         }
         let mut lines =
             vec!["Surprising connections (cross-file, ranked by how non-obvious):".to_string()];
@@ -1381,7 +1380,7 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
         ),
         tool(
             "surprising_connections",
-            "Return non-obvious cross-file connections, ranked by how surprising they are (bridging separate communities ranks highest). Use to discover what unexpectedly couples two subsystems.",
+            "Return non-obvious cross-file connections, ranked by how surprising they are (uncertain links across file types and directories rank highest). Use to discover what unexpectedly couples two subsystems.",
             schema(vec![("top_n", int())], &[]),
         ),
         tool(

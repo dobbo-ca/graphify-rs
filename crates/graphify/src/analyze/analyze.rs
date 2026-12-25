@@ -3,11 +3,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use gostd::strings;
 
-use crate::model::{Edge, Graph, Node, Relation, Text};
+use crate::detect::{SUPPORTED_EXTENSIONS, is_document};
+use crate::model::{Confidence, Edge, Graph, Node, Relation, Text};
 
 /// Go `g.Nodes[id]` on a missing id: the zero `Node`.
 static ZERO_NODE: Node = Node {
@@ -59,6 +60,7 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
         hub_threshold = degrees[idx as usize];
         has_threshold = true;
     }
+    let methods = method_ids(g);
     // The first topN of a stable sort by degree, without the sort: a node goes in behind every
     // kept node of its degree or more, so ties stay in id order.
     let top_n = top_n.max(1);
@@ -71,7 +73,7 @@ pub fn god_nodes(g: &Graph, top_n: i64, exclude_hubs_percentile: i64) -> Vec<God
         if has_threshold && d > hub_threshold {
             continue;
         }
-        if is_file_node(g, id) || is_concept_node(g, id) || is_json_key_node(g, id) {
+        if is_file_node(g, id, &methods) || is_concept_node(g, id) || is_json_key_node(g, id) {
             continue;
         }
         // Upstream #6184: a changelog's title is not a code abstraction.
@@ -152,9 +154,76 @@ pub struct Surprise {
     pub note: String,
 }
 
-/// Go `Surprising` (`analyze.go:115`): up to `top_n` cross-file edges between real entities,
-/// ranked by how non-obvious they are. A node with no community is community 0
-/// (`analyze.go:147`).
+/// Upstream `_file_category`.
+fn file_category(path: &str) -> &'static str {
+    let ext = path
+        .rfind('.')
+        .map_or_else(String::new, |i| strings::to_lower(&path[i..]));
+    match ext.as_str() {
+        ".pdf" => "paper",
+        ".png" | ".jpg" | ".jpeg" | ".gif" | ".webp" | ".svg" => "image",
+        e if SUPPORTED_EXTENSIONS.contains(&e) && !is_document(path) => "code",
+        _ => "doc",
+    }
+}
+
+/// Upstream `_top_level_dir`: the first path component, `.` for a file at the root.
+fn top_level_dir(path: &str) -> &str {
+    let mut p = path;
+    while let Some(rest) = p.strip_prefix("./").or_else(|| p.strip_prefix(".\\")) {
+        p = rest;
+    }
+    p.split_once(['/', '\\']).map_or(".", |(top, _)| top)
+}
+
+/// Upstream `_surprise_score`, with whether the edge bridges two communities. A concept has no
+/// source file, so it earns no file-type or directory bonus: upstream drops concepts, and with
+/// the bonuses they would take every place.
+fn surprise_score(g: &Graph, nc: &BTreeMap<&str, i64>, e: &Edge) -> (i64, bool) {
+    let (u, v) = (e.source.as_str(), e.target.as_str());
+    let (a, b) = (node_of(g, u), node_of(g, v));
+    let (su, sv) = (a.source_file.as_str(), b.source_file.as_str());
+    let files = !su.is_empty() && !sv.is_empty();
+    let cats = [file_category(su), file_category(sv)];
+    // A guessed call across languages, or between code and prose, is resolver noise.
+    let noise = e.confidence == Confidence::INFERRED
+        && matches!(e.relation.as_str(), "calls" | "uses")
+        && (crate::langfamily::cross(su, sv)
+            || files && (cats == ["code", "doc"] || cats == ["doc", "code"]));
+    let bridge = matches!((nc.get(u), nc.get(v)), (Some(x), Some(y)) if x != y);
+    let mut score = match e.confidence.as_str() {
+        _ if noise => 0,
+        "AMBIGUOUS" => 3,
+        "INFERRED" => 2,
+        _ => 1,
+    };
+    if !noise {
+        if files && cats[0] != cats[1] {
+            score += 2;
+        }
+        let top = |n: &'_ Node| {
+            (
+                n.attributes.get("repo").cloned(),
+                top_level_dir(&n.source_file).to_string(),
+            )
+        };
+        if files && top(a) != top(b) {
+            score += 2;
+        }
+        score += i64::from(bridge);
+    }
+    if e.relation.as_str() == "semantically_similar_to" {
+        score = score * 3 / 2;
+    }
+    let (du, dv) = (g.degree(u), g.degree(v));
+    if du.min(dv) <= 2 && du.max(dv) >= 5 {
+        score += 1;
+    }
+    (score, bridge)
+}
+
+/// Upstream `surprising_connections`: up to `top_n` cross-file edges between real entities,
+/// ranked by how non-obvious they are. Without one, edges that bridge two communities.
 pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<Text>>, top_n: i64) -> Vec<Surprise> {
     // Go `cluster.NodeCommunity`. Go ranges a map, so a node listed in two communities gets a
     // random one; here the largest community id wins (ascending order, last write).
@@ -164,15 +233,18 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<Text>>, top_n: i64) -> Vec<Su
             nc.insert(n.as_str(), *cid);
         }
     }
+    let methods = method_ids(g);
+    let structural = |e: &Edge| {
+        e.relation == Relation::IMPORTS
+            || e.relation == Relation::IMPORTS_FROM
+            || e.relation == Relation::CONTAINS
+            || e.relation == Relation::METHOD
+    };
 
     // (score, whether it bridges two communities, edge): only the few that are shown get their text.
     let mut cands: Vec<(i64, bool, &Edge)> = Vec::new();
     for e in g.edges() {
-        if e.relation == Relation::IMPORTS
-            || e.relation == Relation::IMPORTS_FROM
-            || e.relation == Relation::CONTAINS
-            || e.relation == Relation::METHOD
-        {
+        if structural(e) {
             continue;
         }
         let (u, v) = (e.source.as_str(), e.target.as_str());
@@ -188,40 +260,63 @@ pub fn surprising(g: &Graph, c: &BTreeMap<i64, Vec<Text>>, top_n: i64) -> Vec<Su
         if is_concept_node(g, u) || is_concept_node(g, v) {
             continue;
         }
-        if !sem && (is_file_node(g, u) || is_file_node(g, v)) {
+        if !sem && (is_file_node(g, u, &methods) || is_file_node(g, v, &methods)) {
             continue;
         }
-        let mut score = match e.confidence.as_str() {
-            "AMBIGUOUS" => 3,
-            "INFERRED" => 2,
-            "EXTRACTED" => 1,
-            _ => 0,
-        };
-        let (cu, cv) = (
-            nc.get(u).copied().unwrap_or(0),
-            nc.get(v).copied().unwrap_or(0),
-        );
-        let bridge = cu != cv;
-        score += i64::from(bridge);
+        let (score, bridge) = surprise_score(g, &nc, e);
         cands.push((score, bridge, e));
     }
     // Go `sort.SliceStable` by score descending (`analyze.go:157`).
     cands.sort_by_key(|c| Reverse(c.0));
-    cands
+    let mut found: Vec<(&Edge, String)> = cands
+        .into_iter()
+        .map(|(_, bridge, e)| {
+            let note = if bridge {
+                "bridges separate communities"
+            } else {
+                ""
+            };
+            (e, note.to_string())
+        })
+        .collect();
+
+    // Upstream `_cross_community_surprises`, one edge per pair of communities.
+    if found.is_empty() {
+        let mut bridges: Vec<(&Edge, i64, i64)> = g
+            .edges()
+            .iter()
+            .filter(|e| !structural(e))
+            .filter_map(|e| {
+                let (x, y) = (*nc.get(e.source.as_str())?, *nc.get(e.target.as_str())?);
+                let real =
+                    !is_file_node(g, &e.source, &methods) && !is_file_node(g, &e.target, &methods);
+                (x != y && real).then_some((e, x, y))
+            })
+            .collect();
+        bridges.sort_by_key(|(e, ..)| match e.confidence.as_str() {
+            "AMBIGUOUS" => 0,
+            "INFERRED" => 1,
+            "EXTRACTED" => 2,
+            _ => 3,
+        });
+        let mut pairs = BTreeSet::new();
+        found = bridges
+            .into_iter()
+            .filter(|&(_, x, y)| pairs.insert((x.min(y), x.max(y))))
+            .map(|(e, x, y)| (e, format!("Bridges community {x} → community {y}")))
+            .collect();
+    }
+
+    found
         .into_iter()
         .take(top_n.max(0) as usize)
-        .map(|(_, bridge, e)| Surprise {
+        .map(|(e, note)| Surprise {
             source: node_of(g, &e.source).label.to_string(),
             target: node_of(g, &e.target).label.to_string(),
             relation: e.relation.as_str().to_string(),
             confidence: e.confidence.as_str().to_string(),
             source_files: [entity_loc(g, &e.source), entity_loc(g, &e.target)].map(Cow::into_owned),
-            note: if bridge {
-                "bridges separate communities"
-            } else {
-                ""
-            }
-            .to_string(),
+            note,
         })
         .collect()
 }
@@ -439,8 +534,18 @@ fn scc(adj: &[Vec<usize>]) -> Vec<i64> {
     comp
 }
 
-/// Go `isFileNode` (`analyze.go:341`).
-pub(super) fn is_file_node(g: &Graph, id: &str) -> bool {
+/// The nodes a `method` edge points at.
+pub(crate) fn method_ids(g: &Graph) -> HashSet<&str> {
+    g.edges()
+        .iter()
+        .filter(|e| e.relation == Relation::METHOD)
+        .map(|e| e.target.as_str())
+        .collect()
+}
+
+/// Go `isFileNode` (`analyze.go:341`), with the [`method_ids`]: a method is labelled
+/// `Type.name()`, and upstream leaves methods out.
+pub(super) fn is_file_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool {
     let n = node_of(g, id);
     if n.label.is_empty() {
         return false;
@@ -448,13 +553,23 @@ pub(super) fn is_file_node(g: &Graph, id: &str) -> bool {
     if !n.source_file.is_empty() && crate::graph::is_file_node_label(&n.label, &n.source_file) {
         return true;
     }
-    if n.label.starts_with('.') && n.label.ends_with("()") {
+    if n.label.ends_with("()") && (n.label.starts_with('.') || methods.contains(id)) {
         return true;
     }
     if n.label.ends_with("()") && g.degree(id) <= 1 {
         return true;
     }
     false
+}
+
+/// The test of upstream `report.py` `_real_node` (#3148): not a docstring, a concept, a file
+/// hub or a method stub. A node without a source file is a concept there.
+pub(crate) fn is_real_node(g: &Graph, id: &str, methods: &HashSet<&str>) -> bool {
+    let n = node_of(g, id);
+    n.file_type != "rationale"
+        && !n.source_file.is_empty()
+        && !is_concept_node(g, id)
+        && !is_file_node(g, id, methods)
 }
 
 /// Go `semanticEntityTypes` (`analyze.go:364`): LLM-derived node file_types that, despite having
