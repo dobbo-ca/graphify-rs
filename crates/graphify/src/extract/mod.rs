@@ -58,6 +58,7 @@ mod ruby;
 mod rust;
 mod scala;
 mod shopify_json;
+mod sql;
 mod swift;
 mod terraform;
 mod type_context;

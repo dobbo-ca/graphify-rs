@@ -237,6 +237,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".ps1",
     ".psm1",
     ".psd1",
+    ".sql",
     ".md",
     ".mdx",
     ".qmd",

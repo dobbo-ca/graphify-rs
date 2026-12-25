@@ -90,3 +90,4 @@
 .ps1 powershell
 .psm1 powershell
 .psd1 powershell
+.sql sql

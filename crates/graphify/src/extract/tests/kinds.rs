@@ -65,6 +65,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ruby", include_str!("../ruby.rs")),
     ("rust", include_str!("../rust.rs")),
     ("scala", include_str!("../scala.rs")),
+    ("sql", include_str!("../sql.rs")),
     ("swift", include_str!("../swift.rs")),
     ("terraform", include_str!("../terraform.rs")),
     ("type_context", include_str!("../type_context.rs")),

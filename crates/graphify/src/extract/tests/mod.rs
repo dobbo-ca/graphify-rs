@@ -87,6 +87,7 @@ mod robot;
 mod rust_made_recv;
 mod self_recursion;
 mod sourceless_stubs;
+mod sql;
 mod swift;
 mod ts_class_fields;
 mod ts_enum;
