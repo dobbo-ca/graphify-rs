@@ -1,6 +1,6 @@
 //! Port of `cmd/graphify/semantic.go`: the opt-in `--semantic` stage of `build`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gostd::filepath::join;
@@ -9,7 +9,7 @@ use gostd::json::Value;
 use super::main::{StoredGraph, out_dir_for};
 use super::{Error, Out, msg, path_error};
 use crate::detect::go_lossy;
-use crate::model::{Extraction, Node};
+use crate::model::{Confidence, Edge, Extraction, File, Node};
 use crate::semantic::{self, Backend, BedrockBackend, Config, Note};
 
 // Go marshals `semantic.Cache` by reflection; the semantic package gives `Entry` no JSON of its
@@ -54,21 +54,27 @@ fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
     out
 }
 
-/// The semantic layer each note has in graph.json, as cache entries (#790).
-fn layer_of(graph_path: &str) -> semantic::Cache {
-    let mut out = semantic::Cache::new();
-    let Ok(data) = std::fs::read(graph_path) else {
-        return out;
-    };
-    // Most graphs have no concept, and need no parse.
+/// The graph.json at `path` when it has a concept. Most have none, and need no parse.
+fn concept_graph(path: &str) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
     let mark = semantic::CONCEPT_TYPE.as_bytes();
-    if !data.windows(mark.len()).any(|w| w == mark) {
-        return out;
-    }
-    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
+    data.windows(mark.len()).any(|w| w == mark).then_some(data)
+}
+
+/// The semantic layer each of `notes` has in graph.json, as cache entries (#790). A note is found
+/// by its file, because an id can change owner between runs. Each concept node is given once, to
+/// the first note that links it: a copy per link has no bound.
+pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> semantic::Cache {
+    let mut out = semantic::Cache::new();
+    let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     let Ok(stored) = gostd::json::unmarshal::<StoredGraph>(data) else {
         return out;
     };
+    let files: HashMap<&str, &str> = stored
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
     let layer: HashMap<&str, &Node> = stored
         .nodes
         .iter()
@@ -79,11 +85,37 @@ fn layer_of(graph_path: &str) -> semantic::Cache {
         })
         .map(|n| (n.id.as_str(), n))
         .collect();
+    let mut owners: HashMap<&str, Vec<&Note>> = HashMap::new();
+    for &n in notes {
+        owners.entry(n.file.as_str()).or_default().push(n);
+    }
+    let mut links: HashMap<&str, Vec<&Edge>> = HashMap::new();
     for e in &stored.links {
-        if let Some(&n) = layer.get(e.target.as_str()) {
-            let entry = out.entry(e.source.clone()).or_default();
-            entry.nodes.push(n.clone());
-            entry.edges.push(e.clone());
+        // A concept whose id a real node has was never added: the note's edge names that node,
+        // and like every semantic edge it has no file.
+        let semantic = layer.contains_key(e.target.as_str())
+            || (e.source_file == File::default() && e.confidence != Confidence::EXTRACTED);
+        let owner = files.get(e.source.as_str()).and_then(|f| owners.get(f));
+        if let Some(owner) = owner.filter(|_| semantic) {
+            let note = owner.iter().find(|n| n.id == e.source).unwrap_or(&owner[0]);
+            links.entry(note.id.as_str()).or_default().push(e);
+        }
+    }
+    let mut given = HashSet::new();
+    for note in notes {
+        let Some(edges) = links.get(note.id.as_str()) else {
+            continue;
+        };
+        let entry = out.entry(note.id.clone()).or_default();
+        for &e in edges {
+            if let Some(&n) = layer.get(e.target.as_str())
+                && given.insert(n.id.as_str())
+            {
+                entry.nodes.push(n.clone());
+            }
+            let mut e = e.clone();
+            e.source.clone_from(&note.id);
+            entry.edges.push(e);
         }
     }
     out
@@ -98,14 +130,18 @@ pub(crate) fn keep(
     graph_path: &str,
 ) -> (Extraction, Hyper) {
     let mut prev = load_semantic_cache(&join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]));
-    let mut stored = layer_of(graph_path);
-    stored.retain(|id, _| !prev.contains_key(id));
-    if prev.is_empty() && stored.is_empty() {
+    let graph = concept_graph(graph_path);
+    if prev.is_empty() && graph.is_none() {
         return (ext, Hyper::default());
     }
+    let notes = collect_notes(root, raw, &ext);
+    let missing: Vec<&Note> = notes.iter().filter(|n| !prev.contains_key(&n.id)).collect();
+    let mut stored = match graph {
+        Some(data) if !missing.is_empty() => layer_of(&data, &missing),
+        _ => semantic::Cache::new(),
+    };
     let from_graph: Vec<String> = stored.keys().cloned().collect();
     prev.append(&mut stored);
-    let notes = collect_notes(root, raw, &ext);
     let (out, mut used) = semantic::replay(ext, &notes, &prev);
     // A file whose layer came from graph.json keeps the hyperedges graph.json has for it.
     for id in from_graph {
