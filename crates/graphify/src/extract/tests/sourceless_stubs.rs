@@ -132,3 +132,46 @@ fn dynamic_import_of_a_missing_file_is_a_file_node() {
         "{got:?}"
     );
 }
+
+/// Upstream `test_java_lang_annotation_stubs.py` (#5920).
+#[test]
+fn test_java_lang_annotations_leave_no_stub() {
+    let got = edges(&[(
+        "src/demo/Impl.java",
+        "package demo;\n@interface Audited {}\n@Deprecated\n@SuppressWarnings(\"unchecked\")\nclass Impl {\n    @Override\n    public String name() { return \"x\"; }\n    @java.lang.Override @SafeVarargs @Audited\n    final void all(String... xs) {}\n    @org.junit.Test\n    void check() {}\n}\n@FunctionalInterface\ninterface Fn { void run(); }\n",
+    )]);
+    assert_eq!(
+        got,
+        [
+            "references Impl.all() -> Audited|src/demo/Impl.java",
+            "references Impl.check() -> org.junit.Test|",
+        ]
+    );
+}
+
+#[test]
+fn test_project_annotations_named_like_java_lang_keep_their_edge() {
+    let got = edges(&[
+        (
+            "src/other/Deprecated.java",
+            "package other;\npublic @interface Deprecated {}\n",
+        ),
+        (
+            "src/demo/Override.java",
+            "package demo;\npublic @interface Override {}\n",
+        ),
+        (
+            "src/demo/Use.java",
+            "package demo;\nimport other.Deprecated;\n@interface SuppressWarnings {}\nclass Use {\n    @Override void a() {}\n    @Deprecated void b() {}\n    @SuppressWarnings void c() {}\n    @FunctionalInterface void d() {}\n}\n",
+        ),
+    ]);
+    let refs: Vec<_> = (got.iter()).filter(|e| e.contains("references")).collect();
+    assert_eq!(
+        refs,
+        [
+            "references Use.a() -> Override|src/demo/Override.java",
+            "references Use.b() -> Deprecated|src/other/Deprecated.java",
+            "references Use.c() -> SuppressWarnings|src/demo/Use.java",
+        ]
+    );
+}

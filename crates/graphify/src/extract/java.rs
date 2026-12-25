@@ -833,23 +833,16 @@ fn java_calls(
             }
             let n = b.res.calls.len();
             b.call_recv(caller_id, &node_text(name, src), &recv, line(c));
-            // D-128: the argument count picks the overload.
+            // D-128: the argument count picks the overload; a comment is a named child too.
             if b.res.calls.len() > n {
                 let args = c.child_by_field_name("arguments");
-                let argc = args.map_or(0, |a| a.named_child_count());
-                b.res.java_ovl.push(format!("c {n} {argc}"));
-                // D-242: a comment is a named child too; `k` is the count without them.
-                let comments = args.map_or(0, |a| {
+                let argc = args.map_or(0, |a| {
                     (0..a.named_child_count())
                         .filter_map(|i| a.named_child(i))
-                        .filter(|x| x.kind().ends_with("comment"))
+                        .filter(|x| !x.kind().ends_with("comment"))
                         .count()
                 });
-                if comments > 0 {
-                    b.res
-                        .java_ovl
-                        .push(format!("k {n} {}", argc - comments as u32));
-                }
+                b.res.java_ovl.push(format!("c {n} {argc}"));
             }
         }
         true
@@ -896,7 +889,7 @@ pub(crate) fn java_arities(results: &[Cow<'_, Result>]) -> HashMap<String, Vec<(
     out
 }
 
-pub(crate) fn java_argc(r: &Result, tag: &str) -> HashMap<usize, usize> {
+pub(crate) fn java_argc(r: &Result) -> HashMap<usize, usize> {
     r.java_ovl
         .iter()
         .filter_map(|s| {
@@ -904,7 +897,7 @@ pub(crate) fn java_argc(r: &Result, tag: &str) -> HashMap<usize, usize> {
             let (Some(t), Some(i), Some(n)) = (p.next(), p.next(), p.next()) else {
                 return None;
             };
-            if t != tag {
+            if t != "c" {
                 return None;
             }
             Some((i.parse().ok()?, n.parse().ok()?))
@@ -912,22 +905,16 @@ pub(crate) fn java_argc(r: &Result, tag: &str) -> HashMap<usize, usize> {
         .collect()
 }
 
-/// D-128: the overload of the group of `tgt` that `argc` arguments fit: the only exact count, else
-/// the only varargs one; with none or several `tgt` stays.
+/// D-128: the overload of the group of `tgt` that `argc` arguments fit: the first declared of an
+/// exact count, else the first varargs one (upstream #5920); with none `tgt` stays.
 pub(crate) fn java_pick(ovl: &Overloads, tgt: &str, argc: Option<usize>) -> String {
     let (Some(group), Some(n)) = (ovl.get(tgt), argc) else {
         return tgt.to_string();
     };
-    let exact: Vec<_> = group.iter().filter(|(_, k, v)| !v && *k == n).collect();
-    let fits = if exact.is_empty() {
-        group.iter().filter(|(_, k, v)| *v && n + 1 >= *k).collect()
-    } else {
-        exact
-    };
-    match fits[..] {
-        [(id, _, _)] => id.clone(),
-        _ => tgt.to_string(),
-    }
+    let exact = group.iter().find(|(_, k, v)| !v && *k == n);
+    exact
+        .or_else(|| group.iter().find(|(_, k, v)| *v && n + 1 >= *k))
+        .map_or_else(|| tgt.to_string(), |(id, _, _)| id.clone())
 }
 
 /// D-128: the ids of the later overloads of each group.
@@ -1046,8 +1033,10 @@ fn java_chain(
 /// in the method of `body`. The fields of its class come first (also as `this.f`), then its
 /// parameters, locals and typed lambda parameters shadow them. A name bound to two types, or a
 /// local or lambda parameter that differs from the field it shadows, is dropped: a call keeps no
-/// lexical scope. ponytail: fields of the class itself only; upstream also takes the fields of
-/// in-repo bases (`_fields_up_chain`) and an unbound name as an inherited field.
+/// lexical scope. So is a parameter of no project type (`String`, `int`, `T`, an array), and a
+/// for-each, resource, catch or pattern variable of another type than its namesake (upstream keeps
+/// the namesake's type for those). ponytail: fields of the class itself only; upstream also takes
+/// the fields of in-repo bases (`_fields_up_chain`) and an unbound name as an inherited field.
 fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     let mut fields: HashMap<String, String> = HashMap::new();
     let method = body.parent();
@@ -1083,15 +1072,19 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     }
     if let Some(ps) = method.and_then(|m| m.child_by_field_name("parameters")) {
         for i in 0..ps.named_child_count() {
-            if let Some(p) = ps.named_child(i).filter(|p| p.kind() == "formal_parameter") {
-                let t = java_recv_type(p.child_by_field_name("type"), src);
-                bind(&mut own, &mut ambiguous, field_text(p, "name", src), t);
+            let Some(p) = ps.named_child(i) else { continue };
+            let (name, t) = java_param(p, src);
+            if t.is_empty() {
+                ambiguous.insert(name);
+            } else {
+                bind(&mut own, &mut ambiguous, name, t);
             }
         }
     }
     let mut stack: Vec<Node<'_>> = (0..body.child_count())
         .filter_map(|i| body.child(i))
         .collect();
+    let mut hiding: Vec<(String, String)> = Vec::new();
     while let Some(n) = stack.pop() {
         let mut locals = Vec::new();
         match n.kind() {
@@ -1109,6 +1102,24 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
                     .map(|name| (name, t.clone()))
                     .collect();
             }
+            // The name of a pattern is its last identifier.
+            "enhanced_for_statement"
+            | "resource"
+            | "catch_formal_parameter"
+            | "instanceof_expression"
+            | "type_pattern"
+            | "record_pattern_component" => {
+                let name = n.child_by_field_name("name").or_else(|| {
+                    (0..n.named_child_count())
+                        .rev()
+                        .filter_map(|i| n.named_child(i))
+                        .find(|c| c.kind() == "identifier" && !n.kind().ends_with("expression"))
+                });
+                if let Some(name) = name {
+                    let t = n.child_by_field_name("type").or_else(|| n.named_child(0));
+                    hiding.push((node_text(name, src).into_owned(), java_recv_type(t, src)));
+                }
+            }
             _ => {}
         }
         let lambda = n.kind() == "lambda_expression";
@@ -1123,6 +1134,12 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         }
         stack.extend((0..n.child_count()).filter_map(|i| n.child(i)));
     }
+    for (name, t) in hiding {
+        let known = own.get(&name).or_else(|| fields.get(&name));
+        if known.is_some_and(|k| *k != t) {
+            ambiguous.insert(name);
+        }
+    }
     let mut table: HashMap<String, String> = fields
         .iter()
         .map(|(k, v)| (format!("this.{k}"), v.clone()))
@@ -1133,6 +1150,17 @@ fn java_receiver_table(body: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         table.remove(name);
     }
     table
+}
+
+/// The name of a parameter and its declared type: empty when that is no project type. `T... x`, an
+/// array, names itself in a declarator.
+fn java_param(p: Node<'_>, src: &[u8]) -> (String, String) {
+    if p.kind() == "spread_parameter" {
+        let name = java_declarator_names(p, src).pop().unwrap_or_default();
+        return (name, String::new());
+    }
+    let t = java_recv_type(p.child_by_field_name("type"), src);
+    (field_text(p, "name", src), t)
 }
 
 /// The names of the `variable_declarator`s of a declaration.
@@ -1160,10 +1188,7 @@ fn java_lambda_params(l: Node<'_>, src: &[u8]) -> Vec<(String, String)> {
             .collect(),
         _ => kids()
             .filter(|c| matches!(c.kind(), "formal_parameter" | "spread_parameter"))
-            .map(|p| {
-                let t = java_recv_type(p.child_by_field_name("type"), src);
-                (field_text(p, "name", src), t)
-            })
+            .map(|p| java_param(p, src))
             .filter(|(n, _)| !n.is_empty())
             .collect(),
     }
@@ -1247,6 +1272,17 @@ fn java_supertypes(
     }
 }
 
+/// The dotted path of a type as written, without its type arguments.
+pub(super) fn java_type_path(text: &str) -> String {
+    let mut depth = 0;
+    (text.chars())
+        .filter(|c| {
+            depth += i32::from(*c == '<') - i32::from(*c == '>');
+            depth == 0 && *c != '>' && !gostd::unicode::is_space(*c)
+        })
+        .collect()
+}
+
 /// Go `javaBase`: records a parent type, and a references edge for each of its type arguments.
 /// An unresolved parent gets a stub unless its name is a java.* builtin, which only binds to a
 /// definition of the corpus.
@@ -1260,15 +1296,8 @@ fn java_base(
 ) {
     let text = node_text(t, src);
     let name = base_type_name(&text);
-    // D-394: `q index path` keeps a base written `Outer<T>.Inner` or `pkg.Type`, without its type
-    // arguments, for the nested Kotlin types below it.
-    let mut depth = 0;
-    let path: String = (text.chars())
-        .filter(|c| {
-            depth += i32::from(*c == '<') - i32::from(*c == '>');
-            depth == 0 && *c != '>' && !gostd::unicode::is_space(*c)
-        })
-        .collect();
+    // D-394, D-162: `q index path` keeps a base written `Outer<T>.Inner` or `pkg.Type`.
+    let path = java_type_path(&text);
     if path.contains('.') {
         let at = b.res.type_refs.len();
         b.res.java_ovl.push(format!("q {at} {path}"));
@@ -1643,6 +1672,16 @@ fn java_record_components(
     }
 }
 
+/// Upstream `_JAVA_ANNOTATION_NOISE` (#5920): the annotations that every Java file sees without an
+/// import.
+const JAVA_LANG_ANNOTATIONS: [&str; 5] = [
+    "Override",
+    "Deprecated",
+    "SuppressWarnings",
+    "FunctionalInterface",
+    "SafeVarargs",
+];
+
 /// Go `javaAnnotations`: records the annotations in the modifiers of declaration `n`, and the
 /// class literals in their arguments, once per name. A qualified annotation keeps its whole name.
 fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
@@ -1665,7 +1704,14 @@ fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<Strin
             if let Some(nm) = a.child_by_field_name("name") {
                 let text = node_text(nm, src).into_owned();
                 if !seen.contains(&text) {
-                    b.ref_(id, &text, "references", false, line(a));
+                    // One of `java.lang` binds a project annotation of its name, or nothing.
+                    if JAVA_LANG_ANNOTATIONS
+                        .contains(&text.strip_prefix("java.lang.").unwrap_or(&text))
+                    {
+                        b.type_ref(id, &text, "references", line(a));
+                    } else {
+                        b.ref_(id, &text, "references", false, line(a));
+                    }
                     seen.insert(text);
                 }
             }
@@ -1735,7 +1781,7 @@ pub(crate) fn resolve_java_chains(
         let argc = if ovl.is_empty() {
             HashMap::new()
         } else {
-            java_argc(r, "c")
+            java_argc(r)
         };
         for (i, n) in r.calls.iter().enumerate() {
             if r.call_text[n.recv as usize].starts_with('#') {
