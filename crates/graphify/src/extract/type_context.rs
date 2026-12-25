@@ -3,7 +3,7 @@
 //! reference then takes the context of its name on its line.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use arborist::Node;
 
@@ -12,8 +12,13 @@ use super::extract::TypeRef;
 use crate::model::Loc;
 use crate::model::Text;
 
-/// The context of a name on a line, and in how many bodies and values it was written.
-type Seen = Option<(&'static str, u32)>;
+/// The contexts of a name on a line, each with its first and last rank in upstream's order of
+/// emission, and in how many bodies and values they were written.
+#[derive(Default)]
+struct Seen {
+    depth: u32,
+    ctxs: Vec<(&'static str, u64, u64)>,
+}
 
 /// The `Seen` of a name on a line, for each kind of source that can hold it: a type or a file,
 /// a function, a closure. A one-line class has a header and members, with an edge each.
@@ -60,6 +65,10 @@ mod is {
     /// The declaration of a function: a source of its own.
     pub const DECLARED_FUNCTION: u32 = 1 << 24;
     pub const ANONYMOUS_FUNCTION: u32 = 1 << 25;
+    /// The bases of a type: upstream emits their arguments before the rest of the type.
+    pub const BASES: u32 = 1 << 26;
+    /// A clause upstream does not read: no name below it is noted.
+    pub const UNREAD: u32 = 1 << 27;
 }
 
 fn classify(kind: &str) -> u32 {
@@ -79,7 +88,7 @@ fn classify(kind: &str) -> u32 {
         ),
         (
             is::MEMBERS,
-            kind == "class_body"
+            matches!(kind, "class_body" | "protocol_body" | "enum_class_body")
                 || kind.ends_with("declaration_list") && kind != "ordered_field_declaration_list",
         ),
         (
@@ -100,6 +109,7 @@ fn classify(kind: &str) -> u32 {
                     kind,
                     "init_declaration"
                         | "secondary_constructor"
+                        | "subscript_declaration"
                         | "operator_declaration"
                         | "conversion_operator_declaration"
                 ),
@@ -176,9 +186,39 @@ fn classify(kind: &str) -> u32 {
                 || kind == "default_type",
         ),
         (is::FUNCTION_TYPE, kind.ends_with("function_type")),
-        (is::FUNCTION, has("function") || has("method")),
+        (
+            is::FUNCTION,
+            has("function") || has("method") || kind == "subscript_declaration",
+        ),
         (is::CONSTRUCTOR, has("constructor")),
         (is::FUNCTION_DECLARATION, kind == "function_declaration"),
+        (
+            is::BASES,
+            kind.starts_with("delegation_specifier")
+                || matches!(
+                    kind,
+                    "superclass"
+                        | "super_interfaces"
+                        | "extends_interfaces"
+                        | "base_list"
+                        | "base_class_clause"
+                        | "extends_clause"
+                        | "inheritance_specifier"
+                ),
+        ),
+        (
+            is::UNREAD,
+            matches!(
+                kind,
+                "where_clause"
+                    | "type_constraints"
+                    | "type_parameter_constraints_clause"
+                    | "field_initializer_list"
+                    | "trailing_return_type"
+                    | "noexcept"
+                    | "requires_clause"
+            ),
+        ),
         // PHP spells a type name `name`
         (is::NAME, kind.ends_with("identifier") || kind == "name"),
     ]
@@ -189,11 +229,13 @@ fn classify(kind: &str) -> u32 {
 /// An enclosing node: where it ends and the context it gives.
 struct Open {
     end: u32,
+    /// The line the node starts on.
+    at: Loc,
     ctx: &'static str,
     kind: u32,
     /// Inside a function type of a typed position: the outer position names every type.
     frozen: bool,
-    /// The line of the function whose signature this is in: the line its references carry.
+    /// The line of the declaration this is in: the line its references carry.
     func: Option<Loc>,
     /// How many bodies and values enclose it.
     depth: u32,
@@ -205,8 +247,9 @@ struct Open {
 /// `ctx` of the components of a primary constructor or a record: upstream writes `field`.
 const COMPONENTS: &str = "components";
 
-/// Notes the typed names of one tree. A later name of a line wins, as upstream keeps the last
-/// context of an edge, but not one inside a body or a value: upstream reads only the type.
+/// Notes the typed names of one tree, each with its rank in upstream's order of emission: the
+/// bases, then the text, then the return type of a Java or C# method. A name inside a body or a
+/// value does not replace one outside: upstream reads only the type.
 pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut stack: Vec<Open> = Vec::new();
     // The byte ranges that hold a function's return type.
@@ -215,9 +258,18 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut kinds = [0u32; 1024];
     // the node after an `=` is the value or the default of a declaration
     let mut after_equals = false;
+    // Scala's second and later parameter lists
+    let mut unread: Vec<u32> = Vec::new();
+    // Where the last clause that is not read ends, and the last bases.
+    let (mut muted, mut bases) = (0, 0);
+    // The return type of a Java or C# method, which upstream emits after the parameters.
+    let mut late = 0..0;
     root.preorder(|n| {
         while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
             stack.pop();
+        }
+        if n.start_byte() < muted {
+            return true;
         }
         let kind = match kinds.get_mut(n.symbol() as usize) {
             Some(k) => {
@@ -228,6 +280,13 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
+        if kind & is::UNREAD != 0 || unread.contains(&n.start_byte()) && n.kind() == "parameters" {
+            muted = n.end_byte();
+            return true;
+        }
+        if kind & is::BASES != 0 {
+            bases = n.end_byte();
+        }
         let (mut ctx, parent, mut frozen, mut func, mut depth, mut source, mut closure) = stack
             .last()
             .map_or(("", 0, false, None, 0, TYPE, false), |o| {
@@ -289,8 +348,15 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             for field in ["return_type", "result", "returns", "type"] {
                 if let Some(t) = n.child_by_field_name(field) {
                     returns.push((t.start_byte(), t.end_byte()));
+                    if field != "return_type" && n.kind() == "method_declaration" {
+                        late = t.start_byte()..t.end_byte();
+                    }
                 }
             }
+            let lists = (0..n.child_count())
+                .filter_map(|i| n.child(i))
+                .filter(|c| c.kind() == "parameters");
+            unread.extend(lists.skip(1).map(|c| c.start_byte()));
         }
         // Kotlin has no field for it: the type after the value parameters.
         if kind & is::FUNCTION_DECLARATION != 0 {
@@ -305,13 +371,21 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         }
         // The outermost node of a signature: C has a `function_declarator` inside its
         // `function_definition`.
-        if kind & (is::FUNCTION | is::CONSTRUCTOR) != 0 {
+        // A member of a type and an enum case too; `field_declaration_list` also reads `FIELD`.
+        if kind & (is::FUNCTION | is::CONSTRUCTOR | is::FIELD | is::ENUM_ENTRY) != 0
+            && kind & is::MEMBERS == 0
+        {
             func = func.or_else(|| Some(line(n)));
+        }
+        // the bases carry the line of their type
+        if kind & is::BASES != 0 {
+            func = func.or_else(|| stack.last().map(|o| o.at));
         }
         // The next node starts at the end of a leaf or after it, so a leaf never encloses.
         if n.child_count() > 0 {
             stack.push(Open {
                 end: n.end_byte(),
+                at: line(n),
                 ctx,
                 kind,
                 frozen,
@@ -323,15 +397,29 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         } else if !ctx.is_empty() && kind & is::NAME != 0 {
             let name = node_text(n, src).into_owned();
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
+            let phase: u64 = match n.start_byte() {
+                at if at < bases => 0,
+                at if late.contains(&at) => 2,
+                _ => 1,
+            };
+            let rank = phase << 32 | u64::from(n.start_byte());
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
                 let mut put = |at| {
                     let seen = m.entry((at, name.clone())).or_default();
                     for (i, old) in seen.iter_mut().enumerate() {
-                        if (i == source || closure && i == CLOSURE)
-                            && old.is_none_or(|old| depth <= old.1)
+                        if !(i == source || closure && i == CLOSURE)
+                            || !old.ctxs.is_empty() && depth > old.depth
                         {
-                            *old = Some((ctx, depth));
+                            continue;
+                        }
+                        if depth < old.depth {
+                            old.ctxs.clear();
+                        }
+                        old.depth = depth;
+                        match old.ctxs.iter_mut().find(|c| c.0 == ctx) {
+                            Some(c) => (c.1, c.2) = (c.1.min(rank), c.2.max(rank)),
+                            None => old.ctxs.push((ctx, rank, rank)),
                         }
                     }
                 };
@@ -363,24 +451,48 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
         })
         .collect();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
-    let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
+    let mut last_of: HashMap<(Text, Text), (Text, Loc)> = HashMap::new();
+    // JS/TS: upstream drops a repeat of a context whatever its line.
+    let mut js_seen: HashSet<(Text, Text, Text)> = HashSet::new();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
         // an extractor's `variable_type` or `type_bound` gives way to the syntax's `generic_arg`
         let weak = t.context == "variable_type" || t.context == "type_bound";
         let order = order.get(&*t.from_id).copied().unwrap_or(&[TYPE, METHOD]);
+        let ext = t.file.rsplit('.').next().unwrap_or("");
+        // Upstream keeps the first copy of a repeated edge, but not in Go or Rust.
+        let repeats = matches!(ext, "go" | "rs");
         if let Some(seen) = names.get(&(t.loc, last.to_string()))
-            && let Some((ctx, _)) = order.iter().find_map(|&i| seen[i])
+            && let Some(seen) = order.iter().map(|&i| &seen[i]).find(|s| !s.ctxs.is_empty())
+            && let Some(&(ctx, ..)) =
+                { seen.ctxs.iter() }.max_by_key(|c| if repeats { c.2 } else { c.1 })
             && (t.context.is_empty() || weak && ctx == "generic_arg")
         {
             t.context = ctx.into();
         }
-        if !t.context.is_empty() {
-            last_of.insert((t.from_id, t.name), t.context);
+        let js = matches!(
+            ext,
+            "js" | "jsx"
+                | "mjs"
+                | "cjs"
+                | "ts"
+                | "tsx"
+                | "mts"
+                | "cts"
+                | "vue"
+                | "svelte"
+                | "astro"
+        );
+        if !t.context.is_empty() && (!js || js_seen.insert((t.from_id, t.name, t.context))) {
+            // Scala emits a context bound after the parameters and the return type of its line
+            let old = last_of.get(&(t.from_id, t.name));
+            if !old.is_some_and(|&(c, at)| c == "type_bound" && at == t.loc) {
+                last_of.insert((t.from_id, t.name), (t.context, t.loc));
+            }
         }
     }
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
-        if let Some(ctx) = last_of.get(&(t.from_id, t.name)) {
+        if let Some((ctx, _)) = last_of.get(&(t.from_id, t.name)) {
             t.context = *ctx;
         }
     }

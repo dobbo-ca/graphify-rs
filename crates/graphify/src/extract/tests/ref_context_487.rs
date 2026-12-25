@@ -185,3 +185,310 @@ fn test_references_context_of_a_decorator() {
         );
     }
 }
+
+/// Each case: a file, and the one context of `Foo` or the named target on the edges of `source`.
+fn assert_context(cases: &[(&str, &str, &str, &str, &str)]) {
+    crate::extract::kinds::register_kinds();
+    let mut wrong = Vec::new();
+    for &(file, src, source, target, want) in cases {
+        // a JS/TS type reference binds only an imported type
+        let mut files = vec![(file, src)];
+        if file.ends_with(".ts") {
+            files.push(("t.ts", "export class Foo {}\n"));
+        }
+        let results: Vec<_> = files
+            .iter()
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let paths: Vec<_> = files.iter().map(|(f, _)| f.to_string()).collect();
+        let ext = resolve(&results, &paths, 1);
+        let label = |id: &str| ext.nodes.iter().find(|n| n.id == id).map(|n| &*n.label);
+        let got: Vec<&str> = ext
+            .edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "references")
+            .filter(|e| label(&e.source).is_some_and(|l| l.ends_with(source)))
+            .filter(|e| label(&e.target) == Some(target))
+            .map(|e| e.context)
+            .collect();
+        if got.is_empty() || got.iter().any(|c| *c != want) {
+            wrong.push(format!("{file}: {src:?}: {target} {want}, got {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// #487: upstream drops a repeat of a context, so the context first emitted last wins.
+#[test]
+fn test_references_a_repeated_context_does_not_win_again() {
+    assert_context(&[
+        (
+            "a.py",
+            "class Foo:\n    pass\ndef f(a: list[Foo], b: Foo) -> list[Foo]:\n    pass\n",
+            "f()",
+            "Foo",
+            "parameter_type",
+        ),
+        (
+            "a.py",
+            "class Foo:\n    pass\ndef f(a: Foo, b: list[Foo], c: Foo):\n    pass\n",
+            "f()",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.ts",
+            "import { Foo } from \"./t\";\ninterface P {\n  first: Foo;\n  all: Array<Foo>;\n  last: Foo;\n}\n",
+            "P",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.rs",
+            "struct Foo;\nfn f(a: Vec<Foo>, b: Foo) -> Vec<Foo> { a }\n",
+            "f()",
+            "Foo",
+            "generic_arg",
+        ),
+    ]);
+}
+
+// #487: Java and C# emit the return type after the parameters.
+#[test]
+fn test_references_context_of_a_java_or_csharp_return_type() {
+    assert_context(&[
+        (
+            "A.java",
+            "class Foo {}\nclass A {\n  Foo m(Foo x) { return x; }\n}\n",
+            ".m()",
+            "Foo",
+            "return_type",
+        ),
+        (
+            "A.java",
+            "class Foo {}\nclass A {\n  java.util.List<Foo> m(java.util.List<Foo> a, Foo b) { return a; }\n}\n",
+            ".m()",
+            "Foo",
+            "parameter_type",
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A {\n  List<Foo> M(Foo x) { return null; }\n}\n",
+            ".M()",
+            "Foo",
+            "generic_arg",
+        ),
+    ]);
+}
+
+// #487: upstream reads no where clause, type constraint, initializer list or noexcept.
+#[test]
+fn test_references_context_is_not_taken_from_a_later_clause() {
+    let p = "parameter_type";
+    assert_context(&[
+        (
+            "a.rs",
+            "struct Foo;\nfn m<T>(a: Foo, t: T)\nwhere\n    T: Into<Foo>,\n{}\n",
+            "m()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A {\n  void N<T>(Foo a)\n    where T : H<Foo> {}\n}\n",
+            ".N()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.kt",
+            "class Foo\nfun <T> m(a: Foo) where T : H<Foo> {}\n",
+            "m()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nfunc m<T>(a: Foo) where T: Seq<Foo> {}\n",
+            "m()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass B {\n  B(Foo f) : p(std::make_unique<Foo>(f)) {}\n};\n",
+            ".B()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nvoid n(Foo f) noexcept(X<Foo>::v) {}\n",
+            "n()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nauto t(Foo f) -> std::vector<Foo> { return {}; }\n",
+            "t()",
+            "Foo",
+            p,
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\ntemplate<class T> void q(Foo f) requires C<Foo> {}\n",
+            "q()",
+            "Foo",
+            p,
+        ),
+    ]);
+}
+
+// #487: a base's type argument is emitted before a component, and a second Scala parameter list
+// is not read.
+#[test]
+fn test_references_context_of_a_component_beside_its_base() {
+    assert_context(&[
+        (
+            "a.kt",
+            "class Foo\nclass A(val f: Foo, val g: List<Foo>) : H<Foo>(f)\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "A.java",
+            "class Foo {}\nrecord A(Foo f) implements H<Foo> {}\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.cs",
+            "class Foo {}\nclass A(Foo f) : H<Foo>;\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.scala",
+            "class Foo\nclass A(f: Foo) extends H[Foo]\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.scala",
+            "class Foo\nobject O {\n  def m(x: Foo)(implicit e: Ord[Foo]): Unit = ()\n}\n",
+            ".m()",
+            "Foo",
+            "parameter_type",
+        ),
+    ]);
+}
+
+// #487: the reference carries the declaration's line, the type name is on a later one.
+#[test]
+fn test_references_context_of_a_declaration_over_many_lines() {
+    assert_context(&[
+        (
+            "a.ts",
+            "import { Foo } from \"./t\";\nclass A {\n  @In()\n  user: Foo;\n}\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.ts",
+            "import { Foo } from \"./t\";\ninterface P {\n  f:\n    Foo;\n}\n",
+            "P",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A {\n  @Published\n  var f: Foo\n}\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nenum E {\n  case v(\n    Foo)\n}\n",
+            "E",
+            "Foo",
+            "type",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass A:\n  H<Foo> {}\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A {\n  std::map<int,\n    Foo> m;\n};\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A {\n  [[nodiscard]]\n  Foo g;\n};\n",
+            "A",
+            "Foo",
+            "field",
+        ),
+        (
+            "a.cpp",
+            "class Foo {};\nclass A\n  : public H<Foo> {};\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+    ]);
+}
+
+// #487: Groovy class headers, a Scala context bound and a Swift subscript.
+#[test]
+fn test_references_context_of_groovy_bounds_and_subscripts() {
+    assert_context(&[
+        (
+            "a.groovy",
+            "@Ann\nclass A extends H<Foo> {}\n",
+            "A",
+            "Foo",
+            "generic_arg",
+        ),
+        (
+            "a.groovy",
+            "@Ann\nclass A extends H<Foo> {}\n",
+            "A",
+            "Ann",
+            "attribute",
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass A { def m[B: Ord](x: Ord[B]): Unit = () }\n",
+            ".m()",
+            "Ord",
+            "type_bound",
+        ),
+        (
+            "a.scala",
+            "trait Ord[T]\nclass B[T: Ord](x: Ord[T])\n",
+            "B",
+            "Ord",
+            "type_bound",
+        ),
+        (
+            "a.swift",
+            "class Foo {}\nclass G {}\nclass A {\n  subscript(i: Foo) -> G { G() }\n}\n",
+            ".subscript()",
+            "G",
+            "return_type",
+        ),
+    ]);
+}
