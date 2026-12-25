@@ -133,9 +133,25 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                     dep_id
                 }
                 Some([one]) => one.pkg_id.clone(),
-                // D-522: a shared name binds to its one holder of this ecosystem, or nothing.
+                // D-522: a shared name binds to its one holder of this ecosystem, at the
+                // dependency's `path` if it gives one, or nothing.
                 Some(holders) => {
-                    let mut same = holders.iter().filter(|h| h.eco == m.eco);
+                    let name = dep.replace('-', "_");
+                    // `dep = { package = "other" }` is no package of the name `dep`.
+                    let renamed = format!(".R\t{name}\t");
+                    let own = format!("\t{}", m.rel);
+                    let mut facts = res.rs_mods.iter();
+                    if facts.any(|l| l.starts_with(&renamed) && l.ends_with(&own)) {
+                        continue;
+                    }
+                    let at = format!(".Q\t{name}\t");
+                    let dir = res.rs_mods.iter().find_map(|l| {
+                        let (dir, rel) = l.strip_prefix(&at)?.split_once('\t')?;
+                        (rel == m.rel).then_some(dir)
+                    });
+                    let mut same = holders.iter().filter(|h| {
+                        h.eco == m.eco && dir.is_none_or(|d| gostd::filepath::dir(&h.rel) == d)
+                    });
                     match (same.next(), same.next()) {
                         (Some(one), None) => one.pkg_id.clone(),
                         _ => continue,
@@ -312,7 +328,8 @@ fn parse_cargo(data: &Table) -> Parsed {
 /// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
 /// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
 /// under another name than its package (`kernel = { package = "my-core" }`), with no package when
-/// its tables give the name two of them (`[target.*]`).
+/// its tables give the name two of them (`[target.*]`); `.Q` (D-522), the directory of each
+/// dependency with a `path`, with none when its tables do not agree on one.
 fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lib = as_table(data.get("lib"));
@@ -327,11 +344,21 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
         .flat_map(|t| t.values())
         .filter_map(|t| as_table(Some(t)));
     let mut deps: BTreeMap<String, String> = BTreeMap::new();
+    let mut paths: BTreeMap<String, String> = BTreeMap::new();
     for table in std::iter::once(data).chain(targets) {
         for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
             for (name, dep) in as_table(table.get(kind)).into_iter().flatten() {
                 let name = name.replace('-', "_");
-                let package = as_str(as_table(Some(dep)).and_then(|d| d.get("package")));
+                let dep = as_table(Some(dep));
+                let dir = match as_str(dep.and_then(|d| d.get("path"))) {
+                    "" => String::new(),
+                    p => gostd::filepath::join(&[&gostd::filepath::dir(rel), p]),
+                };
+                let at = paths.entry(name.clone()).or_insert_with(|| dir.clone());
+                if *at != dir {
+                    at.clear();
+                }
+                let package = as_str(dep.and_then(|d| d.get("package")));
                 let package = match package {
                     "" => name.clone(),
                     p => p.replace('-', "_"),
@@ -345,6 +372,8 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     }
     let renamed = deps.iter().filter(|(name, package)| name != package);
     out.extend(renamed.map(|(n, p)| format!(".R\t{n}\t{p}\t{rel}")));
+    let pathed = paths.iter().filter(|(_, dir)| !dir.is_empty());
+    out.extend(pathed.map(|(n, d)| format!(".Q\t{n}\t{d}\t{rel}")));
     out
 }
 

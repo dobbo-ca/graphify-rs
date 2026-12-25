@@ -6619,3 +6619,82 @@ fn test_rust_long_comment_in_grouped_use_head_keeps_the_imports() {
         .collect();
     assert_eq!(up, ["BTreeMap", "HashMap"]);
 }
+
+// D-522 (#707): of the manifests of one package name, a `use` reads only the last by path, as
+// when it was the only node; `depends_on` takes the one at the dependency's `path`, or none for
+// a renamed or a path-less dependency.
+#[test]
+fn test_rust_shared_package_name_keeps_the_last_holder() {
+    kinds::register_kinds();
+    let root = crate::testutil::TempDir::new();
+    let manifests = [
+        ("mylib/Cargo.toml", "[package]\nname = \"mylib\"\n"),
+        ("zzz/Cargo.toml", "[package]\nname = \"mylib\"\n"),
+        ("mat/Cargo.toml", "[package]\nname = \"mat\"\n"),
+        ("mat/pyproject.toml", "[project]\nname = \"mat\"\n"),
+        (
+            "app/Cargo.toml",
+            "[package]\nname = \"app\"\n[dependencies]\nmylib = { path = \"../mylib\" }\n",
+        ),
+        (
+            "ren/Cargo.toml",
+            "[package]\nname = \"ren\"\n[dependencies]\nmat = { package = \"other\" }\n",
+        ),
+        (
+            "ws/Cargo.toml",
+            "[package]\nname = \"ws\"\n[dependencies]\nmylib = { workspace = true }\n",
+        ),
+    ];
+    for (rel, src) in manifests {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, src).unwrap();
+    }
+    let db = "pub struct Store;\nimpl Store { pub fn put(&self) {} }\n";
+    let srcs = [
+        ("mylib/src/lib.rs", "pub mod db;\n"),
+        ("mylib/src/db.rs", db),
+        ("zzz/src/lib.rs", "pub mod db;\n"),
+        ("zzz/src/db.rs", db),
+        ("mat/src/lib.rs", "pub struct Conf;\n"),
+        (
+            "app/src/main.rs",
+            "use mylib::db::Store;\nfn run(s: &Store) { s.put(); }\n",
+        ),
+        ("app/src/conf.rs", "use mat::Conf;\nfn show(_c: &Conf) {}\n"),
+    ];
+    let mut results: Vec<_> = srcs
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let files: Vec<String> = srcs.iter().map(|(rel, _)| (*rel).to_string()).collect();
+    let rels: Vec<String> = manifests
+        .iter()
+        .map(|(rel, _)| (*rel).to_string())
+        .collect();
+    results.push(crate::extract::introspect_manifests(root.path(), &rels));
+    let got = resolve(&results, &files, 1);
+
+    let file_of: BTreeMap<&str, &str> = got
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.source_file.as_str()))
+        .collect();
+    let targets = |relation: &str| -> BTreeSet<(&str, &str)> {
+        got.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == relation)
+            .map(|e| (file_of[e.source.as_str()], file_of[e.target.as_str()]))
+            .collect()
+    };
+    assert_eq!(
+        targets("calls"),
+        BTreeSet::from([("app/src/main.rs", "zzz/src/db.rs")])
+    );
+    // `mat`'s last manifest is its `pyproject.toml`, so its crate is not found by name.
+    assert!(!targets("references").contains(&("app/src/conf.rs", "mat/src/lib.rs")));
+    assert_eq!(
+        targets("depends_on"),
+        BTreeSet::from([("app/Cargo.toml", "mylib/Cargo.toml")])
+    );
+}
