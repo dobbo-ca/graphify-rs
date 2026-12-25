@@ -755,6 +755,42 @@ fn a_call_of_a_local_value_is_not_the_import_of_that_name() {
 }
 
 #[test]
+fn a_local_that_still_reaches_the_call_target_keeps_its_edge() {
+    let (_, calls) = graph(&[
+        (
+            "u.ts",
+            "export function helper() {} export function load() {}",
+        ),
+        (
+            "a.ts",
+            "import { load } from './u';\n\
+             import * as u from './u';\n\
+             export async function a() { const { load } = await vi.importActual<typeof import('./u')>('./u'); load(); }\n\
+             export function b() { const { load } = jest.requireActual<typeof import('./u')>('./u'); load(); }\n\
+             export function c(x) { const load = x ? require('./u').load : null; load(); }\n\
+             export async function d() { const m = await import('./u'); const load = m.load.bind(m); load(); }\n\
+             export function e() { const load = u.load.bind(u); load(); }\n\
+             export async function f() { const { load } = await vi.importActual<M>('./u'); load(); }",
+        ),
+        (
+            "ns.ts",
+            "import { helper } from './u';\n\
+             export namespace N { export function helper() {} export function n1() { helper(); } }",
+        ),
+    ]);
+    let want = [
+        call("a()", "u.ts:load()"),
+        call("b()", "u.ts:load()"),
+        call("c()", "u.ts:load()"),
+        call("d()", "u.ts:load()"),
+        call("e()", "u.ts:load()"),
+        call("f()", "u.ts:load()"),
+        call("n1()", "helper()"),
+    ];
+    assert_eq!(calls, want.into(), "{calls:?}");
+}
+
+#[test]
 fn a_namespace_re_export_contains_edge_says_so() {
     crate::extract::kinds::register_kinds();
     let f = file_from_bytes("a.ts", b"export * as re from './u';");

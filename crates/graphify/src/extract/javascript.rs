@@ -2847,10 +2847,6 @@ impl Js {
                 if local || is_new && JS_NEW_BUILTINS.contains(name.as_str()) {
                     return;
                 }
-                // A function that binds an imported name to a value of its own calls no import.
-                if !is_new && self.is_import(&name) && self.js_news.own_value(c, &name, src) {
-                    return;
-                }
                 // Innermost namespace first; a name in none is a plain global call.
                 for k in (1..=body.ns.len()).rev() {
                     let mut parts: Vec<&str> = vec![self.b.stem.as_str(), "ns"];
@@ -2876,6 +2872,10 @@ impl Js {
                         }
                         return;
                     }
+                }
+                // A function that binds an imported name to a value of its own calls no import.
+                if !is_new && self.is_import(&name) && self.js_news.own_value(c, &name, src) {
+                    return;
                 }
                 if is_new {
                     // contains edge already links the pair

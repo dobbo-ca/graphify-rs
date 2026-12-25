@@ -882,9 +882,34 @@ impl JsNews {
             | "as_expression"
             | "satisfies_expression"
             | "non_null_expression" => first(v.named_child(0)),
+            "ternary_expression" => {
+                let of = [of("consequence"), of("alternative")];
+                let of = of.into_iter().flatten();
+                Some(of.flat_map(|x| self.specs(x, src, given)).collect())
+            }
+            // `f<typeof import('./m')>('./m')` parses as `f < typeof .. > ('./m')`.
+            "binary_expression" => {
+                let lt = of("left").filter(|l| l.kind() == "binary_expression");
+                let f = lt.and_then(|l| l.child_by_field_name("left"));
+                let f = f.map(|f| match f.kind() {
+                    "await_expression" => f.named_child(0).unwrap_or(f),
+                    _ => f,
+                });
+                let actual = f.is_some_and(|f| {
+                    let p = field_text(f, "property", src);
+                    matches!(p.as_str(), "requireActual" | "importActual")
+                });
+                let arg = of("right").filter(|_| actual).map(unparen);
+                arg.map(|a| Specs::from([literal(a, src)]))
+            }
             "call_expression" => {
                 let arg = of("arguments").and_then(|a| a.named_child(0));
-                let f = of("function").map(|f| (f, node_text(f, src)));
+                // The grammar reads `await f<T>(x)` as a call of `await f`.
+                let f = of("function").map(|f| match f.kind() {
+                    "await_expression" => f.named_child(0).unwrap_or(f),
+                    _ => f,
+                });
+                let f = f.map(|f| (f, node_text(f, src)));
                 match f {
                     Some((f, name)) if f.kind() != "member_expression" => {
                         if matches!(name.as_ref(), "require" | "import") {
@@ -899,7 +924,7 @@ impl JsNews {
                                 Some(Specs::from([literal(a, src)]))
                             }
                             // `import('./m').then((m) => m.f)`
-                            ("then", _) => first(f.child_by_field_name("object")),
+                            ("then" | "bind", _) => first(f.child_by_field_name("object")),
                             ("all", Some(a)) if name == "Promise.all" && a.kind() == "array" => {
                                 let of =
                                     (0..a.named_child_count()).filter_map(|i| a.named_child(i));
