@@ -5859,6 +5859,9 @@ impl<'a> KtTypes<'a> {
     }
 }
 
+/// The shell scripts whose functions a script can call.
+type ShReach<'a> = Arc<HashSet<&'a str>>;
+
 struct Binder<'a, 'j> {
     fids: &'a FileIds<'a>,
     /// The [`Namesakes`] of the names of `global_c` and `global` with many definitions.
@@ -5909,7 +5912,7 @@ struct Binder<'a, 'j> {
     sh_sourcers: OnceLock<HashMap<&'a str, Vec<&'a str>>>,
     /// The files that scripts source, directly or not, and with `true` those that a script that
     /// sources one of them, directly or not, does.
-    sh_reach: Mutex<HashMap<(bool, Vec<&'a str>), Arc<HashSet<&'a str>>>>,
+    sh_reach: Mutex<HashMap<(bool, Vec<&'a str>), ShReach<'a>>>,
     /// D-235: the Python methods that only an `if TYPE_CHECKING:` declares.
     stubs: &'a HashSet<Text>,
     /// D-235: the nested members of the Python classes, by name.
@@ -5970,7 +5973,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// #926: the files whose functions the shell script `file` can call: those it sources,
     /// those they source in turn, and those of a script that sources `file`. The nearest of the
     /// three that has the function decides.
-    fn sh_scopes(&self, file: &str) -> [Arc<HashSet<&'a str>>; 3] {
+    fn sh_scopes(&self, file: &str) -> [ShReach<'a>; 3] {
         fn closure<'s>(
             from: Vec<&'s str>,
             next: impl Fn(&str) -> Vec<&'s str>,
@@ -5994,13 +5997,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                     by.entry(t).or_default().push(f);
                 }
             }
-            by.values_mut().for_each(|of| of.sort_unstable());
+            by.values_mut().for_each(|of| of.sort());
             by
         });
         let sourcers = |f: &str| by.get(f).cloned().unwrap_or_default();
         // Many files have the same sources or the same sourcers.
         let mut memo = (self.sh_reach.lock()).unwrap_or_else(PoisonError::into_inner);
-        let mut reach = |up: bool, from: Vec<&'a str>| -> Arc<HashSet<&'a str>> {
+        let mut reach = |up: bool, from: Vec<&'a str>| -> ShReach<'a> {
             let set = memo.entry((up, from)).or_insert_with_key(|(up, from)| {
                 let from = if *up {
                     closure(from.clone(), sourcers).into_iter().collect()
@@ -6786,7 +6789,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let ws_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
-            let sh_scopes: OnceCell<[Arc<HashSet<&str>>; 3]> = OnceCell::new();
+            let sh_scopes: OnceCell<[ShReach<'_>; 3]> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())

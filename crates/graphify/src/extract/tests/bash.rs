@@ -214,6 +214,7 @@ fn test_bash_sources_through_load_a_loop_and_a_loader() {
         "LIB=\"$ROOT/lib\"\nfor f in \"${LIB}\"/*; do source \"${f}\"; done",
         "LIB=/opt/lib\nfor x in api log; do source \"$LIB/$x.sh\"; done",
         "load_lib() { . \"$LIB/$1.sh\"; }\nload_lib api\nload_lib \"log\"",
+        "load_lib() { . \"$1/$2.sh\"; }\nload_lib lib api\nload_lib lib log",
     ] {
         assert_eq!(calls(by, &[]), all, "{by}");
         // Which of two such directories is meant is not known.

@@ -457,23 +457,24 @@ fn bash_sourced(
             "function_definition" => {
                 let calls = set.calls.get_or_init(|| bash_args(set.root, src));
                 let calls = calls.get(&field_text(up, "name", src));
-                for i in 1..=9 {
-                    let args = calls.into_iter().flatten().filter_map(|c| c.get(i - 1));
-                    let args: Vec<String> = args.cloned().collect();
+                let given = |w: &String, args: &[String]| {
+                    (args.iter().zip(1..)).fold(w.clone(), |w, (arg, i)| {
+                        bash_put(&w, &i.to_string(), std::slice::from_ref(arg)).concat()
+                    })
+                };
+                if let Some(calls) = calls {
                     words = (words.iter())
-                        .flat_map(|w| bash_put(w, &i.to_string(), &args))
+                        .flat_map(|w| calls.iter().map(move |args| given(w, args)))
                         .collect();
                 }
             }
             _ => {}
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for w in words {
-        let found = bash_pattern(w, file, vars, set);
-        out.extend(found.filter(|f| !out.contains(f)));
-    }
-    out
+    let mut seen = HashSet::new();
+    let found = words.into_iter();
+    let found = found.filter_map(|w| bash_pattern(w, file, vars, set));
+    found.filter(|f| seen.insert(f.clone())).collect()
 }
 
 /// `word` with each of `vals` for the variable `var`; `word` itself when it has no `$var` or
