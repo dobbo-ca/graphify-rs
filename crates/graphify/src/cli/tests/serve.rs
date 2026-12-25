@@ -274,7 +274,7 @@ fn test_questions_skip_values() {
 fn test_export_reads_number_attribute() {
     let doc = br#"{"nodes":[{"id":"a","label":"A","attributes":{"count":2}}],"links":[]}"#;
     let stored = crate::cli::main::StoredGraph::read(doc).expect("cluster-only decoder");
-    assert_eq!(stored.nodes[0].attributes["count"], "2");
+    assert_eq!(stored.nodes[0].attributes.get("count"), Some("2"));
     let dir = TempDir::new();
     dir.write("graph.json", doc);
     crate::export::dot_from_json(

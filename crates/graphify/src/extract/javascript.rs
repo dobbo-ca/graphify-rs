@@ -482,8 +482,7 @@ fn extract_js_typed(
             };
             js.const_node(&id, &name, loc);
             if let Some(n) = js.b.res.nodes.last_mut() {
-                n.attributes
-                    .insert(JS_VALUE.to_string(), "const".to_string());
+                n.attributes.insert(JS_VALUE, "const");
             }
         }
         (js.b.res, js.js_type_imports)

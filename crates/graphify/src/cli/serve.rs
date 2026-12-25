@@ -1141,7 +1141,7 @@ fn attributes_line(n: &query::Node) -> Option<String> {
     let items: Vec<String> = n
         .attributes
         .iter()
-        .filter(|(k, _)| !matches!(k.as_str(), "definition_file" | "definition_location"))
+        .filter(|(k, _)| !matches!(*k, "definition_file" | "definition_location"))
         .map(|(k, v)| format!("{}: {}", quoted(k), quoted(v)))
         .collect();
     if items.is_empty() {

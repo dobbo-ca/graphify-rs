@@ -124,10 +124,10 @@ fn fill(keep: &mut Node, lose: &Node) {
     if keep.computed_name.is_empty() {
         keep.computed_name.clone_from(&lose.computed_name);
     }
-    for (k, v) in &lose.attributes {
-        keep.attributes
-            .entry(k.clone())
-            .or_insert_with(|| v.clone());
+    for (k, v) in lose.attributes.iter() {
+        if !keep.attributes.contains_key(k) {
+            keep.attributes.insert(k, v);
+        }
     }
 }
 

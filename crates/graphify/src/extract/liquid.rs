@@ -1136,7 +1136,7 @@ impl Out {
                 } else {
                     Default::default()
                 },
-                attributes,
+                attributes: attributes.into_iter().collect(),
                 ..Node::default()
             });
         }

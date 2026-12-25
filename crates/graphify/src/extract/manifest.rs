@@ -119,7 +119,7 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
             ("version", &m.version),
         ] {
             if !v.is_empty() {
-                n.attributes.insert(k.to_string(), v.to_string());
+                n.attributes.insert(k, v);
             }
         }
         res.nodes.push(n);

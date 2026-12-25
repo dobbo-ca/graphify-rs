@@ -4,7 +4,6 @@
 //! no nil form, so Go's `nil` case is dropped, and a Go string with a bad byte (`b"b\xff"`,
 //! `"bad\xff.c"`) is its R3 form with U+FFFD.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};
 
@@ -12,7 +11,7 @@ use super::{WORKERS, entry};
 use crate::cache::cache::{CacheFile, load_split, write_cache};
 use crate::cache::{Cache, Entry, FILE_NAME, Hashes, load, save, save_results};
 use crate::extract::{Call, Result as ExtractResult};
-use crate::model::{Edge, Node, Relation, append_json_string};
+use crate::model::{Attributes, Edge, Node, Relation, append_json_string};
 use crate::testutil::TempDir;
 use gostd::json::{indent, unmarshal};
 
@@ -58,7 +57,7 @@ fn test_write_cache_matches_marshal() {
             nodes: vec![Node {
                 id: format!("n{i}").into(),
                 label: "<é&>\u{2028}".into(),
-                attributes: BTreeMap::from([
+                attributes: Attributes::from_iter([
                     ("b".to_string(), "2".to_string()),
                     ("a".to_string(), "1".to_string()),
                 ]),
@@ -211,7 +210,7 @@ fn test_load_split_matches_whole_decode() {
                     nodes: vec![Node {
                         id: k.into(),
                         label: r#"x}},"y":{"hash":"z"#.into(),
-                        attributes: BTreeMap::from([("a".to_string(), "}}".to_string())]),
+                        attributes: Attributes::from_iter([("a".to_string(), "}}".to_string())]),
                         ..Node::default()
                     }],
                     calls: vec![Call {

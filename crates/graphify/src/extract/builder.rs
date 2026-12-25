@@ -179,7 +179,7 @@ impl Builder {
         }
         self.add_node(&id, label, loc);
         if let Some(node) = self.res.nodes.last_mut() {
-            node.attributes.insert(key.to_string(), kind.to_string());
+            node.attributes.insert(key, kind);
         }
         id
     }

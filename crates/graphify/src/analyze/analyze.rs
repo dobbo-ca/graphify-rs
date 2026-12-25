@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use gostd::strings;
 
 use crate::detect::{SUPPORTED_EXTENSIONS, is_document};
-use crate::model::{Confidence, Edge, Graph, Node, Relation, Text};
+use crate::model::{Attributes, Confidence, Edge, Graph, Node, Relation, Text};
 
 /// Go `g.Nodes[id]` on a missing id: the zero `Node`.
 static ZERO_NODE: Node = Node {
@@ -18,7 +18,7 @@ static ZERO_NODE: Node = Node {
     source_file: Text::EMPTY,
     source_location: Text::EMPTY,
     computed_name: Text::EMPTY,
-    attributes: BTreeMap::new(),
+    attributes: Attributes::new(),
 };
 
 /// Go `g.Nodes[id]`.

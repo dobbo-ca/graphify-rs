@@ -651,7 +651,7 @@ impl<'t> Py<'t> {
             if let Some(kind) = kind
                 && let Some(n) = self.b.res.nodes.last_mut()
             {
-                n.attributes.insert(PY_VALUE.to_string(), kind.to_string());
+                n.attributes.insert(PY_VALUE, kind);
             }
             self.b.res.rust_only.push(id.clone());
             self.b.contains(&id, v.loc);
