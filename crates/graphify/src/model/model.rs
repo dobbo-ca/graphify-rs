@@ -198,7 +198,8 @@ impl Unmarshal for Edge {
             "source_location" => d.value(&mut self.source_location),
             "weight" => d.value(&mut self.weight),
             "context" => {
-                let mut c = self.context.to_string();
+                // #818: as `query::load`, any JSON value is accepted; all but a string is none.
+                let mut c = crate::query::Context(self.context.to_string());
                 d.value(&mut c)?;
                 self.context = context_of(&c);
                 Ok(())

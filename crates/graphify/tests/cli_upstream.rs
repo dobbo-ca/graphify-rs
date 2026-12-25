@@ -154,6 +154,23 @@ fn test_qmd_is_markdown() {
     assert!(r.stdout.contains("b.qmd"), "{}", r.stdout);
 }
 
+// #818: a link `context` that is not a string is read, and `cluster-only` keeps it.
+#[test]
+fn test_link_context_that_is_not_a_string() {
+    let dir = TempDir::new();
+    dir.write(
+        "graphify-out/graph.json",
+        r#"{"nodes":[{"id":"a","label":"a"},{"id":"b","label":"b"}],
+"links":[{"source":"a","target":"b","relation":"calls","context":{"at":1}}]}"#,
+    );
+    for format in ["graphml", "dot", "csv", "okf"] {
+        ok_in(dir.path(), &["export", format], &[]);
+    }
+    ok_in(dir.path(), &["cluster-only", "."], &[]);
+    let graph = read(&dir.join("graphify-out/graph.json"));
+    assert!(graph.contains(r#""context":{"at":1}"#), "{graph}");
+}
+
 #[test]
 fn test_missing_graph_fails() {
     // test_query_missing_graph_fails, test_path_missing_graph_fails,

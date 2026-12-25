@@ -17,6 +17,7 @@ use crate::cluster::{label_communities_by_hub, node_community};
 use crate::fsutil::{write_atomic, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, append_json_float, append_json_string};
+use crate::query::Context;
 use crate::security::sanitize_label;
 
 /// Go `ErrGraphShrink`: `to_json` would replace a larger graph.json with a smaller one.
@@ -144,7 +145,7 @@ pub(super) struct JsonLink {
     pub(super) relation: String,
     pub(super) confidence: String,
     /// Upstream's `context`; see [`link_context`].
-    pub(super) context: String,
+    pub(super) context: Context,
     /// D-228: a type-only import (Go keeps it in memory only).
     pub(super) type_only: bool,
     pub(super) deferred: bool,
@@ -643,11 +644,13 @@ pub(super) fn to_json_link(e: &Edge) -> JsonLink {
         target: e.target.clone(),
         relation: e.relation.as_str().to_string(),
         confidence: e.confidence.as_str().to_string(),
-        context: match e.context {
-            "" => link_context(e.relation.as_str()),
-            c => c,
-        }
-        .to_string(),
+        context: Context(
+            match e.context {
+                "" => link_context(e.relation.as_str()),
+                c => c,
+            }
+            .to_string(),
+        ),
         type_only: e.type_only(),
         deferred: e.deferred(),
         source_file: e.source_file.as_str().to_string(),
