@@ -43,6 +43,8 @@ pub(crate) struct SemanticOpts {
 pub(crate) struct Hyper {
     pub hyperedges: Vec<Value>,
     pub sources: BTreeSet<String>,
+    /// Concept ids that took a salted id this run (#824).
+    pub salted: HashMap<String, String>,
 }
 
 fn hyper(notes: &[Note], used: &semantic::Cache) -> Hyper {
@@ -159,11 +161,13 @@ pub(crate) fn keep(
         prev.insert(id, entry);
     }
     let (out, mut used) = semantic::replay(ext, &notes, &prev);
+    let salted = semantic::salted_ids(&out, used.values());
     // A file whose layer came from graph.json keeps the hyperedges graph.json has for it.
     for id in from_graph {
         used.remove(&id);
     }
-    let hyper = hyper(&notes, &used);
+    let mut hyper = hyper(&notes, &used);
+    hyper.salted = salted;
     (out, hyper)
 }
 
@@ -201,7 +205,9 @@ pub(crate) fn enrich(
         backend.name(),
         notes.len()
     )?;
-    Ok((out, hyper(&notes, &new_cache)))
+    let mut hyper = hyper(&notes, &new_cache);
+    hyper.salted = semantic::salted_ids(&out, new_cache.values());
+    Ok((out, hyper))
 }
 
 /// Go `newSemanticBackend`: only `bedrock` is implemented.

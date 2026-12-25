@@ -849,6 +849,7 @@ pub(crate) fn write_outputs(
                 && Path::new(root).join(source).is_file())
     });
     carried.append(&mut hyper.hyperedges);
+    graph::remap_members(&mut carried, &hyper.salted);
     graph::remap_members(&mut carried, &folded);
     g.set_hyperedges(carried);
     // --no-cluster writes the raw extraction: every node lands with no community.

@@ -75,6 +75,44 @@ fn test_enrich_never_duplicates_a_concept_node() {
     );
 }
 
+/// #824: a concept whose id a node of the core holds takes its own id, and both stay.
+#[test]
+fn test_concept_does_not_lose_its_id_to_a_core_node() {
+    let base = base_extraction();
+    let held = base.nodes[0].id.to_string();
+    let be = FakeBackend::with(move |n: &Note| {
+        (
+            vec![node(&held, "Flux", "concept")],
+            vec![edge(&n.id, &held, Relation::CITES, Confidence::INFERRED)],
+        )
+    });
+    let cfg = Config { backend: Some(&be) };
+    let held = base.nodes[0].id.to_string();
+    let (out, cache) = enrich(&cfg, base.clone(), &notes(), Cache::new()).expect("Enrich");
+    let concepts: Vec<&str> = out
+        .nodes
+        .iter()
+        .filter(|n| n.label == "Flux")
+        .map(|n| n.id.as_str())
+        .collect();
+    assert_eq!(concepts.len(), 1, "{:?}", out.nodes);
+    assert_ne!(concepts[0], held);
+    let added = &out.edges[base.edges.len()..];
+    assert!(!added.is_empty() && added.iter().all(|e| e.target == concepts[0]));
+    let (replayed, _) = replay(base.clone(), &notes(), &cache);
+    assert_eq!(replayed, out);
+    // The cache keeps the plain id: with the node gone, the concept has its own id again.
+    let mut gone = base;
+    gone.nodes.remove(0);
+    let (after, _) = replay(gone, &notes(), &cache);
+    assert!(
+        after
+            .nodes
+            .iter()
+            .any(|n| n.id == held && n.label == "Flux")
+    );
+}
+
 #[test]
 fn test_enrich_cache_skips_unchanged_notes() {
     let base = base_extraction();
