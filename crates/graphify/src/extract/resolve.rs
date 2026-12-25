@@ -3319,8 +3319,9 @@ struct RsCrates {
     dirs: HashSet<String>,
     /// Package name, `-` read as `_`, to the directories of its manifests.
     names: HashMap<String, Vec<String>>,
-    /// (manifest directory, name) to the package the manifest takes under that name.
-    renames: HashMap<(String, String), String>,
+    /// (manifest directory, name) to the package the manifest takes under that name; empty for
+    /// two packages, so that the name is no package of the corpus.
+    dep_renames: HashMap<(String, String), String>,
     /// A manifest directory to the root of its library, for a `[lib] path` of its own.
     libs: HashMap<String, String>,
     /// A free function's id to the inline modules around it (`b::c`).
@@ -3332,6 +3333,8 @@ struct RsCrates {
     imported: HashMap<(String, String), Vec<String>>,
     /// A file to the modules it declares with a plain `mod x;` (D-300).
     decls: HashMap<String, HashSet<String>>,
+    /// A file and a name that it mounts inline or by `#[path]`.
+    inline: HashSet<(String, String)>,
     /// The `#[path]` targets of the corpus, without `.` and `..` segments.
     paths: HashSet<String>,
     /// Files that something beside a plain `mod` from `lib.rs` or `main.rs` may mount: another
@@ -3515,7 +3518,7 @@ impl RsCrates {
             match p.as_slice() {
                 [".R", name, package, manifest] => {
                     let key = (path::dir(manifest), (*name).to_string());
-                    me.renames.insert(key, (*package).to_string());
+                    me.dep_renames.insert(key, (*package).to_string());
                 }
                 [".B", lib, manifest] => {
                     let dir = path::dir(manifest);
@@ -3754,7 +3757,7 @@ impl RsCrates {
             return false;
         };
         let at = match u.path.is_empty() {
-            true if self.in_corpus(&u.root) => &u.root,
+            true if self.in_corpus(file, &u.root) => &u.root,
             _ => &u.path,
         };
         !u.cfg
@@ -4139,7 +4142,7 @@ impl RsCrates {
 
     /// The directories of the packages of the corpus that `from` names `head`.
     fn dirs_of(&self, from: &str, head: &str) -> Option<&Vec<String>> {
-        let renamed = self.renames.get(&(self.of(from), head.to_string()));
+        let renamed = self.dep_renames.get(&(self.of(from), head.to_string()));
         self.names.get(renamed.map_or(head, String::as_str))
     }
 
@@ -4343,7 +4346,9 @@ impl RsCrates {
                     .entry(r.file.clone())
                     .or_default()
                     .insert(m.to_string());
-            } else if !m.starts_with('!') {
+            } else if let Some(n) = m.strip_prefix('!') {
+                self.inline.insert((r.file.clone(), n.to_string()));
+            } else {
                 self.decls
                     .entry(r.file.clone())
                     .or_default()
@@ -4437,6 +4442,18 @@ impl RsCrates {
     /// one crate root must lead to `from` and to the file. `None` when `from` has two crate roots
     /// and the path does not name one file under both: then no guess by name either.
     fn module_of(&self, from: &str, path: &str, corpus: &Corpus) -> Option<Vec<String>> {
+        self.module_past(from, path, 8, corpus)
+    }
+
+    /// [`RsCrates::module_of`], through at most `renames` root renames: a crate that renames
+    /// itself would else be followed once for each segment of the path.
+    fn module_past(
+        &self,
+        from: &str,
+        path: &str,
+        renames: u8,
+        corpus: &Corpus,
+    ) -> Option<Vec<String>> {
         // `mylib::db`: the library of the one package of that name.
         let (head, rest) = path.split_at(path.find("::").unwrap_or(path.len()));
         if !matches!(head, "crate" | "self" | "super")
@@ -4446,22 +4463,26 @@ impl RsCrates {
             let [dir] = dirs.as_slice() else {
                 return None;
             };
-            // A `[lib] path` of its own: what its root declares sits by the file tree.
+            // A `[lib] path` of its own: below it too, each module is a plain `mod` of the one
+            // before, and sits by the file tree.
             if let Some(lib) = self.libs.get(dir).filter(|l| corpus.contains(l.as_str())) {
-                let Some(below) = rest.strip_prefix("::") else {
-                    return Some(vec![lib.clone()]);
-                };
-                let child = below.split("::").next().unwrap_or("");
-                return self
-                    .decls
-                    .get(lib)
-                    .is_some_and(|d| d.contains(child))
-                    .then(|| rs_module_files(lib, &format!("crate{rest}"), corpus));
+                let mut files = vec![lib.clone()];
+                let mut at = "crate".to_string();
+                for child in rest.split("::").skip(1) {
+                    let declares = |f| self.decls.get(f).is_some_and(|d| d.contains(child));
+                    if !files.iter().any(declares) {
+                        return None;
+                    }
+                    at = at + "::" + child;
+                    files = rs_module_files(lib, &at, corpus);
+                    files.retain(|f| !self.path_mounted(f));
+                }
+                return Some(files);
             }
             let lib = path::join(&[dir, "src/lib.rs"]);
             return corpus
                 .contains(&lib)
-                .then(|| self.module_of(&lib, &format!("crate{rest}"), corpus))?;
+                .then(|| self.module_past(&lib, &format!("crate{rest}"), renames, corpus))?;
         }
         // `pub use my_core as core;` at the crate root: `crate::core::db` is `my_core::db`. Only
         // the roots that mount `from` say so, and all of them.
@@ -4476,6 +4497,9 @@ impl RsCrates {
                         [u] if !u.cfg
                             && u.path.is_empty()
                             && u.root.is_empty()
+                            // A `mod` of the name is what the `use` means, not the package.
+                            && !self.inline.contains(&(key.0.clone(), u.orig.clone()))
+                            && !self.decls.get(&key.0).is_some_and(|d| d.contains(&u.orig))
                             && self.in_corpus(&key.0, &u.orig) =>
                         {
                             Some((key.0, u.orig.as_str()))
@@ -4489,7 +4513,8 @@ impl RsCrates {
                     .iter()
                     .all(|r| r.as_ref().is_some_and(|(_, p)| p == package))
             {
-                return self.module_of(root, &format!("{package}{rest}"), corpus);
+                let path = format!("{package}{rest}");
+                return self.module_past(root, &path, renames.checked_sub(1)?, corpus);
             }
             // One root renames the name and another does not: the path has two meanings.
             if renamed.iter().any(Option::is_some) {

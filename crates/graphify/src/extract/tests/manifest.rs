@@ -188,6 +188,42 @@ criterion = "0.5"
     );
 }
 
+// D-413 (#751): a name that two dependency tables give to two packages is written with none.
+#[test]
+fn test_introspect_manifests_cargo_one_name_for_two_packages() {
+    let root = TempDir::new();
+    write_manifest_file(
+        &root,
+        "Cargo.toml",
+        r#"[package]
+name = "app"
+
+[dependencies]
+kernel = { package = "my-core", version = "1" }
+log = "1"
+
+[dev-dependencies]
+kernel = { package = "my-core", version = "1" }
+
+[target.'cfg(unix)'.dependencies]
+sys = { package = "plat-unix", version = "1" }
+os = "1"
+
+[target.'cfg(windows)'.dependencies]
+sys = { package = "plat-windows", version = "1" }
+os = { package = "win-os", version = "1" }
+"#,
+    );
+    let mut got = introspect(root.path(), &["Cargo.toml"]).rs_mods;
+    got.sort();
+    let want = [
+        ".R\tkernel\tmy_core\tCargo.toml",
+        ".R\tos\t\tCargo.toml",
+        ".R\tsys\t\tCargo.toml",
+    ];
+    assert_eq!(got, want);
+}
+
 #[test]
 fn test_introspect_manifests_cargo_virtual_workspace() {
     let root = TempDir::new();

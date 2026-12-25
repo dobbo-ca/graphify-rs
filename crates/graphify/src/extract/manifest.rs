@@ -292,7 +292,8 @@ fn parse_cargo(data: &Table) -> Parsed {
 
 /// What a `use` needs to know of a Cargo manifest, as [`Result::rs_mods`] lines: `.L`, the
 /// `[lib] name` when it is not the package name; `.B`, a `[lib] path`; `.R`, each dependency
-/// under another name than its package (`kernel = { package = "my-core" }`).
+/// under another name than its package (`kernel = { package = "my-core" }`), with no package when
+/// its tables give the name two of them (`[target.*]`).
 fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
     let mut out = Vec::new();
     let lib = as_table(data.get("lib"));
@@ -306,18 +307,25 @@ fn cargo_layout(data: &Table, rel: &str) -> Vec<String> {
         .into_iter()
         .flat_map(|t| t.values())
         .filter_map(|t| as_table(Some(t)));
+    let mut deps: BTreeMap<String, String> = BTreeMap::new();
     for table in std::iter::once(data).chain(targets) {
         for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
             for (name, dep) in as_table(table.get(kind)).into_iter().flatten() {
+                let name = name.replace('-', "_");
                 let package = as_str(as_table(Some(dep)).and_then(|d| d.get("package")));
-                if !package.is_empty() {
-                    let name = name.replace('-', "_");
-                    let package = package.replace('-', "_");
-                    out.push(format!(".R\t{name}\t{package}\t{rel}"));
+                let package = match package {
+                    "" => name.clone(),
+                    p => p.replace('-', "_"),
+                };
+                let at = deps.entry(name).or_insert_with(|| package.clone());
+                if *at != package {
+                    at.clear();
                 }
             }
         }
     }
+    let renamed = deps.iter().filter(|(name, package)| name != package);
+    out.extend(renamed.map(|(n, p)| format!(".R\t{n}\t{p}\t{rel}")));
     out
 }
 

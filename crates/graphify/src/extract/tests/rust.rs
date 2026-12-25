@@ -6374,6 +6374,104 @@ fn test_rust_type_binds_through_a_lib_path_of_its_own() {
     }
 }
 
+// D-413 (#751): below a `[lib] path` root too, each module is a plain `mod` of the one before.
+#[test]
+fn test_rust_lib_path_follows_the_mod_declarations_all_the_way() {
+    let pg = (
+        "core/src/db/pg.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let root = ("core/src/core.rs", "pub mod db;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("core", "my-core", &[]), ("app", "app", &["my-core"])];
+    let path = ".B\tsrc/core.rs\tcore/Cargo.toml";
+    let app = (
+        "app/src/lib.rs",
+        "use my_core::db::pg::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+    );
+    for (db, binds) in [
+        ("pub mod pg;\n", true),
+        ("pub mod pg { pub struct Pg; }\n", false),
+        ("#[path = \"pg_v2.rs\"]\npub mod pg;\n", false),
+        ("pub use crate::other as pg;\n", false),
+    ] {
+        let files = [root, ("core/src/db.rs", db), pg, app];
+        let got = run_crates_with(&files, &pkgs, &[path]);
+        assert_eq!(has_edge(&got, "go()", "calls", "Pg.flush()"), binds, "{db}");
+    }
+}
+
+// D-413 (#751): a crate that renames itself at its root is followed a few times, not along the
+// whole path.
+#[test]
+fn test_rust_root_rename_of_the_own_package_is_followed_a_bounded_number_of_times() {
+    let lib = ("src/lib.rs", "pub use a as x;\npub mod db;\npub mod m;\n");
+    let db = (
+        "src/db.rs",
+        "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n",
+    );
+    let pkgs: [(&str, &str, &[&str]); 1] = [("", "a", &[])];
+    for (hops, binds) in [(1, true), (1_000, false)] {
+        let m = format!(
+            "use crate::{}db::Pg;\nfn go(p: Pg) {{ p.flush(); }}\n",
+            "x::".repeat(hops)
+        );
+        let got = run_crates(&[lib, db, ("src/m.rs", &m)], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Pg.flush()"),
+            binds,
+            "{hops}"
+        );
+    }
+}
+
+// D-413 (#751): `use proto as pb;` beside a `mod proto` names the module, not the package.
+#[test]
+fn test_rust_root_rename_of_a_module_is_not_a_package() {
+    let types = (
+        "proto/src/types.rs",
+        "pub struct Req;\nimpl Req { pub fn check(&self) {} }\n",
+    );
+    let proto = ("proto/src/lib.rs", "pub mod types;\n");
+    let pkgs: [(&str, &str, &[&str]); 2] = [("proto", "proto", &[]), ("app", "app", &[])];
+    let a = (
+        "app/src/a.rs",
+        "use crate::pb::types::Req;\nfn go(r: Req) { r.check(); }\n",
+    );
+    let inline = "pub mod types { pub struct Req; impl Req { pub fn check(&self) {} } }";
+    for (decl, binds) in [
+        (String::new(), true),
+        (format!("pub mod proto {{ {inline} }}\n"), false),
+        ("#[path = \"gen.rs\"]\npub mod proto;\n".to_string(), false),
+    ] {
+        let lib = format!("{decl}pub use proto as pb;\npub mod a;\n");
+        let got = run_crates(&[types, proto, ("app/src/lib.rs", &lib), a], &pkgs);
+        assert_eq!(
+            has_edge(&got, "go()", "calls", "Req.check()"),
+            binds,
+            "{decl}"
+        );
+    }
+}
+
+// D-413 (#751): one name for two packages (`[target.*]` tables) names neither.
+#[test]
+fn test_rust_dependency_name_of_two_packages_makes_no_edge() {
+    let db = "pub struct Pg;\nimpl Pg { pub fn flush(&self) {} }\n";
+    let srcs = [
+        ("sys/src/lib.rs", "pub mod db;\n"),
+        ("sys/src/db.rs", db),
+        (
+            "app/src/lib.rs",
+            "use sys::db::Pg;\nfn go(p: Pg) { p.flush(); }\n",
+        ),
+    ];
+    let pkgs: [(&str, &str, &[&str]); 2] = [("sys", "sys", &[]), ("app", "app", &[])];
+    let got = run_crates(&srcs, &pkgs);
+    assert!(has_edge(&got, "go()", "calls", "Pg.flush()"));
+    let got = run_crates_with(&srcs, &pkgs, &[".R\tsys\t\tapp/Cargo.toml"]);
+    assert!(!has_edge(&got, "go()", "calls", "Pg.flush()"));
+}
+
 // D-413 (#751): the modules of a root below `src/` sit beside it, so `src/` is not read for them.
 #[test]
 fn test_rust_lib_path_below_src_does_not_read_the_module_beside_main() {
