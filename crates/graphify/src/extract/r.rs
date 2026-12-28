@@ -16,9 +16,20 @@ use super::extract::{Def, Imp, Result};
 use super::idsalt::FileIds;
 use crate::idutil::make_id;
 use crate::langfamily;
-use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation};
+use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation, Text};
 
 const CLASS_CONSTRUCTORS: [&str; 3] = ["R6Class", "setRefClass", "ggproto"];
+
+/// Calls that declare or import; the last arm of `R::declaration` is `setGeneric`.
+const DECLARATIONS: [&str; 7] = [
+    "library",
+    "require",
+    "source",
+    "setClass",
+    "setRefClass",
+    "setMethod",
+    "setGeneric",
+];
 
 /// Calls that no sourced file is asked for.
 const NON_PROJECT_CALLS: [&str; 13] = [
@@ -36,6 +47,10 @@ const NON_PROJECT_CALLS: [&str; 13] = [
     "setRefClass",
     "source",
 ];
+
+/// The scopes inside each other that are read: an id holds the names of all of them. Upstream
+/// reads nothing of a file with some hundreds (Python's recursion limit).
+const MAX_SCOPES: usize = 100;
 
 /// In one read: `Node::child(i)` reads the siblings before it again.
 fn named<'t>(n: Node<'t>) -> Vec<Node<'t>> {
@@ -72,14 +87,18 @@ fn args_of(call: Node<'_>) -> Vec<Node<'_>> {
     out
 }
 
-/// The function a `call` node names, without a `pkg::` qualifier.
+/// The function a `call` node names, without a `pkg::` qualifier; empty when it is no name. As
+/// upstream, `pkg:::f` is not `f`.
 fn callee<'s>(call: Node<'_>, src: &'s [u8]) -> Cow<'s, str> {
-    let f = call.child_by_field_name("function");
-    let name = f.map_or(Cow::Borrowed(""), |f| text(f, src));
-    match name.rsplit_once("::") {
-        Some((_, last)) => Cow::Owned(trim_space(last).to_string()),
-        None => name,
-    }
+    let f = call.child_by_field_name("function").and_then(|f| {
+        let of = |field| f.child_by_field_name(field);
+        match f.kind() {
+            "identifier" => Some(f),
+            "namespace_operator" if text(of("operator")?, src) == "::" => of("rhs"),
+            _ => None,
+        }
+    });
+    f.map_or(Cow::Borrowed(""), |f| text(f, src))
 }
 
 /// `name <- value`, `value -> name` and their kin: the name's node and the value.
@@ -97,19 +116,31 @@ fn binding<'t>(n: Node<'t>, src: &[u8]) -> Option<(Node<'t>, Node<'t>)> {
     (name.kind() == "identifier").then_some((name, value))
 }
 
-/// A statement still to read, with the scope that declares what it binds.
+/// How a node is read.
+#[derive(Clone, Copy, PartialEq)]
+enum Read {
+    /// A statement, at the top level or in a function.
+    Top,
+    Nested,
+    /// The `inherit` or `contains` argument of a class.
+    Superclass,
+    /// `name = function` in a list of methods.
+    Method,
+}
+
+/// A node still to read, with the scope that declares what it binds.
 struct Todo<'t> {
     node: Node<'t>,
     owner: String,
-    top: bool,
+    read: Read,
 }
 
 /// Puts the children of `node` on the stack, the first on top.
-fn push<'t>(todo: &mut Vec<Todo<'t>>, node: Node<'t>, owner: &str, top: bool) {
+fn push<'t>(todo: &mut Vec<Todo<'t>>, node: Node<'t>, owner: &str, read: Read) {
     todo.extend(named(node).into_iter().rev().map(|node| Todo {
         node,
         owner: owner.to_string(),
-        top,
+        read,
     }));
 }
 
@@ -120,6 +151,8 @@ struct R<'t, 's> {
     /// Scope id and name -> the function of that name.
     defs: HashMap<(String, String), String>,
     parents: HashMap<String, String>,
+    /// The nodes that a call can bind to: not a variable.
+    callable: HashSet<String>,
     classes: HashMap<String, String>,
     bodies: Vec<(String, Node<'t>)>,
 }
@@ -153,7 +186,15 @@ impl<'t> R<'t, '_> {
         }
     }
 
-    fn def(&mut self, id: &str, name: &str) {
+    /// The node of a function or a class. When a variable has the id, it stays a variable.
+    fn callable(&mut self, id: &str, name: &str, label: &str, loc: Loc) {
+        if !self.b.seen.contains(id) {
+            self.callable.insert(id.to_string());
+        }
+        self.b.add_node(id, label, loc);
+        if !self.callable.contains(id) {
+            return;
+        }
         self.b.res.defs.push(Def {
             id: id.into(),
             name: name.into(),
@@ -185,73 +226,75 @@ impl<'t> R<'t, '_> {
         owner: &str,
         relation: Relation,
     ) {
+        if self.scopes(owner).nth(MAX_SCOPES).is_some() {
+            return;
+        }
         let id = self.id_in(owner, name);
-        self.b.add_node(&id, &format!("{name}()"), line(at));
+        self.callable(&id, name, &format!("{name}()"), line(at));
         self.edge(owner, &id, relation, line(at));
-        self.def(&id, name);
         self.defs
             .insert((owner.to_string(), name.to_string()), id.clone());
-        self.parents.entry(id.clone()).or_insert(owner.to_string());
+        self.parents.insert(id.clone(), owner.to_string());
         if let Some(body) = body {
-            push(todo, body, &id, false);
+            push(todo, body, &id, Read::Nested);
             self.bodies.push((id, body));
         }
     }
 
     fn class(&mut self, name: &str, at: Node<'_>, owner: &str) -> String {
         let id = self.b.id(&["class", name]);
-        self.b.add_node(&id, name, line(at));
+        self.callable(&id, name, name, line(at));
         self.edge(owner, &id, Relation::CONTAINS, line(at));
-        self.def(&id, name);
-        self.parents.entry(id.clone()).or_insert(owner.to_string());
+        self.parents.insert(id.clone(), owner.to_string());
         self.classes.insert(name.to_string(), id.clone());
         id
     }
 
-    /// The superclass and the listed methods of a class constructor call.
-    fn members(&mut self, todo: &mut Vec<Todo<'t>>, class: &str, call: Node<'t>) {
+    /// Puts the superclass and the listed methods of a class constructor call on the stack.
+    fn members(&self, todo: &mut Vec<Todo<'t>>, class: &str, call: Node<'t>) {
         let src = self.src;
-        let mut methods = Vec::new();
+        let from = todo.len();
+        let mut add = |node, read| {
+            todo.push(Todo {
+                node,
+                owner: class.to_string(),
+                read,
+            });
+        };
         for argument in args_of(call) {
             let key = argument.child_by_field_name("name");
-            let key = key.map_or(Cow::Borrowed(""), |k| text(k, src));
-            let Some(value) = value_of(argument) else {
-                continue;
-            };
-            // R6Class says `inherit`, setClass and setRefClass say `contains`.
-            if matches!(&*key, "inherit" | "contains") {
-                let base = string_of(argument, src);
-                let base = base.rsplit('$').next().unwrap_or_default();
-                if !base.is_empty() {
-                    let id = self.classes.get(base).cloned().unwrap_or_else(|| {
-                        let id = make_id(&["r", "class", base]);
-                        self.external(&id, base);
-                        id
+            match &*key.map_or(Cow::Borrowed(""), |k| text(k, src)) {
+                // R6Class says `inherit`, setClass and setRefClass say `contains`.
+                "inherit" | "contains" => add(argument, Read::Superclass),
+                "public" | "private" | "active" | "methods" => {
+                    let list = value_of(argument).filter(|v| {
+                        let f = v.child_by_field_name("function");
+                        v.kind() == "call" && f.is_some_and(|f| text(f, src) == "list")
                     });
-                    self.edge(class, &id, Relation::INHERITS, line(value));
+                    for member in list.map_or_else(Vec::new, args_of) {
+                        add(member, Read::Method);
+                    }
                 }
-            }
-            if !matches!(&*key, "public" | "private" | "active" | "methods")
-                || value.kind() != "call"
-                || callee(value, src) != "list"
-            {
-                continue;
-            }
-            for member in args_of(value) {
-                if let (Some(n), Some(f)) = (member.child_by_field_name("name"), value_of(member))
-                    && f.kind() == "function_definition"
-                {
-                    methods.push((n, f));
-                }
+                _ => {}
             }
         }
-        // Each puts its body on top of the stack, so the last goes first.
-        let at = self.bodies.len();
-        for (n, f) in methods.into_iter().rev() {
-            let body = f.child_by_field_name("body");
-            self.function(todo, &text(n, src), f, body, class, Relation::METHOD);
+        todo[from..].reverse();
+    }
+
+    fn superclass(&mut self, argument: Node<'_>, class: &str) {
+        let Some(value) = value_of(argument) else {
+            return;
+        };
+        let base = string_of(argument, self.src);
+        let base = base.rsplit('$').next().unwrap_or_default();
+        if !base.is_empty() {
+            let id = self.classes.get(base).cloned().unwrap_or_else(|| {
+                let id = make_id(&["r", "class", base]);
+                self.external(&id, base);
+                id
+            });
+            self.edge(class, &id, Relation::INHERITS, line(value));
         }
-        self.bodies[at..].reverse();
     }
 
     /// `library`, `require`, `source`, `setClass`, `setRefClass`, `setMethod` and `setGeneric`.
@@ -261,8 +304,12 @@ impl<'t> R<'t, '_> {
         let Some(&first) = args.first() else {
             return false;
         };
+        let what = callee(call, src);
+        if !DECLARATIONS.contains(&&*what) || what == "setMethod" && args.len() < 3 {
+            return false;
+        }
         let name = string_of(first, src);
-        match &*callee(call, src) {
+        match &*what {
             "library" | "require" => {
                 if !name.is_empty() {
                     let id = make_id(&["r", "package", &name]);
@@ -279,6 +326,8 @@ impl<'t> R<'t, '_> {
                         spec: name,
                         loc: line(call),
                         rel: true,
+                        from_import: true,
+                        up: vec![String::new()],
                         ..Imp::default()
                     });
                 }
@@ -292,7 +341,7 @@ impl<'t> R<'t, '_> {
                     self.members(todo, &id, call);
                 }
             }
-            "setMethod" if args.len() >= 3 => {
+            "setMethod" => {
                 let class = string_of(args[1], src);
                 let implementation = value_of(args[args.len() - 1]);
                 if let Some(f) = implementation
@@ -309,12 +358,11 @@ impl<'t> R<'t, '_> {
                     }
                 }
             }
-            "setGeneric" => {
+            _ => {
                 if !name.is_empty() {
                     self.function(todo, &name, call, None, owner, Relation::CONTAINS);
                 }
             }
-            _ => return false,
         }
         true
     }
@@ -322,8 +370,21 @@ impl<'t> R<'t, '_> {
     fn declare(&mut self, root: Node<'t>) {
         let src = self.src;
         let mut todo = Vec::new();
-        push(&mut todo, root, &self.b.file_id, true);
-        while let Some(Todo { node, owner, top }) = todo.pop() {
+        push(&mut todo, root, &self.b.file_id, Read::Top);
+        while let Some(Todo { node, owner, read }) = todo.pop() {
+            if read == Read::Superclass {
+                self.superclass(node, &owner);
+                continue;
+            }
+            if read == Read::Method {
+                if let (Some(n), Some(f)) = (node.child_by_field_name("name"), value_of(node))
+                    && f.kind() == "function_definition"
+                {
+                    let (name, body) = (text(n, src), f.child_by_field_name("body"));
+                    self.function(&mut todo, &name, f, body, &owner, Relation::METHOD);
+                }
+                continue;
+            }
             if let Some((name_node, value)) = binding(node, src) {
                 let name = text(name_node, src);
                 if value.kind() == "function_definition" {
@@ -337,7 +398,7 @@ impl<'t> R<'t, '_> {
                     let class = given.unwrap_or_else(|| name.to_string());
                     let id = self.class(&class, node, &owner);
                     self.members(&mut todo, &id, value);
-                } else if top {
+                } else if read == Read::Top {
                     let id = self.id_in(&owner, &name);
                     self.b.add_node(&id, &name, line(name_node));
                     self.edge(&owner, &id, Relation::CONTAINS, line(name_node));
@@ -360,19 +421,21 @@ impl<'t> R<'t, '_> {
                 }
                 continue;
             }
-            push(&mut todo, node, &owner, top);
+            push(&mut todo, node, &owner, read);
         }
     }
 
+    /// `scope` and those around it. A class that its own method declares again makes a cycle.
+    fn scopes<'a>(&'a self, scope: &'a str) -> impl Iterator<Item = &'a str> {
+        let mut seen = HashSet::new();
+        std::iter::successors(Some(scope), |s| self.parents.get(*s).map(String::as_str))
+            .take_while(move |s| seen.insert(*s))
+    }
+
     fn local(&self, caller: &str, name: &str) -> Option<String> {
-        let mut scope = Some(caller);
-        while let Some(s) = scope {
-            if let Some(id) = self.defs.get(&(s.to_string(), name.to_string())) {
-                return Some(id.clone());
-            }
-            scope = self.parents.get(s).map(String::as_str);
-        }
-        None
+        (self.scopes(caller))
+            .find_map(|s| self.defs.get(&(s.to_string(), name.to_string())))
+            .cloned()
     }
 
     fn call(&mut self, caller: &str, n: Node<'_>) {
@@ -393,6 +456,8 @@ impl<'t> R<'t, '_> {
             // `self$m()` and `private$m()`; `super$m()` is of a class this file may not have.
             "extract_operator" => {
                 if let (Some(on), Some(m)) = (part("lhs"), part("rhs"))
+                    && on.kind() == "identifier"
+                    && m.kind() == "identifier"
                     && matches!(&*text(on, src), "self" | "private")
                     && let Some(to) = self.local(caller, &text(m, src))
                 {
@@ -414,18 +479,62 @@ impl<'t> R<'t, '_> {
     }
 }
 
+/// Whether `im` is a `source()`: an extensionless script (a shebang) can be of any language.
+pub(crate) fn is_source(im: &Imp) -> bool {
+    langfamily::of(&im.file) == "r" || im.from_import && im.up == [""]
+}
+
+/// `src` for the grammar, whose scanner reads each `r"(` without its `)"` to the end of the file.
+/// There a `v` stands for the `r`: it too is an identifier, or an escape in a string, so the tree
+/// is the same.
+fn without_open_raw_strings(src: &[u8]) -> Cow<'_, [u8]> {
+    let hyphens = |at: usize| src[at..].iter().take_while(|&&c| c == b'-').count();
+    let quote = |at: usize| src.get(at).copied().filter(|c| matches!(c, b'"' | b'\''));
+    // The closing bracket, the hyphens and the quote of a raw string -> the last place they are at.
+    let mut last = HashMap::new();
+    for (i, &c) in src.iter().enumerate() {
+        if matches!(c, b')' | b']' | b'}') {
+            let n = hyphens(i + 1);
+            if let Some(q) = quote(i + 1 + n) {
+                last.insert((c, n, q), i);
+            }
+        }
+    }
+    let mut out = Cow::Borrowed(src);
+    for (i, &c) in src.iter().enumerate() {
+        let Some(q) = quote(i + 1).filter(|_| matches!(c, b'r' | b'R')) else {
+            continue;
+        };
+        let n = hyphens(i + 2);
+        let close = match src.get(i + 2 + n) {
+            Some(b'(') => b')',
+            Some(b'[') => b']',
+            Some(b'{') => b'}',
+            _ => continue,
+        };
+        // The `r` of the keyword `for` starts no raw string.
+        if last.get(&(close, n, q)).is_none_or(|&end| end < i) && !src[..i].ends_with(b"fo") {
+            out.to_mut()[i] = if c == b'r' { b'v' } else { b'V' };
+        }
+    }
+    out
+}
+
 /// `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_r(rel: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, arborist_grammars::r::language(), |root| {
+    let text = without_open_raw_strings(src);
+    parse_root(&text, arborist_grammars::r::language(), |root| {
         let mut r = R {
             b: Builder::new(rel),
             src,
             edges: HashSet::new(),
+            callable: HashSet::new(),
             defs: HashMap::new(),
             parents: HashMap::new(),
             classes: HashMap::new(),
             bodies: Vec::new(),
         };
+        r.b.res.r_lang = true;
         r.declare(root);
         for (caller, body) in std::mem::take(&mut r.bodies) {
             walk(Some(body), |n| {
@@ -440,8 +549,8 @@ pub(crate) fn extract_r(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// The passes over the whole corpus: [`sourced_calls`], and a superclass no class of its file has
-/// ends on the one R class of that name (upstream's stub rewiring).
+/// The passes over the whole corpus: [`sourced_calls`], and a superclass that its file does not declare
+/// ends on the one R class or variable of that name (upstream's stub rewiring).
 pub(crate) fn bind(
     results: &[Cow<'_, Result>],
     nodes: &mut [Vec<GraphNode>],
@@ -449,39 +558,47 @@ pub(crate) fn bind(
 ) {
     let r_files: Vec<&Result> = (results.iter())
         .map(|r| &**r)
-        .filter(|r| langfamily::of(&r.file) == "r")
+        .filter(|r| r.r_lang)
         .collect();
     if r_files.is_empty() {
         return;
     }
     let calls = sourced_calls(results, &r_files, edges);
-    // Stub id -> the class of its name; `None` when two files have one.
-    let mut classes: HashMap<String, Option<&str>> = HashMap::new();
+    // Name -> its class, and its variable (`Base <- setClass("Base")` makes one alone); `None`
+    // when two files have one.
+    let mut named: [HashMap<&str, Option<&str>>; 2] = Default::default();
     for r in &r_files {
-        let labels: HashSet<(&str, &str)> = (r.nodes.iter())
-            .map(|n| (n.id.as_str(), n.label.as_str()))
-            .collect();
-        for d in r
-            .defs
-            .iter()
-            .filter(|d| labels.contains(&(&*d.id, &*d.name)))
-        {
-            (classes.entry(make_id(&["r", "class", &d.name])))
-                .and_modify(|c| *c = c.filter(|&c| c == &*d.id))
-                .or_insert(Some(&d.id));
+        let defs: HashSet<&str> = r.defs.iter().map(|d| &*d.id).collect();
+        for n in r.nodes.iter().skip(1) {
+            if n.source_file.is_empty() || n.label.ends_with("()") {
+                continue;
+            }
+            let variable = !defs.contains(n.id.as_str());
+            (named[usize::from(variable)].entry(&n.label))
+                .and_modify(|c| *c = None)
+                .or_insert(Some(&n.id));
         }
     }
-    let mut bound = HashSet::new();
+    let [classes, variables] = named;
+    // By the label, as upstream: the ids of `base` and `Base` are the same.
+    let mut bound: HashMap<Text, Text> = HashMap::new();
+    for n in nodes.iter().flatten().filter(|n| n.source_file.is_empty()) {
+        let name = n.label.as_str();
+        if let Some(&Some(class)) = classes.get(name).or_else(|| variables.get(name))
+            && *n.id == *make_id(&["r", "class", &n.label])
+        {
+            bound.insert(n.id, class.into());
+        }
+    }
     for e in edges.iter_mut().flatten() {
         if e.relation == Relation::INHERITS
-            && let Some(&Some(class)) = classes.get(e.target.as_str())
+            && let Some(&class) = bound.get(&e.target)
         {
-            bound.insert(e.target.to_string());
-            e.target = class.into();
+            e.target = class;
         }
     }
     for part in nodes {
-        part.retain(|n| !n.source_file.is_empty() || !bound.contains(n.id.as_str()));
+        part.retain(|n| !n.source_file.is_empty() || !bound.contains_key(&n.id));
     }
     edges.push(calls);
 }

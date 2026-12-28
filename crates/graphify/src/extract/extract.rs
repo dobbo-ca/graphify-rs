@@ -540,6 +540,8 @@ pub struct Result {
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
     /// the target of a C-family reference.
     pub plain_c: bool,
+    /// An R file, also one that only its shebang tells.
+    pub r_lang: bool,
     /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
     /// `const`, a C++ namespace or file-scope variable, a Ruby constant or `attr_*`): no C-family
     /// reference binds to them.
@@ -623,6 +625,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     over_budget => "OverBudget" omitempty,
     error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
+    r_lang => "RLang" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
     rs_mods => "RsMods" omitempty,

@@ -7016,7 +7016,7 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut csm = CsMemo::default();
         let mut go_seen: HashMap<String, String> = HashMap::default();
         // R binds its calls through `source` alone: [`super::r::sourced_calls`].
-        for r in results.iter().filter(|r| langfamily::of(&r.file) != "r") {
+        for r in results.iter().filter(|r| !r.r_lang) {
             let rf = file_of(&r.file);
             let java = has_ext(&r.file, ".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
@@ -12119,7 +12119,7 @@ pub(crate) fn import_targets(
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
         // R `source()`: the path from the file's directory.
-        _ if langfamily::of(from) == "r" => {
+        _ if super::r::is_source(im) => {
             let file = path::join(&[&path::dir(from), &im.spec]);
             if !im.spec.starts_with('/') && corpus.contains(&file) {
                 add(&mut out, file);
