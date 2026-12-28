@@ -989,7 +989,12 @@ pub(crate) fn write_outputs(
     } else {
         let (pending, results) = (pending.clone(), Arc::clone(&results));
         Some(thread::spawn(move || {
-            cache::save_results(Path::new(&pending), &cache_stamp(), &new_cache, &results)
+            let saved =
+                cache::save_results(Path::new(&pending), &cache_stamp(), &new_cache, &results);
+            // Where this outlasts resolve, the results are freed here, after the trim below.
+            drop(results);
+            trim_heap();
+            saved
         }))
     });
     let (mut nodes, mut edges) = extract::resolve_parts(&results, files, workers);

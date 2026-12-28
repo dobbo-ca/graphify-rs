@@ -253,6 +253,14 @@ pub(crate) fn bind_csharp(
             }
         }
     }
+    // No edge of a Razor file: nothing to retarget.
+    if !edges
+        .iter()
+        .flatten()
+        .any(|e| razor(e.source_file.as_str()))
+    {
+        return;
+    }
     let by_id: HashMap<&str, &Node> = nodes.iter().flatten().map(|n| (n.id.as_str(), n)).collect();
     let mut usings: HashMap<&str, Vec<&str>> = HashMap::default();
     for e in edges.iter().flatten() {
@@ -404,6 +412,8 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     if named.is_empty() {
         return;
     }
+    // Only the names of the stubs are looked up.
+    let names: HashSet<String> = named.iter().map(|&id| alnum(stubs[id])).collect();
     let mut real: HashMap<String, Vec<&Node>> = HashMap::default();
     for n in nodes.iter().flatten() {
         let l = n.label.as_str();
@@ -414,7 +424,10 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
             && !l.starts_with('.')
             && !l.contains('.')
         {
-            real.entry(alnum(l)).or_default().push(n);
+            let k = alnum(l);
+            if names.contains(&k) {
+                real.entry(k).or_default().push(n);
+            }
         }
     }
     let remap: HashMap<String, (String, String)> = named
@@ -443,16 +456,12 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
             e.target = to.into();
         }
     }
-    let used: HashSet<&str> = edges
-        .iter()
-        .flatten()
-        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
-        .collect();
-    let gone: HashSet<String> = remap
-        .keys()
-        .filter(|id| !used.contains(id.as_str()))
-        .cloned()
-        .collect();
+    // What no edge names any more.
+    let mut gone: HashSet<&str> = remap.keys().map(String::as_str).collect();
+    for e in edges.iter().flatten() {
+        gone.remove(e.source.as_str());
+        gone.remove(e.target.as_str());
+    }
     for p in nodes.iter_mut() {
         p.retain(|n| !(n.source_file.is_empty() && gone.contains(n.id.as_str())));
     }

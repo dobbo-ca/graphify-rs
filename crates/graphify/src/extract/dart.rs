@@ -1147,8 +1147,8 @@ pub(crate) fn bind_files(
         .iter()
         .flatten()
         .filter(|e| {
-            e.relation == rel_of("includes")
-                && is_dart(e.source_file.as_str())
+            is_dart(e.source_file.as_str())
+                && e.relation == rel_of("includes")
                 && !files.contains(e.source.as_str())
         })
         .map(|e| {

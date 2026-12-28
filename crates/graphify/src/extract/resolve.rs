@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use gostd::path;
 use gostd::regexp::Regexp;
@@ -569,7 +570,7 @@ impl TypeRefs {
 }
 
 /// `items` in at most `workers` runs of about the same total `weight`, in order.
-fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T]> {
+pub(super) fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T]> {
     let per_run = items.iter().map(&weight).sum::<usize>() / workers.max(1) + 1;
     let mut runs = Vec::new();
     let (mut lo, mut n) = (0, 0);
@@ -584,28 +585,54 @@ fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T
 }
 
 /// `f` of each run on a thread of its own, the answers in the order of the runs.
-fn side_by_side<T: Sync, R: Send>(runs: &[&[T]], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+pub(super) fn side_by_side<T: Sync, R: Send>(
+    runs: &[&[T]],
+    f: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
     let f = &f;
     std::thread::scope(|s| {
-        let handles: Vec<_> = runs
-            .iter()
-            .map(|&run| {
-                std::thread::Builder::new()
-                    .stack_size(crate::STACK_BYTES)
-                    .spawn_scoped(s, move || f(run))
-                    .expect("spawn a resolve thread")
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
+        let handles: Vec<_> = runs.iter().map(|&run| spawn(s, move || f(run))).collect();
+        handles.into_iter().map(joined).collect()
     })
+}
+
+/// `f` on a resolve thread.
+pub(super) fn spawn<'scope, T: Send + 'scope>(
+    s: &'scope Scope<'scope, '_>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .stack_size(crate::STACK_BYTES)
+        .spawn_scoped(s, f)
+        .expect("spawn a resolve thread")
+}
+
+/// The answer of a resolve thread; its panic goes on here.
+pub(super) fn joined<T>(h: ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// owner, name -> the ids of the method defs.
+fn def_methods(results: &[Cow<'_, Result>], owner: &HashMap<Text, Text>) -> NamesIn {
+    let mut methods = NamesIn::default();
+    for r in results {
+        for d in &r.defs {
+            let o = text(owner, &d.id);
+            if o.is_empty() {
+                continue;
+            }
+            let ms = (methods.entry(o.into()).or_default().entry(d.name)).or_default();
+            if !contains(ms, &d.id) {
+                ms.push(d.id);
+            }
+        }
+    }
+    methods
 }
 
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
-    results: Vec<Cow<'_, Result>>,
+    mut results: Vec<Cow<'_, Result>>,
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
@@ -621,15 +648,34 @@ fn resolve_all(
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(&results);
     let jlater = java_later(&jovl);
+    // These two only remove defs, which no pass above reads: no new start.
     if let Some(fixed) = java_without_later(&results, &jlater) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+        results = fixed;
     }
-    if let Some(fixed) = php_without_stubs(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+    while let Some(fixed) = php_without_stubs(&results) {
+        results = fixed;
     }
     let results = &results[..];
+    std::thread::scope(|s| resolve_scoped(s, results, files, workers, jovl, jlater))
+}
+
+/// [`resolve_all`] once no pass rewrites `results`; `s` is for the threads it does not wait for
+/// at once.
+fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
+    s: &'scope Scope<'scope, 'env>,
+    results: &'env [Cow<'a, Result>],
+    files: &'env [String],
+    workers: usize,
+    jovl: Overloads,
+    jlater: HashSet<String>,
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    // These read `results` alone: beside the indexes below.
+    let cpp = spawn(s, || CppTypes::new(results));
+    let owned = spawn(s, || {
+        let owner = def_owners(results);
+        let methods = def_methods(results, &owner);
+        (owner, methods)
+    });
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
@@ -649,20 +695,7 @@ fn resolve_all(
     let fids = FileIds::new(results);
 
     let mut quals = def_qualifiers(results);
-    let owner = def_owners(results);
-    let mut methods = NamesIn::default(); // owner, name -> method ids
-    for r in results {
-        for d in &r.defs {
-            let o = text(&owner, &d.id);
-            if o.is_empty() {
-                continue;
-            }
-            let ms = (methods.entry(o.into()).or_default().entry(d.name)).or_default();
-            if !contains(ms, &d.id) {
-                ms.push(d.id);
-            }
-        }
-    }
+    let (owner, mut methods) = joined(owned);
 
     // The methods of an interface have a node and a `contains` edge but no def, so no call binds
     // to them by name; a receiver of a known type finds them here.
@@ -1238,26 +1271,30 @@ fn resolve_all(
         }
     }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    let (imp_nodes, imp_edges) = import_edges(
-        results,
-        &targets,
-        &jvm_hit,
-        &rs_root_names,
-        &corpus,
-        &cs_decls,
-    );
+    // Markdown reads nothing the import edges write: beside them.
+    let (md_edges, (imp_nodes, imp_edges)) = std::thread::scope(|s| {
+        let md = spawn(s, || {
+            resolve_markdown(
+                results,
+                files,
+                &corpus,
+                &quals,
+                [&global, &inner],
+                &value,
+                &owner,
+            )
+        });
+        let i = import_edges(
+            results,
+            &targets,
+            &jvm_hit,
+            &rs_root_names,
+            &corpus,
+            &cs_decls,
+        );
+        (joined(md), i)
+    });
     drop(targets);
-
-    let md_edges = resolve_markdown(
-        results,
-        files,
-        &corpus,
-        &quals,
-        [&global, &inner],
-        &value,
-        &owner,
-    );
-
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
     let mut in_body: HashSet<Key2> = HashSet::default();
@@ -1386,8 +1423,7 @@ fn resolve_all(
 
     // Inheritance: a declared supertype name binds the way a call does.
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
-    let js_alias = jm.aliases();
-    let ws_names = jm.workspace_names(&js_alias);
+    let (js_alias, ws_names) = jm.names(workers);
     // Every node id, true for a function; made for the first reference.
     let node_fn: OnceLock<HashMap<&str, bool>> = OnceLock::new();
     let node = |id: &str| -> Option<bool> {
@@ -1423,7 +1459,7 @@ fn resolve_all(
             (r.file.as_str(), ids)
         })
         .collect();
-    let mut cpp = CppTypes::new(results);
+    let mut cpp = joined(cpp);
     cpp.index_ns_fns(global.iter().flat_map(|(name, ids)| {
         ids.iter().map(|id| {
             (
@@ -2546,6 +2582,7 @@ fn resolve_all(
     // A tie (several ids for one name) gets no label: it binds nothing, as in upstream.
     let labels: HashMap<&str, &str> = results
         .iter()
+        .filter(|_| !php_traits.is_empty())
         .flat_map(|r| &r.nodes)
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
@@ -3112,6 +3149,7 @@ fn resolve_all(
         .iter()
         .flatten()
         .chain(&out_nodes)
+        .filter(|_| !tf_dirs.is_empty())
         .map(|n| n.id)
         .collect();
     let mut anchors: HashMap<&str, String> = HashMap::default();
@@ -3219,29 +3257,38 @@ fn resolve_all(
         edges = vec![out.edges];
     }
 
-    let chains = resolve_java_chains(
-        results,
-        &owner,
-        &id_file,
-        &methods,
-        &supers,
-        &edged_super,
-        &edges,
-    );
-    edges.push(chains);
-
-    // C# interface dispatch: join a single-implementer interface's method to the implementing
-    // method so directed walks do not stop at the interface.
-    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
-    // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
-    dispatch.extend(resolve_jvm_dispatch(
-        &nodes, &edges, &jlater, &nested, &kt_sigs,
-    ));
-    // D-204: and Swift protocols (`swift_dispatch.py`).
-    dispatch.extend(resolve_swift_dispatch(&nodes, &edges));
-    // D-136: Go interfaces are implemented implicitly, by method set.
-    dispatch.extend(resolve_go_dispatch(results, &nodes));
+    // The passes only read the graph, and the chains add calls alone, which no dispatch reads:
+    // side by side.
+    let (chains, mut dispatch) = std::thread::scope(|s| {
+        let chains = spawn(s, || {
+            resolve_java_chains(
+                results,
+                &owner,
+                &id_file,
+                &methods,
+                &supers,
+                &edged_super,
+                &edges,
+            )
+        });
+        // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
+        let jvm = spawn(s, || {
+            resolve_jvm_dispatch(&nodes, &edges, &jlater, &nested, &kt_sigs)
+        });
+        // D-204: and Swift protocols (`swift_dispatch.py`).
+        let swift = spawn(s, || resolve_swift_dispatch(&nodes, &edges));
+        // D-136: Go interfaces are implemented implicitly, by method set.
+        let go = spawn(s, || resolve_go_dispatch(results, &nodes));
+        // C# interface dispatch: join a single-implementer interface's method to the
+        // implementing method so directed walks do not stop at the interface.
+        let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
+        dispatch.extend(joined(jvm));
+        dispatch.extend(joined(swift));
+        dispatch.extend(joined(go));
+        (joined(chains), dispatch)
+    });
+    edges.push(chains);
     // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
     dispatch.extend(super::cobol::copybook_performs(results, &edges));
     edges.push(dispatch);
@@ -3283,11 +3330,15 @@ fn resolve_all(
 /// graph holds one `references` edge per pair, and this one comes first, so it takes the
 /// confidence of a signature reference it replaces.
 fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
+    let rust = |e: &Edge| has_ext(e.source_file.as_str(), ".rs");
+    let call = |e: &Edge| e.relation == Relation::CALLS && rust(e);
+    if !edges.iter().flatten().any(call) {
+        return;
+    }
     let values: HashSet<&str> = (nodes.iter().flatten())
         .filter(|n| !n.label.ends_with(')'))
         .map(|n| n.id.as_str())
         .collect();
-    let rust = |e: &Edge| has_ext(e.source_file.as_str(), ".rs");
     let extracted: HashSet<(Text, Text)> = (edges.iter().flatten())
         .filter(|e| {
             e.relation == Relation::REFERENCES && e.confidence == Confidence::EXTRACTED && rust(e)
@@ -3295,7 +3346,7 @@ fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
         .map(|e| (e.source, e.target))
         .collect();
     for e in edges.iter_mut().flatten() {
-        if e.relation == Relation::CALLS && rust(e) && values.contains(e.target.as_str()) {
+        if call(e) && values.contains(e.target.as_str()) {
             e.relation = Relation::REFERENCES;
             e.context = "constructor";
             if extracted.contains(&(e.source, e.target)) {

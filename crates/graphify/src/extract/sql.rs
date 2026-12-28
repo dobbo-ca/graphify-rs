@@ -1668,15 +1668,28 @@ pub(crate) fn bind_stubs(
             ".yaml" | ".yml"
         )
     };
+    // Only the ids and the names of the stubs are looked up: no other node is indexed.
+    let ids: HashSet<&str> = stubs.iter().map(|(_, n)| n.id.as_str()).collect();
+    let names: HashSet<String> = stubs
+        .iter()
+        .map(|(_, n)| to_lower(&key(&n.label)))
+        .collect();
     let mut defined: HashSet<&str> = HashSet::default();
     let mut types: HashMap<String, Vec<&GraphNode>> = HashMap::default();
     let mut folded: HashMap<String, Vec<&GraphNode>> = HashMap::default();
     let mut functions: HashMap<String, Vec<&GraphNode>> = HashMap::default();
     for n in nodes.iter().flatten().filter(|n| !n.source_file.is_empty()) {
-        defined.insert(n.id.as_str());
+        if ids.contains(n.id.as_str()) {
+            defined.insert(n.id.as_str());
+        }
         let (label, file) = (trim_space(&n.label), n.source_file.as_str());
         let k = key(label);
-        if k.is_empty() || n.file_type != "code" || label.starts_with('.') || yaml(file) {
+        if k.is_empty()
+            || n.file_type != "code"
+            || label.starts_with('.')
+            || yaml(file)
+            || !names.contains(&to_lower(&k))
+        {
             continue;
         }
         if label.ends_with(')') {
@@ -1725,18 +1738,14 @@ pub(crate) fn bind_stubs(
             e.target = to.into();
         }
     }
-    let bound: HashSet<&str> = remap.keys().map(|&(_, id)| id).collect();
-    let used: HashSet<&str> = edges
-        .iter()
-        .flatten()
-        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
-        .collect();
+    // The bound stubs that no edge names any more.
+    let mut dead: HashSet<&str> = remap.keys().map(|&(_, id)| id).collect();
+    for e in edges.iter().flatten() {
+        dead.remove(e.source.as_str());
+        dead.remove(e.target.as_str());
+    }
     for part in nodes {
-        part.retain(|n| {
-            !(n.source_file.is_empty()
-                && bound.contains(n.id.as_str())
-                && !used.contains(n.id.as_str()))
-        });
+        part.retain(|n| !(n.source_file.is_empty() && dead.contains(n.id.as_str())));
     }
 }
 

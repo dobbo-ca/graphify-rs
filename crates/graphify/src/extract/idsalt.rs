@@ -4,6 +4,8 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
+use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use gostd::strings::to_lower;
 use gostd::unicode::{is_letter, is_number};
@@ -54,9 +56,24 @@ pub(crate) fn salt_file_collisions<'a>(
     }
     if !late.is_empty() {
         let mut taken: HashSet<(usize, &str)> = HashSet::default();
+        let keys: BTreeSet<&str> = late.keys().copied().collect();
+        // The last file of a stub, and whether no key starts as its ids do.
+        let mut last: (&str, bool) = ("", false);
         for (j, r) in results.iter().enumerate() {
             let nodes = r.nodes.iter().map(|n| Cow::from(n.id.as_str()));
-            let stubs = r.type_refs.iter().filter(|t| t.stub);
+            let stubs = r.type_refs.iter().filter(|t| {
+                // A bare or `std` stub id is not built from its file (`stub_id`).
+                if !t.stub || t.bare || t.qual == "std" || !t.name.is_ascii() {
+                    return t.stub;
+                }
+                if last.0 != t.file {
+                    let p = make_id(&[&t.file]);
+                    let next = keys.range(p.as_str()..).next();
+                    let none = next.is_none_or(|k| !k.starts_with(&p));
+                    last = (&t.file, t.file.is_ascii() && !p.is_empty() && none);
+                }
+                !last.1
+            });
             for id in nodes.chain(stubs.map(|t| stub_id(t).into())) {
                 let Some((&id, files)) = late.get_key_value(id.as_ref()) else {
                     continue;
@@ -74,8 +91,17 @@ pub(crate) fn salt_file_collisions<'a>(
     // `CURLOPT_SSLENGINE.md` and the page `CURLOPT_SSLENGINE_DEFAULT.md`) takes a salted id. A
     // markdown result carries no `file`, so a node's own source file salts it.
     // A `.skill` page too (#791); it is no link target, so `is_markdown` leaves it out.
+    // The nodes of a file are together: the answer for the last one is kept.
+    let last = Cell::new((Text::default(), false));
     let markdown = |n: &&Node| {
-        super::resolve::is_markdown(&n.source_file) || langfamily::has_ext(&n.source_file, ".skill")
+        let (file, yes) = last.get();
+        if file == n.source_file {
+            return yes;
+        }
+        let yes = super::resolve::is_markdown(&n.source_file)
+            || langfamily::has_ext(&n.source_file, ".skill");
+        last.set((n.source_file, yes));
+        yes
     };
     // #810: nor may it take a code file node's id (`x.md` and a script `x`; the heading `py` of
     // `x.md` and `x.py`). The code file keeps it. A symbol that meets a heading moved above.
@@ -95,6 +121,7 @@ pub(crate) fn salt_file_collisions<'a>(
         .collect();
     let symbols: HashSet<&str> = results
         .iter()
+        .filter(|_| !pages.is_empty())
         .flat_map(|r| &r.nodes)
         .filter(|n| n.file_type == "code" && !markdown(n) && pages.contains(n.id.as_str()))
         .map(|n| n.id.as_str())
@@ -298,7 +325,9 @@ impl<'a> FileIds<'a> {
         let salted = results.iter().filter_map(|r| {
             let id: &str = &r.nodes.first()?.id;
             let f = path_of(r);
-            (id == salt_id(&make_id(&[f]), f)).then_some((f, id))
+            // A salted id ends in `_` and 12 hex digits: no hash for one that does not.
+            let salted = id.len() >= 13 && id.as_bytes()[id.len() - 13] == b'_';
+            (salted && id == salt_id(&make_id(&[f]), f)).then_some((f, id))
         });
         FileIds(salted.collect())
     }

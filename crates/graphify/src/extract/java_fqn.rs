@@ -53,8 +53,9 @@ pub(super) fn rewire(
         })
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
+    let extends = rel("extends");
     let supertype =
-        |r: Relation| r == Relation::INHERITS || r == Relation::IMPLEMENTS || r == rel("extends");
+        |r: Relation| r == Relation::INHERITS || r == Relation::IMPLEMENTS || r == extends;
     let repoint = |r: Relation| supertype(r) || r == Relation::IMPORTS || r == Relation::REFERENCES;
     // The simple names that a Java file's reference reaches as a stub.
     let named: HashSet<&str> = edges
@@ -91,15 +92,12 @@ pub(super) fn rewire(
     if made.is_empty() {
         return;
     }
-    let live: HashSet<&str> = edges
-        .iter()
-        .flatten()
-        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
-        .collect();
-    let dead: HashSet<String> = from
-        .into_iter()
-        .filter(|id| !live.contains(id.as_str()))
-        .collect();
+    // What no edge names any more.
+    let mut dead = from;
+    for e in edges.iter().flatten() {
+        dead.remove(e.source.as_str());
+        dead.remove(e.target.as_str());
+    }
     let fresh: Vec<Node> = made
         .iter()
         .map(|(fqn, id)| Node {
