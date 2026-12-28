@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::analyze::{is_concept_node, is_file_node, method_ids};
-use crate::cluster::{cohesion, node_community};
+use crate::cluster::{node_community, scores};
 use crate::extract::is_schema_id;
 use crate::model::{Confidence, Graph, Relation, Text, is_value};
 
@@ -29,6 +29,31 @@ pub fn suggest_questions(
     communities: &BTreeMap<i64, Vec<Text>>,
     names: &BTreeMap<i64, String>,
     top_n: usize,
+) -> Vec<Question> {
+    let isolated = isolated_nodes(g);
+    let cohesion = scores(g, communities);
+    let between = bridge_scores(g, communities);
+    questions_from(g, communities, names, top_n, &isolated, &cohesion, between)
+}
+
+/// What [`suggest_questions`] bridges on: none without an edge or a community to connect.
+pub(crate) fn bridge_scores(g: &Graph, communities: &BTreeMap<i64, Vec<Text>>) -> Vec<f64> {
+    if g.num_edges() == 0 || communities.is_empty() {
+        return Vec::new();
+    }
+    betweenness(g)
+}
+
+/// [`suggest_questions`] from the analyses the report has already made, of the same graph and
+/// communities: [`isolated_nodes`], [`scores`] and [`bridge_scores`].
+pub(crate) fn questions_from(
+    g: &Graph,
+    communities: &BTreeMap<i64, Vec<Text>>,
+    names: &BTreeMap<i64, String>,
+    top_n: usize,
+    isolated: &[&Text],
+    cohesion: &BTreeMap<i64, f64>,
+    between: Vec<f64>,
 ) -> Vec<Question> {
     let ids = g.node_ids();
     let methods = method_ids(g);
@@ -72,10 +97,9 @@ pub fn suggest_questions(
         }
     }
 
-    if g.num_edges() > 0 {
-        let scores = betweenness(g);
+    if !between.is_empty() {
         let mut bridges: Vec<(&Text, f64)> =
-            ids.iter().zip(scores).filter(|(_, s)| *s > 0.0).collect();
+            ids.iter().zip(between).filter(|(_, s)| *s > 0.0).collect();
         bridges.sort_by(|a, b| b.1.total_cmp(&a.1));
         let bridges = bridges
             .into_iter()
@@ -154,7 +178,6 @@ pub fn suggest_questions(
         }
     }
 
-    let isolated = isolated_nodes(g);
     if !isolated.is_empty() {
         let semantic = ids
             .iter()
@@ -184,7 +207,7 @@ pub fn suggest_questions(
     }
 
     for (&cid, nodes) in communities {
-        let score = cohesion(g, nodes);
+        let score = cohesion[&cid];
         if score < 0.15 && nodes.len() >= 5 {
             ask(
                 4,

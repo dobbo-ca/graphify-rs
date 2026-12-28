@@ -3,10 +3,12 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
 use std::path::Path;
+use std::thread::{self, Scope, ScopedJoinHandle};
 
+use crate::STACK_BYTES;
 use crate::analyze::{
-    god_nodes, import_cycles, is_real_node, isolated_nodes, method_ids, suggest_questions,
-    surprising,
+    bridge_scores, god_nodes, import_cycles, is_real_node, isolated_nodes, method_ids,
+    questions_from, surprising,
 };
 use crate::cluster::{label_communities_by_hub, scores};
 use crate::detect::go_lossy;
@@ -37,8 +39,8 @@ pub struct Corpus {
 }
 
 /// Go `Generate` (report.go:20): builds the GRAPH_REPORT.md body. A commit is shortened to 8
-/// bytes; `""` omits the freshness section. Go runs the analyses on goroutines; they only read
-/// the graph, so here they run in turn.
+/// bytes; `""` omits the freshness section. The analyses only read the graph, so the slow ones
+/// run side by side, as Go's goroutines.
 pub fn generate(
     g: &Graph,
     c: &BTreeMap<i64, Vec<Text>>,
@@ -59,28 +61,42 @@ pub fn generate_excluding(
     corpus: &Corpus,
     exclude_hubs: i64,
 ) -> String {
-    let scores = scores(g, c);
-    let gods = god_nodes(g, 10, exclude_hubs);
-    let surprises = surprising(g, c, 5);
-    // Real labels per community, read three times below.
-    let methods = method_ids(g);
-    let labels: BTreeMap<i64, Vec<String>> = c
-        .iter()
-        .map(|(cid, nodes)| (*cid, real_labels(g, nodes, &methods)))
-        .collect();
+    let (scores, gods, surprises, labels, names, isolated, cycles, between) = thread::scope(|s| {
+        let scores = spawn(s, || scores(g, c));
+        let gods = spawn(s, || god_nodes(g, 10, exclude_hubs));
+        let surprises = spawn(s, || surprising(g, c, 5));
+        // Real labels per community, read three times below.
+        let labels = spawn(s, || {
+            let methods = method_ids(g);
+            c.iter()
+                .map(|(cid, nodes)| (*cid, real_labels(g, nodes, &methods)))
+                .collect::<BTreeMap<i64, Vec<String>>>()
+        });
+        let names = spawn(s, || label_communities_by_hub(g, c));
+        let isolated = spawn(s, || isolated_nodes(g));
+        let cycles = spawn(s, || import_cycles(g, 5, 20));
+        let between = bridge_scores(g, c);
+        (
+            joined(scores),
+            joined(gods),
+            joined(surprises),
+            joined(labels),
+            joined(names),
+            joined(isolated),
+            joined(cycles),
+            between,
+        )
+    });
     let thin = labels
         .values()
         .filter(|l| l.len() < MIN_COMMUNITY_SIZE)
         .count();
-    let names = label_communities_by_hub(g, c);
     let confidence = confidence_breakdown(g);
     let ambiguous: Vec<&Edge> = g
         .edges()
         .iter()
         .filter(|e| e.confidence == Confidence::AMBIGUOUS)
         .collect();
-    let isolated = isolated_nodes(g);
-    let cycles = import_cycles(g, 5, 20);
 
     let mut b = String::new();
 
@@ -275,7 +291,7 @@ pub fn generate_excluding(
         }
     }
 
-    let questions = suggest_questions(g, c, &names, 7);
+    let questions = questions_from(g, c, &names, 7, &isolated, &scores, between);
     writeln!(b).unwrap();
     writeln!(b, "## Suggested Questions").unwrap();
     if let [q] = &questions[..]
@@ -308,6 +324,21 @@ pub fn generate_excluding(
         }
     }
     b
+}
+
+/// Starts one analysis of the report on a thread of `s`.
+fn spawn<'s, T: Send + 's>(
+    s: &'s Scope<'s, '_>,
+    f: impl FnOnce() -> T + Send + 's,
+) -> ScopedJoinHandle<'s, T> {
+    thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn_scoped(s, f)
+        .expect("spawn a report thread")
+}
+
+fn joined<T>(h: ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
 /// Upstream `report.py`'s `## Corpus Check`, with the size warning of `detect.py`.
