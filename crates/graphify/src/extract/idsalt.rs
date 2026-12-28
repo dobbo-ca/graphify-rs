@@ -146,9 +146,10 @@ pub(crate) fn salt_file_collisions<'a>(
             }
             // #650: a C-family symbol id is built from the file id, so one name in two of these
             // files is one id too. An id that does not start with the file id is shared on
-            // purpose. Other languages keep one symbol node (D-041): their references recompute
-            // the plain id.
-            if langfamily::of(file(same[0])) != "native" {
+            // purpose. Fortran (`x.f90` and `x.F90`) too. Other languages keep one symbol node
+            // (D-041): their references recompute the plain id.
+            let first = file(same[0]);
+            if langfamily::of(first) != "native" && !super::fortran::is_fortran(first) {
                 continue;
             }
             let prefix = format!("{id}_");

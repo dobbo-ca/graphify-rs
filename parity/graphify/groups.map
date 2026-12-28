@@ -101,3 +101,8 @@
 .ml ocaml
 .mli ocaml
 .r r
+.f fortran
+.f90 fortran
+.f95 fortran
+.f03 fortran
+.f08 fortran

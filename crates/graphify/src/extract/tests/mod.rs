@@ -23,6 +23,7 @@ mod erlang;
 mod error_walk;
 mod external_imports;
 mod extract;
+mod fortran;
 mod gaps;
 mod go_const_var;
 mod go_dispatch;

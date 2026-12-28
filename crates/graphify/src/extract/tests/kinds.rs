@@ -34,6 +34,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("dispatch", include_str!("../dispatch.rs")),
     ("erlang", include_str!("../erlang.rs")),
     ("extract", include_str!("../extract.rs")),
+    ("fortran", include_str!("../fortran.rs")),
     ("golang", include_str!("../golang.rs")),
     ("groovy", include_str!("../groovy.rs")),
     ("idsalt", include_str!("../idsalt.rs")),

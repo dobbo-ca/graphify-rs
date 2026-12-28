@@ -23,6 +23,7 @@ mod elixir;
 mod erlang;
 #[allow(clippy::module_inception)]
 mod extract;
+mod fortran;
 mod golang;
 mod groovy;
 mod idsalt;
