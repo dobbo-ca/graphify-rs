@@ -749,6 +749,22 @@ impl JsNews {
             })
     }
 
+    /// Whether a `function` around `n` lies inside the body that starts at `body_start`: only
+    /// such a node can have a `this` of its own, and this list needs no climb to say so.
+    pub(super) fn function_within(&self, n: Node<'_>, body_start: u32) -> bool {
+        self.around(n)
+            .take_while(|o| o.span.0 > body_start)
+            .any(|o| {
+                matches!(
+                    o.kind,
+                    "function_expression"
+                        | "function"
+                        | "function_declaration"
+                        | "generator_function"
+                )
+            })
+    }
+
     /// #925: the receiver code of a bare call of a variable `name`: [`TS_RETURNED_RECV`] when a
     /// function or block around `call` binds it, [`JS_GIVEN_RECV`] when the file does and it holds
     /// what a module gives; then the specifiers of the modules it can come from.

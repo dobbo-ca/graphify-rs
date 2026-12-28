@@ -2984,7 +2984,8 @@ impl Js {
                         _ => None,
                     });
                     if let Some(f) = field
-                        && !js_this_rebound(c, body.start, src)
+                        && !(self.js_news.function_within(c, body.start)
+                            && js_this_rebound(c, body.start, src))
                         && let Some((cls, st)) = self.ts_class_of.get(caller_id)
                     {
                         match self
