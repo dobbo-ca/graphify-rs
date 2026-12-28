@@ -6186,7 +6186,7 @@ struct Binder<'a, 'j> {
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
     jl_base: &'a HashSet<&'a str>,
-    cpp: &'a CppTypes,
+    cpp: &'a CppTypes<'a>,
     js_alias: &'a HashMap<Key2, String>,
     ws_names: &'a WsNames,
     new_ids: &'a HashMap<Text, Vec<Text>>,
@@ -8331,7 +8331,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         let spec = if fam == "native" && c.recv.ends_with('>') {
                             self.cpp.spec(&c.recv)
                         } else {
-                            String::new()
+                            "".into()
                         };
                         let q = match super::cpp::cpp_split_qual(&spec).1 {
                             q if q.contains('<') => q,
