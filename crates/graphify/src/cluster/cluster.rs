@@ -2,6 +2,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
 
 use gostd::strings::trim_space;
 
@@ -59,24 +61,11 @@ pub fn cluster_with(g: &Graph, knobs: Knobs) -> BTreeMap<i64, Vec<Text>> {
     if frac > max_size {
         max_size = frac;
     }
-    let mut last = Vec::new();
-    for nodes in groups {
-        if nodes.len() as i64 > max_size {
-            last.extend(split_oversized(g, &weak, nodes));
-        } else {
-            last.push(nodes);
-        }
-    }
+    let last = split_where(g, &weak, groups, |nodes| nodes.len() as i64 > max_size);
     // Upstream's second pass, once: a hub such as a README can hold unrelated parts together.
-    let mut split = Vec::new();
-    for nodes in last {
-        if nodes.len() >= COHESION_SPLIT_MIN_SIZE && cohesion(g, &nodes) < COHESION_SPLIT_THRESHOLD
-        {
-            split.extend(split_oversized(g, &weak, nodes));
-        } else {
-            split.push(nodes);
-        }
-    }
+    let mut split = split_where(g, &weak, last, |nodes| {
+        nodes.len() >= COHESION_SPLIT_MIN_SIZE && cohesion(g, nodes) < COHESION_SPLIT_THRESHOLD
+    });
     if ids.len() < g.num_nodes() {
         let schemas: Vec<bool> = g.node_ids().iter().map(|id| is_schema_id(id)).collect();
         join_neighbours(g, &mut split, &[&schemas]);
@@ -243,6 +232,34 @@ fn split_oversized(g: &Graph, weak: &HashSet<(u32, u32)>, nodes: Vec<Text>) -> V
         return vec![nodes];
     }
     sub
+}
+
+/// [`split_oversized`] on each group `wanted` picks, the others kept, in group order. The threads
+/// take the next group in turn: each split is a Louvain run with its own seeded generator.
+fn split_where(
+    g: &Graph,
+    weak: &HashSet<(u32, u32)>,
+    groups: Vec<Vec<Text>>,
+    wanted: impl Fn(&[Text]) -> bool + Sync,
+) -> Vec<Vec<Text>> {
+    let workers = thread::available_parallelism().map_or(1, |n| n.get());
+    let mut parts: Vec<Vec<Vec<Text>>> = groups.into_iter().map(|nodes| vec![nodes]).collect();
+    let queue = Mutex::new(parts.iter_mut());
+    thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+                    let Some(part) = next else { break };
+                    if wanted(&part[0]) {
+                        let nodes = std::mem::take(&mut part[0]);
+                        *part = split_oversized(g, weak, nodes);
+                    }
+                }
+            });
+        }
+    });
+    parts.into_iter().flatten().collect()
 }
 
 /// Go `reindexBySize` (cluster.go:89): sorts communities by descending size (lexical tie-break on
