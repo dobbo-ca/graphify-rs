@@ -255,6 +255,9 @@ impl Result {
         if self.plain_c {
             b.extend_from_slice(br#","PlainC":true"#);
         }
+        if self.r_lang {
+            b.extend_from_slice(br#","RLang":true"#);
+        }
         b.push(b'}');
         Ok(())
     }

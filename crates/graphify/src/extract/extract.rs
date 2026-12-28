@@ -540,6 +540,8 @@ pub struct Result {
     /// A `.c` file or a `.h` the C grammar reads: upstream makes no type node for it, so none is
     /// the target of a C-family reference.
     pub plain_c: bool,
+    /// An R file, also one that only its shebang tells.
+    pub r_lang: bool,
     /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
     /// `const`, a C++ namespace or file-scope variable, a Ruby constant or `attr_*`): no C-family
     /// reference binds to them.
@@ -623,6 +625,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     over_budget => "OverBudget" omitempty,
     error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
+    r_lang => "RLang" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
     rs_mods => "RsMods" omitempty,
@@ -808,6 +811,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".ex" | ".exs" => super::elixir::extract_elixir(rel, src),
         ".ml" => super::ocaml::extract_ocaml(rel, src, false),
         ".mli" => super::ocaml::extract_ocaml(rel, src, true),
+        ".r" => super::r::extract_r(rel, src),
         ".ps1" | ".psm1" => super::powershell::extract_powershell(rel, src),
         ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".erl" | ".hrl" | ".escript" => super::erlang::extract_erlang(rel, src),

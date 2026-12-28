@@ -3257,6 +3257,7 @@ fn resolve_all(
     super::sql::bind_stubs(results, &mut nodes, &mut edges);
     super::erlang::bind(results, &mut nodes, &mut edges);
     super::ocaml::bind_stubs(results, &mut nodes, &mut edges);
+    super::r::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);
@@ -3805,6 +3806,8 @@ fn upstream_imports(
         ),
         ".py" => py_external(im, corpus),
         ".ps1" | ".psm1" | ".psd1" => one(Relation::IMPORTS_FROM, &im.spec),
+        // A `source()` of no corpus file: upstream's edge dangles and its build drops it.
+        ".r" => Vec::new(),
         ".rs" => one(Relation::IMPORTS_FROM, &im.spec),
         // An empty `up`: a `require` outside a declarator, which upstream drops.
         _ if plain_js(&im.file) && im.up.is_empty() => js_ref_id(&im.spec)
@@ -7012,7 +7015,8 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::default();
         let mut csm = CsMemo::default();
         let mut go_seen: HashMap<String, String> = HashMap::default();
-        for r in results {
+        // R binds its calls through `source` alone: [`super::r::sourced_calls`].
+        for r in results.iter().filter(|r| !r.r_lang) {
             let rf = file_of(&r.file);
             let java = has_ext(&r.file, ".java");
             let named: OnceCell<HashSet<String>> = OnceCell::new();
@@ -12114,6 +12118,13 @@ pub(crate) fn import_targets(
         ".sh" | ".bash" if im.spec.starts_with('/') => {}
         // D-204: a Swift `import` names a module, never a file.
         ".swift" => {}
+        // R `source()`: the path from the file's directory.
+        _ if super::r::is_source(im) => {
+            let file = path::join(&[&path::dir(from), &im.spec]);
+            if !im.spec.starts_with('/') && corpus.contains(&file) {
+                add(&mut out, file);
+            }
+        }
         // A module name, never a path: `PsFiles` finds its file.
         _ if langfamily::of(from) == "powershell" => {}
         // D-238: a shell `source` (`from_import`) of a bare name (`up` is the name) or of a `$VAR`

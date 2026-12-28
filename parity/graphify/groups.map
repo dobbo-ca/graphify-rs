@@ -100,3 +100,4 @@
 .mm objc
 .ml ocaml
 .mli ocaml
+.r r
