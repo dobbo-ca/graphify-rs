@@ -19,6 +19,7 @@ mod degenerate;
 mod dispatch;
 mod elixir;
 mod enum_members;
+mod erlang;
 mod error_walk;
 mod external_imports;
 mod extract;

@@ -93,3 +93,6 @@
 .sql sql
 .ex elixir
 .exs elixir
+.erl erlang
+.hrl erlang
+.escript erlang

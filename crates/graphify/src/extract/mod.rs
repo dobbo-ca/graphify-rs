@@ -20,6 +20,7 @@ mod css;
 mod dart;
 mod dispatch;
 mod elixir;
+mod erlang;
 #[allow(clippy::module_inception)]
 mod extract;
 mod golang;

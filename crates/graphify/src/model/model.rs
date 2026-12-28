@@ -163,6 +163,7 @@ pub fn context_of(s: &str) -> &'static str {
         "perform_range",
         "property_read",
         "re-export",
+        "remote_call",
         "return_type",
         "script_invocation",
         "submodule_import",
