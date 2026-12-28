@@ -183,7 +183,7 @@ pub struct Surprise {
 /// The suffixes of upstream `CODE_EXTENSIONS` that no extractor here reads: a graph.json that
 /// Python built has such files.
 pub(crate) const UPSTREAM_CODE_EXTS: &[&str] = &[
-    ".asd", ".cl", ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".ets", ".ino", ".lisp", ".lsp", ".sql",
+    ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".ets", ".ino", ".sql",
 ];
 
 /// Upstream `_file_category`.

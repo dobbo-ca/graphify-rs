@@ -21,7 +21,7 @@
 //!   `test_docstring_secret_redacted_from_rationale_label`,
 //!   `test_secret_absent_from_persisted_graph_json`: Go does not redact rationale labels (its
 //!   only `[redacted]` is terraform attribute values, `terraform.go:199`).
-//! - `test_commonlisp_docstring_secret_redacted`: no Common Lisp grammar in Go.
+//! - `test_commonlisp_docstring_secret_redacted`: in `tests/commonlisp.rs`.
 //! - `test_redact_rationale_labels_covers_any_extractor`: no `_redact_rationale_labels` in Go.
 
 use crate::extract::Result;

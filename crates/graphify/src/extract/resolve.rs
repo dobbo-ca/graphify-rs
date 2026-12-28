@@ -3262,6 +3262,7 @@ fn resolve_all(
     super::fortran::bind(results, &mut nodes, &mut edges);
     super::solidity::bind(results, &mut nodes, &mut edges);
     super::vbnet::resolve(results, &mut nodes, &mut edges);
+    super::commonlisp::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);
