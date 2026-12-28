@@ -2,7 +2,8 @@
 //! a Shopify theme's `.css` files, one node per `(file, selector)`. Outside a theme a `.css`
 //! file gives nothing, not even its file node. A scanner, no grammar.
 
-use std::collections::{BTreeSet, HashSet};
+use crate::fasthash::HashSet;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use super::builder::Builder;
@@ -40,7 +41,7 @@ pub(super) fn in_theme(root: &Path, rel: &str) -> bool {
 }
 
 pub(crate) fn theme_state(root: &Path, files: &[String]) -> BTreeSet<(String, String)> {
-    let mut dirs = HashSet::new();
+    let mut dirs = HashSet::default();
     files
         .iter()
         .filter_map(|f| {

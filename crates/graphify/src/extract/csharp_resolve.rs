@@ -8,8 +8,8 @@
 //! range, over `byName` at `csharp_resolve.go:208`, fills a first-wins map whose keys differ per
 //! name). Go's `*csTwin` pointers are indices into [`CsIndex`]'s twin store.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use gostd::path;
@@ -166,25 +166,25 @@ pub(crate) fn new_cs_index<'a>(
     files: &'a [String],
 ) -> CsIndex<'a> {
     let mut x = CsIndex {
-        ns: HashMap::new(),
-        namespaces: HashSet::new(),
-        by_name: HashMap::new(),
-        by_ns: HashMap::new(),
-        by_key: HashMap::new(),
-        mkey: HashMap::new(),
-        fields: HashMap::new(),
-        field_files: HashMap::new(),
-        usings: HashMap::new(),
-        alias: HashMap::new(),
-        aliased: HashSet::new(),
-        alias_in: HashSet::new(),
-        nested: HashSet::new(),
-        nested_id: HashMap::new(),
-        nested_ids: HashSet::new(),
-        nested_method: HashMap::new(),
-        nested_in: HashMap::new(),
-        shadow: HashSet::new(),
-        stubs: HashSet::new(),
+        ns: HashMap::default(),
+        namespaces: HashSet::default(),
+        by_name: HashMap::default(),
+        by_ns: HashMap::default(),
+        by_key: HashMap::default(),
+        mkey: HashMap::default(),
+        fields: HashMap::default(),
+        field_files: HashMap::default(),
+        usings: HashMap::default(),
+        alias: HashMap::default(),
+        aliased: HashSet::default(),
+        alias_in: HashSet::default(),
+        nested: HashSet::default(),
+        nested_id: HashMap::default(),
+        nested_ids: HashSet::default(),
+        nested_method: HashMap::default(),
+        nested_in: HashMap::default(),
+        shadow: HashSet::default(),
+        stubs: HashSet::default(),
         owner,
         local,
         id_file,
@@ -192,40 +192,40 @@ pub(crate) fn new_cs_index<'a>(
         supers,
         open_super,
         on: false,
-        twins: HashMap::new(),
+        twins: HashMap::default(),
         twin_store: Vec::new(),
-        upper: HashMap::new(),
-        mname: HashMap::new(),
-        ext: HashMap::new(),
-        sig: HashMap::new(),
-        hidden: HashMap::new(),
-        values: HashMap::new(),
-        delegates: HashSet::new(),
-        unseen: HashSet::new(),
+        upper: HashMap::default(),
+        mname: HashMap::default(),
+        ext: HashMap::default(),
+        sig: HashMap::default(),
+        hidden: HashMap::default(),
+        values: HashMap::default(),
+        delegates: HashSet::default(),
+        unseen: HashSet::default(),
         unsure,
-        interfaces: HashSet::new(),
-        shared: HashSet::new(),
-        members: HashSet::new(),
-        deep: HashSet::new(),
-        ctors: HashMap::new(),
-        returns: HashMap::new(),
+        interfaces: HashSet::default(),
+        shared: HashSet::default(),
+        members: HashSet::default(),
+        deep: HashSet::default(),
+        ctors: HashMap::default(),
+        returns: HashMap::default(),
         foreign: OnceLock::new(),
         halves,
-        half_methods: HashMap::new(),
-        generic_twins: HashSet::new(),
+        half_methods: HashMap::default(),
+        generic_twins: HashSet::default(),
         projects: super::idsalt::cs_projects(files),
-        places: HashMap::new(),
-        in_project: HashMap::new(),
+        places: HashMap::default(),
+        in_project: HashMap::default(),
         results,
-        test: HashMap::new(),
+        test: HashMap::default(),
     };
     // D-102: (class id, method id, extended type name), resolved once by_ns is built.
     let mut exts: Vec<(String, String, String, usize, usize)> = Vec::new();
     // One upstream node per namespace, arity.
-    let mut decls: HashMap<String, usize> = HashMap::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut decls: HashMap<String, usize> = HashMap::default();
+    let mut seen: HashSet<String> = HashSet::default();
     // #349: namespace and path of a nested type, without arities -> (its id, its path) of each.
-    let mut paths: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+    let mut paths: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
     for r in results {
         let ext = crate::langfamily::lang_ext(&r.file);
         x.on = x.on || ext == ".cs";
@@ -396,7 +396,7 @@ pub(crate) fn new_cs_index<'a>(
             }
         }
         // Nested type id -> how many types are around it; an outer type comes first.
-        let mut depth: HashMap<&str, usize> = HashMap::new();
+        let mut depth: HashMap<&str, usize> = HashMap::default();
         // #493: nested types and their methods, for a path that walks into them.
         for e in &r.cs_nested {
             match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
@@ -549,12 +549,12 @@ impl CsIndex<'_> {
     /// merges in file order; the result is the same one file at a time.
     fn foreign(&self) -> &HashMap<String, usize> {
         self.foreign.get_or_init(|| {
-            let mut foreign: HashMap<String, usize> = HashMap::new();
+            let mut foreign: HashMap<String, usize> = HashMap::default();
             if !self.on {
                 return foreign;
             }
             // ponytail: one thread; fan out over `workers` if this scan shows in profiles.
-            let mut counted: HashSet<&str> = HashSet::new();
+            let mut counted: HashSet<&str> = HashSet::default();
             // A Rust const is not a type; a nested Python or Kotlin class (D-235, D-394) is no
             // rival of a C# one.
             let consts: HashSet<&str> = self
@@ -957,7 +957,7 @@ impl CsIndex<'_> {
     /// D-142: whether `enc` or a base of it in the corpus has a field or property `name` (a value)
     /// or a nested type of that name (which comes before any namespace).
     fn member_named(&self, enc: &str, name: &str, value: bool) -> bool {
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::default();
         let mut q = vec![enc];
         while let Some(id) = q.pop() {
             if !seen.insert(id) {
@@ -1101,7 +1101,7 @@ impl CsIndex<'_> {
                 || contains(list(&self.usings, enc), ns)
         };
         let mut found: Vec<&String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut q = vec![t.to_string()];
         while let Some(id) = q.pop() {
             if !seen.insert(id.clone()) {
@@ -1141,7 +1141,7 @@ impl CsIndex<'_> {
         argc: Option<usize>,
     ) -> String {
         let mut hits: Vec<String> = Vec::new();
-        let mut seen: HashSet<(String, Twin)> = HashSet::new();
+        let mut seen: HashSet<(String, Twin)> = HashSet::default();
         let mut q: Vec<(String, Twin)> = vec![(t.to_string(), d)];
         while let Some((id, mut d)) = q.pop() {
             if d.is_none() {
@@ -1203,7 +1203,7 @@ impl CsIndex<'_> {
         if !self.members.contains(&key) || self.deep.contains(enc) {
             return None;
         }
-        let mut around: HashSet<&str> = HashSet::new();
+        let mut around: HashSet<&str> = HashSet::default();
         while around.len() < 64
             && around.insert(enc)
             && (self.ns.contains_key(enc) || self.nested_ids.contains(enc))
@@ -1211,7 +1211,7 @@ impl CsIndex<'_> {
             let mut hits: Vec<String> = Vec::new();
             let mut unfit: Vec<String> = Vec::new();
             let mut declared = false;
-            let mut seen: HashSet<String> = HashSet::new();
+            let mut seen: HashSet<String> = HashSet::default();
             let mut q = vec![enc.to_string()];
             while let Some(t) = q.pop() {
                 if !seen.insert(t.clone()) {
@@ -1551,7 +1551,7 @@ impl CsIndex<'_> {
     /// Go `ownMethod`: whether the type `enc` or a base of it in `file` declares a method `name`,
     /// as upstream's lexical lookup finds first.
     fn own_method(&self, enc: &str, name: &str, file: &str) -> bool {
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut q: Vec<String> = vec![enc.to_string()];
         let mut i = 0;
         while i < q.len() {

@@ -1,8 +1,9 @@
 //! Port of `markdown.go`: the regexp-based Markdown extractor. Filled by
 //! graphify-rs-ihc.17.
 
+use crate::fasthash::HashSet;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -129,7 +130,7 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     // offset that keeps heading/reference lines file-absolute.
     let offset = s[..s.len() - body.len()].matches('\n').count();
 
-    let mut seen: HashSet<String> = HashSet::from([concept_id.clone()]);
+    let mut seen: HashSet<String> = HashSet::from_iter([concept_id.clone()]);
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut block = Block::default();
     let mut defs_block = Block::default();

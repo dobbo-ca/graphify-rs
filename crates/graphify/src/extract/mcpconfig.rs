@@ -1,7 +1,8 @@
 //! Port of `mcpconfig.go`: MCP server configs. Filled by
 //! graphify-rs-ihc.17.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fasthash::HashSet;
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use gostd::json::{self, DecodeState, Error as JsonError, RawMessage, Unmarshal};
@@ -50,8 +51,8 @@ pub(crate) fn extract_mcp_config(rel: &str, src: &[u8]) -> Result {
         source_location: "L1".into(),
         ..Node::default()
     });
-    let mut seen_node: HashSet<String> = HashSet::from([file_id.clone()]);
-    let mut seen_edge: HashSet<String> = HashSet::new();
+    let mut seen_node: HashSet<String> = HashSet::from_iter([file_id.clone()]);
+    let mut seen_edge: HashSet<String> = HashSet::default();
     let stem = rel;
 
     let mut add_node = |res: &mut Result, id: &str, label: &str| {

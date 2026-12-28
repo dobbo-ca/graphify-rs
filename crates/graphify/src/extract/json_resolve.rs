@@ -1,7 +1,7 @@
 //! #924: the files that JSON configs name by path (upstream `extractors/json_config.py`, #5223).
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use gostd::path;
 
@@ -34,7 +34,7 @@ pub(super) fn config_edges(
     for r in results.iter().filter(|r| !r.json_refs.is_empty()) {
         let file = path_of(r);
         let base = paths_base(file, &facts, corpus);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for fact in &r.json_refs {
             let f: Vec<&str> = fact.split('\t').collect();
             let (from, at, to, relation) = match f[..] {
@@ -90,7 +90,7 @@ fn local_config(from: &str, name: &str, corpus: &Corpus) -> Option<String> {
 /// or when a config extends itself.
 fn paths_base(config: &str, facts: &HashMap<&str, &[String]>, corpus: &Corpus) -> Option<String> {
     // Each config read, and whether all that it extends is read too.
-    let mut seen: HashMap<String, bool> = HashMap::new();
+    let mut seen: HashMap<String, bool> = HashMap::default();
     let mut todo = vec![(Some(config.to_string()), false)];
     while let Some((at, done)) = todo.pop() {
         let at = at?;

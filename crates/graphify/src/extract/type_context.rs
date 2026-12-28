@@ -2,8 +2,8 @@
 //! type name. One pass over each parsed tree notes every name in a typed position; a type
 //! reference then takes the context of its name on its line.
 
+use crate::fasthash::HashMap;
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use arborist::Node;
 
@@ -494,7 +494,7 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
         })
         .collect();
     // The edge of a source and a name takes the last context, as upstream overwrites it.
-    let mut last_of: HashMap<(Text, Text), Text> = HashMap::new();
+    let mut last_of: HashMap<(Text, Text), Text> = HashMap::default();
     for t in refs.iter_mut().filter(|t| t.relation == "references") {
         let last = t.name.rsplit(['.', ':']).next().unwrap_or(&t.name);
         // an extractor's `variable_type` or `type_bound` gives way to the syntax's `generic_arg`
@@ -517,7 +517,7 @@ pub(super) fn apply(refs: &mut [TypeRef], nodes: &[crate::model::Node]) {
     }
     // Last, and only for a reference that still has no context, so no context changes: the name
     // is on a later line than its declaration.
-    let mut fallback: HashMap<(Text, Text), &str> = HashMap::new();
+    let mut fallback: HashMap<(Text, Text), &str> = HashMap::default();
     for t in refs.iter().filter(|t| {
         t.relation == "references"
             && t.context.is_empty()

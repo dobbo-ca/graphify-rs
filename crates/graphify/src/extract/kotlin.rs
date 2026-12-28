@@ -3,8 +3,8 @@
 //! are both `class_declaration` nodes; objects are `object_declaration`. Methods nested in a type
 //! body are scoped under the type.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -153,7 +153,7 @@ impl Builder {
             let ovl = format!("e\t{id}\t{}", kt_type_name(t, src));
             self.res.java_ovl.push(ovl);
         }
-        self.kt_signature(&id, n, &HashSet::new(), src);
+        self.kt_signature(&id, n, &HashSet::default(), src);
         self.kt_calls(n, &id, None, src);
     }
 
@@ -210,7 +210,7 @@ impl Builder {
         // The names of the outermost type hold those nested at any depth.
         let nested = outer.map_or_else(
             || {
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 kt_nested_types(n, src, &mut names);
                 Cow::Owned(names)
             },
@@ -224,7 +224,7 @@ impl Builder {
             props: kt_props(n, src),
             names: outer.and_then(|o| o.names),
             companion: None,
-            generic: list_type_params(n, "type_parameters", &HashSet::new(), src).into_owned(),
+            generic: list_type_params(n, "type_parameters", &HashSet::default(), src).into_owned(),
         };
         let skip = &*scope.skip;
         self.kt_supertypes(&type_id, n, skip, src);
@@ -287,7 +287,7 @@ impl Builder {
                             props: scope.props.clone(),
                             names: scope.names,
                             companion: Some(name),
-                            generic: HashSet::new(),
+                            generic: HashSet::default(),
                         };
                         for k in 0..m.named_child_count() {
                             let Some(cb) = m.named_child(k) else { continue };
@@ -630,10 +630,10 @@ impl Builder {
         let owner = (scope.and_then(|s| s.companion)).filter(|_| fun.kind().starts_with("fun"));
         // Only the functions of a companion are in scope inside it.
         let in_companion = scope.is_some_and(|s| s.companion.is_some());
-        let none = HashSet::new();
+        let none = HashSet::default();
         let outer = scope.map_or(&none, |s| &*s.skip);
         // The trailing lambdas around a call that is still to come, by its bytes.
-        let mut wrapped: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut wrapped: HashMap<(u32, u32), usize> = HashMap::default();
         let skip: Vec<_> = (anon.iter())
             .filter_map(|n| kt_first(*n, "class_body"))
             .map(|b| b.start_byte()..b.end_byte())
@@ -801,7 +801,7 @@ impl Builder {
             inner: true,
             ..Def::default()
         });
-        let none = HashSet::new();
+        let none = HashSet::default();
         let around = outer.map_or(&none, |o| &*o.skip);
         let scope = KtScope {
             outer,
@@ -811,7 +811,7 @@ impl Builder {
             props: kt_props(n, src),
             names: Some(names),
             companion: None,
-            generic: HashSet::new(),
+            generic: HashSet::default(),
         };
         let refs = self.res.type_refs.len();
         self.kt_supertypes(&id, n, &scope.skip, src);
@@ -926,7 +926,7 @@ impl Builder {
         let Some(mods) = kt_first(n, "modifiers") else {
             return;
         };
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let before = self.res.type_refs.len();
         for i in 0..mods.named_child_count() {
             let Some(a) = mods.named_child(i) else {
@@ -1110,7 +1110,7 @@ fn kt_put(m: &mut HashMap<String, String>, d: Node<'_>, t: Option<Node<'_>>, src
 
 /// graphify-rs-0gc.91 (D-105): the declared types of the properties of the type `t`.
 fn kt_props(t: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut kids = Vec::new();
     if let Some(list) =
         kt_first(t, "primary_constructor").and_then(|pc| kt_first(pc, "class_parameters"))

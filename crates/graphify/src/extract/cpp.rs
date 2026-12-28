@@ -4,7 +4,8 @@
 //! their enclosing type, whether defined inline in the class body or out-of-line as
 //! `Type::method`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::fasthash::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -185,13 +186,13 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
     parse_root(src, arborist_grammars::cpp::language(), |root| {
         let mut c = Cpp {
             b: Builder::new(rel),
-            t_params: HashSet::new(),
+            t_params: HashSet::default(),
             late_fields: Vec::new(),
             late_decls: Vec::new(),
-            out_of_line: HashSet::new(),
-            stub_ids: HashSet::new(),
-            spec_ids: HashMap::new(),
-            spec_types: HashSet::new(),
+            out_of_line: HashSet::default(),
+            stub_ids: HashSet::default(),
+            spec_ids: HashMap::default(),
+            spec_types: HashSet::default(),
             late_enums: Vec::new(),
             late_globals: Vec::new(),
             ns: Vec::new(),
@@ -630,7 +631,7 @@ impl Cpp {
     /// whichever came first (`int x;` beside `bool x_var() {...}`): `make_id(stem, ns..., name,
     /// "var")`, then `..., "var", "2"`. The namespaces keep `a::x` and `b::x` apart.
     fn cpp_flush_globals(&mut self) {
-        let mut done: HashSet<Vec<String>> = HashSet::new();
+        let mut done: HashSet<Vec<String>> = HashSet::default();
         for g in std::mem::take(&mut self.late_globals) {
             if !done.insert(g.parts.clone()) {
                 continue;
@@ -1431,7 +1432,7 @@ impl Cpp {
     /// (so `A::Kind::X` and `B::Kind::X` are two nodes) and never takes the id of another node:
     /// `make_id(enum id, name)`, then `..., "variant"`, `..., "variant", "2"`.
     fn cpp_flush_enums(&mut self) {
-        let mut done: HashSet<(String, String)> = HashSet::new();
+        let mut done: HashSet<(String, String)> = HashSet::default();
         for en in std::mem::take(&mut self.late_enums) {
             if !done.insert((en.enum_id.clone(), en.name.clone())) {
                 continue;
@@ -1511,7 +1512,7 @@ impl Cpp {
     /// `~Counter();` normalise to one id: the second is its own node (`...dtor`).
     fn cpp_flush_decls(&mut self) {
         // The id of the node of the declarations, `None` when they must not fold.
-        let mut done: HashMap<(String, String), Option<String>> = HashMap::new();
+        let mut done: HashMap<(String, String), Option<String>> = HashMap::default();
         for d in std::mem::take(&mut self.late_decls) {
             let key = (d.type_id.clone(), d.name.clone());
             if let Some(mid) = done.get(&key) {
@@ -1721,7 +1722,7 @@ impl Cpp {
     /// `struct Dev_ops`): it tries `make_id(stem, class, name)`, then `...field`, `...field_2`.
     /// A (class, name) pair seen twice (a class in both branches of an `#if`) is one node.
     fn cpp_flush_fields(&mut self) {
-        let mut done: HashSet<(String, String)> = HashSet::new();
+        let mut done: HashSet<(String, String)> = HashSet::default();
         for f in std::mem::take(&mut self.late_fields) {
             if !done.insert((f.type_id.clone(), f.name.clone())) {
                 continue;
@@ -2395,7 +2396,7 @@ fn cpp_member_sig(m: Node<'_>, parent: Option<Node<'_>>, src: &[u8]) -> String {
 /// The tokens of a parameter list without the parameters' own names, their default values and
 /// comments: `(const T &a, int = 3)` is `( const T & , int )`.
 fn cpp_param_types(params: Node<'_>, src: &[u8]) -> String {
-    let mut skip: HashSet<(u32, u32)> = HashSet::new();
+    let mut skip: HashSet<(u32, u32)> = HashSet::default();
     for i in 0..params.named_child_count() {
         let Some(p) = params.named_child(i) else {
             continue;

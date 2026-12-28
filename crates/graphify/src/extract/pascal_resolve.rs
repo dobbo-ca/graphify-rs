@@ -8,8 +8,8 @@
 //! `tree-sitter-pascal` path records, so it has nothing to do here.
 //! Tests: `src/extract/tests/pascal.rs`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use gostd::path;
 use gostd::strings::{to_lower as lower, trim_space};
@@ -37,15 +37,15 @@ struct Disk<'a> {
 
 impl<'a> Disk<'a> {
     fn new(files: &'a [String]) -> Disk<'a> {
-        let mut dirs: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut dirs: HashMap<String, Vec<&str>> = HashMap::default();
         for f in files {
             dirs.entry(path::dir(f)).or_default().push(f);
         }
         Disk {
             files,
             dirs,
-            units: HashMap::new(),
-            stems: HashMap::new(),
+            units: HashMap::default(),
+            stems: HashMap::default(),
         }
     }
 
@@ -74,7 +74,7 @@ impl<'a> Disk<'a> {
     /// The files under `root` with a suffix of `exts`, by lowercase name, a later extension
     /// replacing an earlier one.
     fn by_stem(&self, root: &str, exts: &[&str]) -> HashMap<String, &'a str> {
-        let mut map = HashMap::new();
+        let mut map = HashMap::default();
         for ext in exts {
             for f in self.files {
                 let under = root == "." || f.strip_prefix(root).is_some_and(|r| r.starts_with('/'));
@@ -158,13 +158,13 @@ pub(crate) fn resolve_pascal(
     // a node id until its disambiguation salts them apart, and an edge that names one of them
     // from another file (`uses X`, a base class declared in X) is left on the unsalted id.
     let stem_of = |f: &str| make_id(&[f.strip_suffix(path::ext(f)).unwrap_or(f)]);
-    let mut stems: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut stems: HashMap<String, Vec<&str>> = HashMap::default();
     for r in results.iter().filter(|r| !r.nodes.is_empty()) {
         stems.entry(stem_of(&r.file)).or_default().push(&r.file);
     }
     // A base class no file names by convention is a stub node, one per file when several files
     // inherit it (their ids are salted), else the bare id.
-    let mut stub_files: HashMap<String, HashSet<&str>> = HashMap::new();
+    let mut stub_files: HashMap<String, HashSet<&str>> = HashMap::default();
     for r in results {
         for l in r.pas.iter().filter(|l| l.starts_with("b\t")) {
             let name = l.rsplit('\t').next().unwrap_or_default();
@@ -180,7 +180,7 @@ pub(crate) fn resolve_pascal(
     // claims it as the old spelling of its id (the stem, or the parent directory and the stem).
     // Each file node claims its two, and so does a node whose id is not prefixed by the file's
     // (an unsalted stub). A claim by two nodes binds nothing.
-    let mut alias: HashMap<String, Option<String>> = HashMap::new();
+    let mut alias: HashMap<String, Option<String>> = HashMap::default();
     for r in results.iter().filter(|r| !r.nodes.is_empty()) {
         let new_stem = stem_of(&r.file);
         let dir = path::dir(&r.file);
@@ -238,12 +238,12 @@ pub(crate) fn resolve_pascal(
     let mut new_nodes: Vec<Node> = Vec::new();
     let mut new_edges: Vec<Edge> = Vec::new();
     let mut ids: HashSet<String> = nodes.iter().flatten().map(|n| n.id.to_string()).collect();
-    let mut seen: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut seen: HashSet<(String, String, Relation)> = HashSet::default();
     // The `inherits` edges to a stub, which the repair below may retarget.
     let mut stub_edges: Vec<usize> = Vec::new();
     // The files each file's `uses` reached by name alone (the nodes of the others do not exist
     // yet when upstream's resolvers run, the alias lookup being the last step of the build).
-    let mut visible: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut visible: HashMap<&str, HashSet<&str>> = HashMap::default();
 
     // What the extractor left: `uses` units and base classes.
     for r in results {
@@ -331,7 +331,7 @@ pub(crate) fn resolve_pascal(
             .filter(|e| e.relation == Relation::CONTAINS)
             .map(|e| e.target.as_str())
             .collect();
-        let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+        let mut by_name: HashMap<String, Vec<&str>> = HashMap::default();
         for n in all_nodes() {
             if declared.contains(n.id.as_str())
                 && is_pascal(&n.source_file)
@@ -400,9 +400,9 @@ pub(crate) fn resolve_pascal(
         let all_nodes = || nodes.iter().flatten().chain(new_nodes.iter());
         let all_edges = || edges.iter().flatten().chain(new_edges.iter());
         let node_by_id: HashMap<&str, &Node> = all_nodes().map(|n| (n.id.as_str(), n)).collect();
-        let mut bases: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut owner_of: HashMap<&str, &str> = HashMap::new();
-        let mut procs: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::new();
+        let mut bases: HashMap<&str, Vec<&str>> = HashMap::default();
+        let mut owner_of: HashMap<&str, &str> = HashMap::default();
+        let mut procs: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::default();
         for e in all_edges() {
             if e.relation == Relation::INHERITS {
                 bases.entry(&e.source).or_default().push(&e.target);
@@ -430,7 +430,7 @@ pub(crate) fn resolve_pascal(
                 let Some(&owner) = owner_of.get(caller) else {
                     continue;
                 };
-                let mut seen_bases: HashSet<&str> = HashSet::new();
+                let mut seen_bases: HashSet<&str> = HashSet::default();
                 let mut queue: std::collections::VecDeque<&str> = bases
                     .get(owner)
                     .map_or_else(Default::default, |b| b.iter().copied().collect());
@@ -469,11 +469,11 @@ pub(crate) fn resolve_pascal(
         let all_nodes = || nodes.iter().flatten().chain(new_nodes.iter());
         let all_edges = || edges.iter().flatten().chain(new_edges.iter());
         let node_by_id: HashMap<&str, &Node> = all_nodes().map(|n| (n.id.as_str(), n)).collect();
-        let mut by_file: HashMap<&str, Vec<&Node>> = HashMap::new();
+        let mut by_file: HashMap<&str, Vec<&Node>> = HashMap::default();
         for n in all_nodes().filter(|n| !n.source_file.is_empty()) {
             by_file.entry(&n.source_file).or_default().push(n);
         }
-        let mut methods_of: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::new();
+        let mut methods_of: HashMap<&str, HashMap<String, Vec<&str>>> = HashMap::default();
         for e in all_edges().filter(|e| e.relation == Relation::METHOD) {
             let Some(m) = node_by_id.get(e.target.as_str()) else {
                 continue;
@@ -488,7 +488,7 @@ pub(crate) fn resolve_pascal(
                 bucket.push(&e.target);
             }
         }
-        let mut done: HashSet<&str> = HashSet::new();
+        let mut done: HashSet<&str> = HashSet::default();
         for r in results.iter().filter(|r| is_form(&r.file)) {
             let form_file = r.file.as_str();
             let Some(form_nodes) = by_file.get(form_file) else {
@@ -498,7 +498,7 @@ pub(crate) fn resolve_pascal(
                 continue;
             }
             let base = &form_file[..form_file.len() - 4];
-            let mut unit_classes: HashMap<String, Vec<&str>> = HashMap::new();
+            let mut unit_classes: HashMap<String, Vec<&str>> = HashMap::default();
             for ext in [".pas", ".pp"] {
                 for n in by_file
                     .get(format!("{base}{ext}").as_str())

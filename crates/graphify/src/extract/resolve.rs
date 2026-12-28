@@ -7,9 +7,10 @@
 //! never reaches the output: every map below is only looked up (`jm.bound` is ranged over into a
 //! set).
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::{Borrow, Cow};
 use std::cell::{LazyCell, OnceCell, Ref, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -97,7 +98,7 @@ impl Corpus {
     /// path, upstream `_repoint_python_package_imports`).
     fn py_modules(&self) -> &HashMap<String, Vec<(String, bool)>> {
         self.py_modules.get_or_init(|| {
-            let mut idx: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+            let mut idx: HashMap<String, Vec<(String, bool)>> = HashMap::default();
             for f in &self.files {
                 let Some(stem) = py_stem(f) else {
                     continue;
@@ -169,7 +170,7 @@ impl Corpus {
     /// the first wikilink that names no path.
     fn named(&self, name: &str) -> &[String] {
         let named = self.named.get_or_init(|| {
-            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            let mut idx: HashMap<String, Vec<String>> = HashMap::default();
             for f in &self.files {
                 let base = path::base(f);
                 if is_markdown(f) && no_ext(&base) != base {
@@ -189,7 +190,7 @@ impl Corpus {
         let exact = pat.strip_prefix("./");
         let segs: Vec<&str> = exact.unwrap_or(pat).split('/').collect();
         let dirs = self.scripts.get_or_init(|| {
-            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            let mut idx: HashMap<String, Vec<String>> = HashMap::default();
             for f in self.files.iter().filter(|f| langfamily::of(f) == "shell") {
                 let dir = f.rsplit('/').nth(1).unwrap_or("");
                 idx.entry(dir.to_string()).or_default().push(f.clone());
@@ -235,7 +236,7 @@ impl Corpus {
     /// Whether a file lies in `dir`, however deep. The set is built on the first question.
     fn has_dir(&self, dir: &str) -> bool {
         let dirs = self.dirs.get_or_init(|| {
-            let mut dirs = HashSet::new();
+            let mut dirs = HashSet::default();
             for f in &self.files {
                 for (i, _) in f.match_indices('/').rev() {
                     if !dirs.insert(f[..i].to_string()) {
@@ -251,7 +252,7 @@ impl Corpus {
     /// Lowercased base name -> the C/C++ headers of that name. Built on the first include miss.
     fn headers(&self) -> &HashMap<String, Vec<String>> {
         self.headers.get_or_init(|| {
-            let mut idx: HashMap<String, Vec<String>> = HashMap::new();
+            let mut idx: HashMap<String, Vec<String>> = HashMap::default();
             for f in &self.files {
                 if is_c_header(&to_lower(lang_ext(f))) {
                     idx.entry(to_lower(&path::base(f)))
@@ -383,7 +384,7 @@ fn resolve_ejs_includes(
     }
     let files: HashSet<&str> = files.iter().map(String::as_str).collect();
     let ids: HashSet<&str> = nodes.iter().flatten().map(|n| n.id.as_str()).collect();
-    let mut stubs: HashSet<String> = HashSet::new();
+    let mut stubs: HashSet<String> = HashSet::default();
     for e in &mut pending {
         let raw = e.target[super::component::EJS_INCLUDE.len()..].to_string();
         let from = e.source_file.to_string();
@@ -449,9 +450,10 @@ fn keep_early(
         (e.source, name, e.relation, e.source_location)
     };
     // Sized at once: a set that grows holds its old table too.
-    let mut in_all: HashSet<Link> = HashSet::with_capacity(new.iter().map(Vec::len).sum());
+    let mut in_all: HashSet<Link> =
+        HashSet::with_capacity_and_hasher(new.iter().map(Vec::len).sum(), Default::default());
     in_all.extend(new.iter().flatten().map(link));
-    let mut lost: HashSet<Link> = HashSet::new();
+    let mut lost: HashSet<Link> = HashSet::default();
     for part in &mut edges {
         part.retain(|e| {
             let same = in_all.contains(&link(e));
@@ -465,7 +467,8 @@ fn keep_early(
         });
     }
     drop(in_all);
-    let mut had: HashSet<Link> = HashSet::with_capacity(edges.iter().map(Vec::len).sum());
+    let mut had: HashSet<Link> =
+        HashSet::with_capacity_and_hasher(edges.iter().map(Vec::len).sum(), Default::default());
     had.extend(edges.iter().flatten().map(link));
     for part in &mut new {
         part.retain(|e| !had.contains(&link(e)) && !lost.contains(&site(e)));
@@ -534,7 +537,7 @@ impl TypeRefs {
     fn join(parts: Vec<TypeRefs>) -> TypeRefs {
         let mut all = TypeRefs::default();
         // Upstream draws no second mixin edge between two Ruby constants.
-        let mut mixed: HashSet<(String, String)> = HashSet::new();
+        let mut mixed: HashSet<(String, String)> = HashSet::default();
         for p in parts {
             all.inherit.extend(p.inherit.into_iter().filter(|e| {
                 e.relation.as_str() != "mixes_in"
@@ -647,7 +650,7 @@ fn resolve_all(
 
     let mut quals = def_qualifiers(results);
     let owner = def_owners(results);
-    let mut methods = NamesIn::new(); // owner, name -> method ids
+    let mut methods = NamesIn::default(); // owner, name -> method ids
     for r in results {
         for d in &r.defs {
             let o = text(&owner, &d.id);
@@ -702,7 +705,7 @@ fn resolve_all(
     // D-414: a Rust method of an `impl` away from its type is one of that type too.
     let outside = rs_crates.outside_methods(&corpus);
     if !outside.is_empty() {
-        let mut types: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        let mut types: HashMap<(&str, &str), Vec<&str>> = HashMap::default();
         for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
             for d in r.defs.iter().filter(|d| text(&owner, &d.id).is_empty()) {
                 types
@@ -729,35 +732,35 @@ fn resolve_all(
     }
 
     // Definitions by name (global) and by file and name (local); each definition's file.
-    let mut global: HashMap<Text, Vec<Text>> = HashMap::new();
-    let mut local: NamesIn = HashMap::new();
-    let mut id_file: HashMap<Text, Text> = HashMap::new();
+    let mut global: HashMap<Text, Vec<Text>> = HashMap::default();
+    let mut local: NamesIn = HashMap::default();
+    let mut id_file: HashMap<Text, Text> = HashMap::default();
     // Concrete-only indexes, kept for names that have a bodiless declaration.
-    let mut local_c: NamesIn = HashMap::new();
-    let mut global_c: HashMap<Text, Vec<Text>> = HashMap::new();
+    let mut local_c: NamesIn = HashMap::default();
+    let mut global_c: HashMap<Text, Vec<Text>> = HashMap::default();
     // Go interface method id -> its interface: a receiver binds to it only by that name.
-    let mut abs_go: HashMap<Text, Text> = HashMap::new();
+    let mut abs_go: HashMap<Text, Text> = HashMap::default();
     // Go file -> the name in its `package` clause.
     let go_pkg_of: HashMap<String, String> = results
         .iter()
         .filter(|r| !r.go_pkg.is_empty())
         .map(|r| (r.file.clone(), r.go_pkg.clone()))
         .collect();
-    let mut value: HashSet<Text> = HashSet::new();
-    let mut nested: HashSet<Text> = HashSet::new();
+    let mut value: HashSet<Text> = HashSet::default();
+    let mut nested: HashSet<Text> = HashSet::default();
     // D-394: see `Def::inner`, `Def::is_static` and `Def::extension`.
-    let mut kt_inner: HashSet<&str> = HashSet::new();
-    let mut kt_static: HashSet<&str> = HashSet::new();
-    let mut js_instance: HashSet<&str> = HashSet::new();
-    let mut kt_ext: HashSet<&str> = HashSet::new();
-    let mut private: HashSet<&str> = HashSet::new();
-    let mut py_stubs: HashSet<Text> = HashSet::new();
+    let mut kt_inner: HashSet<&str> = HashSet::default();
+    let mut kt_static: HashSet<&str> = HashSet::default();
+    let mut js_instance: HashSet<&str> = HashSet::default();
+    let mut kt_ext: HashSet<&str> = HashSet::default();
+    let mut private: HashSet<&str> = HashSet::default();
+    let mut py_stubs: HashSet<Text> = HashSet::default();
     // D-235: the nested members of the Python classes by name. `local` and `global` leave them
     // out: a name alone reaches none, and one there would tie with the top-level definition meant.
-    let mut inner: HashMap<Text, Vec<Text>> = HashMap::new();
-    let mut export: HashSet<Text> = HashSet::new();
+    let mut inner: HashMap<Text, Vec<Text>> = HashMap::default();
+    let mut export: HashSet<Text> = HashSet::default();
     {
-        let mut abstract_: HashSet<&str> = HashSet::new();
+        let mut abstract_: HashSet<&str> = HashSet::default();
         for r in results {
             for d in &r.defs {
                 if d.is_abstract {
@@ -829,7 +832,7 @@ fn resolve_all(
     }
 
     // D-394: the types nested in a Java type, which have no def, by owner and name.
-    let mut java_types = NamesIn::new();
+    let mut java_types = NamesIn::default();
     {
         let anon = anon_ids(results);
         for r in results.iter().filter(|r| has_ext(&r.file, ".java")) {
@@ -849,7 +852,7 @@ fn resolve_all(
     }
 
     // D-263: the Go methods with type parameters of their own by name; `global` leaves them out.
-    let mut go_generics: HashMap<Text, Vec<Text>> = HashMap::new();
+    let mut go_generics: HashMap<Text, Vec<Text>> = HashMap::default();
     for r in results {
         for [id, _, name] in r.go_generics.iter().filter_map(|g| go_generic(g)) {
             id_file.insert(id.into(), (&r.file).into());
@@ -884,8 +887,8 @@ fn resolve_all(
         .collect();
     // `go_pkgs` is what a receiver type is looked up in, so it has no test files; `go_imp` is
     // what an import reaches, D-175: test files too (upstream extract.py:14985-15009).
-    let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
-    let mut go_imp: HashMap<String, Vec<String>> = HashMap::new();
+    let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::default();
+    let mut go_imp: HashMap<String, Vec<String>> = HashMap::default();
     for f in files {
         if go_mods.is_empty() || !has_ext(f, ".go") {
             continue;
@@ -909,17 +912,17 @@ fn resolve_all(
     // graphify-rs-0gc.24 (D-097): a Java or Kotlin import of `pkg.Type` that names exactly one
     // top-level type of the corpus. `jvm_imp` is (file, simple name) -> type id; the edges are
     // the file's `imports` of the type and of the type's .java file.
-    let mut jvm_imp: HashMap<Key2, String> = HashMap::new();
-    let mut jvm_hit: HashSet<Key2> = HashSet::new();
+    let mut jvm_imp: HashMap<Key2, String> = HashMap::default();
+    let mut jvm_hit: HashSet<Key2> = HashSet::default();
     let mut jvm_edges: Vec<Edge> = Vec::new();
     // The top-level types of the Java and Kotlin files by `pkg.Type`.
-    let mut fqn: HashMap<String, Vec<String>> = HashMap::new();
+    let mut fqn: HashMap<String, Vec<String>> = HashMap::default();
     // D-195: the Groovy import edges, each with its target or the (file, name) of the bare
     // reference whose target it takes.
     let mut groovy_imps: Vec<(Edge, Option<String>, Key2)> = Vec::new();
     {
         // D-195: the types by simple name with their file and line, for a Groovy import.
-        let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::new();
+        let mut simple: HashMap<String, Vec<(&str, &Result, Loc)>> = HashMap::default();
         let groovy = |f: &str| matches!(lang_ext(f), ".groovy" | ".gradle");
         for r in results
             .iter()
@@ -950,7 +953,7 @@ fn resolve_all(
         // after a reference to it in its own file. The one type `T` of the corpus comes before
         // the file stem when any JVM file references `T` without a definition of it. Any other is an external node. A repeated
         // import of one target keeps the last line.
-        let mut by_stem: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+        let mut by_stem: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
         for n in results.iter().flat_map(|r| &r.nodes) {
             if !n.source_file.is_empty() && n.label == path::base(&n.source_file) {
                 by_stem
@@ -961,7 +964,7 @@ fn resolve_all(
         }
         // The names that a JVM file references and does not define: upstream has a corpus-wide
         // stub of each, which it rewires to the one type, and every import of the name with it.
-        let mut stubbed: HashSet<&str> = HashSet::new();
+        let mut stubbed: HashSet<&str> = HashSet::default();
         for r in results
             .iter()
             .filter(|r| is_jvm(&r.file) || groovy(&r.file))
@@ -1015,7 +1018,7 @@ fn resolve_all(
             }
         }
         for r in results.iter().filter(|r| is_jvm(&r.file)) {
-            let mut files: HashSet<&str> = HashSet::new();
+            let mut files: HashSet<&str> = HashSet::default();
             for im in r.imps.iter().filter(|im| im.dynamic == 0) {
                 let [id] = ids(&fqn, &im.spec) else { continue };
                 let tf = text(&id_file, id);
@@ -1049,16 +1052,16 @@ fn resolve_all(
 
     // The corpus files of each import, the per-file lists the calls read, and which imports
     // are external.
-    let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::new();
-    let mut external: HashMap<Key2, bool> = HashMap::new();
-    let mut sh_sources: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut sh_maybe: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut sh_found: HashMap<&str, Vec<String>> = HashMap::new();
-    let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut imp_targets: HashMap<String, Vec<Vec<String>>> = HashMap::default();
+    let mut external: HashMap<Key2, bool> = HashMap::default();
+    let mut sh_sources: HashMap<&str, Vec<String>> = HashMap::default();
+    let mut sh_maybe: HashMap<&str, Vec<String>> = HashMap::default();
+    let mut sh_found: HashMap<&str, Vec<String>> = HashMap::default();
+    let mut go_targets: HashMap<Key2, Vec<String>> = HashMap::default();
     // The import edge's own cache: `go_targets` must stay test-free for the lookups below.
-    let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::new();
+    let mut go_targets_imp: HashMap<Key2, Vec<String>> = HashMap::default();
     // #380: a Go file -> the directories of the packages it dot-imports.
-    let mut go_dots: HashMap<&str, BTreeSet<String>> = HashMap::new();
+    let mut go_dots: HashMap<&str, BTreeSet<String>> = HashMap::default();
     let node_ids: OnceCell<HashSet<&str>> = OnceCell::new();
     let ps_files = OnceCell::new();
     let mut targets: Vec<Vec<Vec<String>>> = Vec::with_capacity(results.len());
@@ -1170,7 +1173,7 @@ fn resolve_all(
     let php_types = php_types(results);
     let mut php_imps: Vec<Edge> = Vec::new();
     for r in results.iter().filter(|r| langfamily::of(&r.file) == "php") {
-        let mut seen: HashSet<Text> = HashSet::new();
+        let mut seen: HashSet<Text> = HashSet::default();
         for im in r.imps.iter().filter(|im| im.binds.is_empty()) {
             let [id] = php_class(&php_types, &im.spec, &r.file)[..] else {
                 continue;
@@ -1194,9 +1197,9 @@ fn resolve_all(
     let mut rs_syms: Vec<Edge> = Vec::new();
     // #932: the names among them of a module that is no file in the path (`crate`, `super`), by
     // file and path: no import of them ends on a stub.
-    let mut rs_root_names: HashSet<[String; 3]> = HashSet::new();
+    let mut rs_root_names: HashSet<[String; 3]> = HashSet::default();
     for r in results.iter().filter(|r| has_ext(&r.file, ".rs")) {
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         for im in &r.imps {
             let spec = rs_spec(&r.file, &im.spec, &corpus);
             for name in &im.names {
@@ -1255,10 +1258,10 @@ fn resolve_all(
     );
 
     // A Python module gives a name it imports to its own importers.
-    let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::new();
-    let mut in_body: HashSet<Key2> = HashSet::new();
-    let mut py_imps: HashMap<&str, &[Imp]> = HashMap::new();
-    let mut classes: HashSet<&str> = HashSet::new();
+    let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
+    let mut in_body: HashSet<Key2> = HashSet::default();
+    let mut py_imps: HashMap<&str, &[Imp]> = HashMap::default();
+    let mut classes: HashSet<&str> = HashSet::default();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
@@ -1323,13 +1326,13 @@ fn resolve_all(
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
     // Upstream indexes all nodes, not defs (Go `newIndex`).
-    let mut new_ids: HashMap<Text, Vec<Text>> = HashMap::new();
-    let mut new_file: HashMap<Text, Text> = HashMap::new();
-    let mut new_pos: HashMap<Text, usize> = HashMap::new();
-    let mut new_here: NamesIn = HashMap::new();
-    let mut new_callers: HashSet<String> = HashSet::new();
+    let mut new_ids: HashMap<Text, Vec<Text>> = HashMap::default();
+    let mut new_file: HashMap<Text, Text> = HashMap::default();
+    let mut new_pos: HashMap<Text, usize> = HashMap::default();
+    let mut new_here: NamesIn = HashMap::default();
+    let mut new_callers: HashSet<String> = HashSet::default();
     {
-        let mut names: HashSet<&str> = HashSet::new();
+        let mut names: HashSet<&str> = HashSet::default();
         for r in results {
             if let Some(k) = r.call_text.iter().position(|t| t == JS_NEW_RECV)
                 && k > 0
@@ -1389,7 +1392,7 @@ fn resolve_all(
     let node = |id: &str| -> Option<bool> {
         node_fn
             .get_or_init(|| {
-                let mut m = HashMap::new();
+                let mut m = HashMap::default();
                 for r in results {
                     for n in &r.nodes {
                         // #667: a Python value (D-265) holds no id against a stub or a definition;
@@ -1458,7 +1461,7 @@ fn resolve_all(
     let kt_bases: OnceLock<(HashMap<String, Vec<String>>, JavaPaths<'_>)> = OnceLock::new();
     // The type `n` that `k`, or a type it inherits from (`bases`), declares.
     let kt_on = |bases: &HashMap<String, Vec<String>>, k: &str, n: &str| {
-        let (none, open) = (HashSet::new(), HashSet::new());
+        let (none, open) = (HashSet::default(), HashSet::default());
         let sets = [&nested, &none];
         let id = self_target_where(k, n, false, &methods, bases, &open, sets, &is_type);
         if !id.is_empty() || java_types.is_empty() {
@@ -1468,7 +1471,7 @@ fn resolve_all(
     };
     let kt_bases_of = || {
         // The top-level types that `fqn` leaves out: Groovy and Scala ones.
-        let mut other: HashMap<String, Vec<String>> = HashMap::new();
+        let mut other: HashMap<String, Vec<String>> = HashMap::default();
         for r in (results.iter()).filter(|r| langfamily::of(&r.file) == "jvm" && !is_jvm(&r.file)) {
             // Of a Scala file with several clauses, the one a type is in is not recorded.
             let tags = r.java_ovl.iter().filter_map(|s| s.strip_prefix("p "));
@@ -1504,9 +1507,9 @@ fn resolve_all(
         // The superclasses of each type, and those with the interfaces of the Java types, where a
         // type inherits the member types of its bases in `up`.
         let round = |up: &HashMap<String, Vec<String>>| {
-            let mut m: HashMap<String, Vec<String>> = HashMap::new();
-            let mut all: HashMap<String, Vec<String>> = HashMap::new();
-            let mut written = JavaPaths::new();
+            let mut m: HashMap<String, Vec<String>> = HashMap::default();
+            let mut all: HashMap<String, Vec<String>> = HashMap::default();
+            let mut written = JavaPaths::default();
             let on = |k: &str, n: &str| kt_on(up, k, n);
             for r in results.iter().filter(|r| is_jvm(&r.file)) {
                 let java = !is_kotlin(&r.file);
@@ -1610,7 +1613,7 @@ fn resolve_all(
             (m, all, written)
         };
         // A base can itself be a type that a type around inherits: again until none changes.
-        let mut got = round(&HashMap::new());
+        let mut got = round(&HashMap::default());
         for _ in 0..16 {
             let next = round(&got.1);
             let done = next.1 == got.1;
@@ -1641,11 +1644,15 @@ fn resolve_all(
         let imported = ImportedSet::new(&imp_targets);
         let js = !r.type_refs.is_empty() && js_like(&r.file);
         let js_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
-        let mut bound = if js { jm().bound(r) } else { HashMap::new() };
+        let mut bound = if js {
+            jm().bound(r)
+        } else {
+            HashMap::default()
+        };
         if js && let Some(names) = ws_names.get(&r.file) {
             bound.extend(names.iter().map(|(n, (id, _))| (n.clone(), id.clone())));
         }
-        let mut alias: HashMap<&str, Vec<&ImportAlias>> = HashMap::new(); // local name -> imports
+        let mut alias: HashMap<&str, Vec<&ImportAlias>> = HashMap::default(); // local name -> imports
         for a in &r.import_aliases {
             // An import inside a function binds no module-level name.
             if !r.type_refs.is_empty() && !a.in_func {
@@ -1655,7 +1662,7 @@ fn resolve_all(
         // Each node's place in the walk: a reference binds to a function of its file that
         // came before it (upstream `ensure_named_node`).
         let npos: HashMap<&str, usize> = if r.type_refs.is_empty() {
-            HashMap::new()
+            HashMap::default()
         } else {
             r.nodes
                 .iter()
@@ -1665,11 +1672,11 @@ fn resolve_all(
         };
         // What the imports of this file bind each alias name to, by (name, reference, decorator):
         // the answer and whether it is all there is.
-        let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
+        let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::default();
         let cs_scopes: OnceCell<CsScopes> = OnceCell::new();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
-        let mut go_recv: HashMap<&str, usize> = HashMap::new();
+        let mut go_recv: HashMap<&str, usize> = HashMap::default();
         if has_ext(&r.file, ".go") {
             for d in r.defs.iter().filter(|d| !d.owner.is_empty()) {
                 if let Some(&at) = npos.get(d.id.as_str()) {
@@ -2016,7 +2023,7 @@ fn resolve_all(
                             if py_alias.contains(&k2(&module, &a.imported)) {
                                 stub_only = true;
                             } else if let PyName::Def(id) =
-                                py.imported(&t.file, a, &mut HashSet::new())
+                                py.imported(&t.file, a, &mut HashSet::default())
                                 && (t.deco || py.classes.contains(id.as_str()))
                             {
                                 tgt = id;
@@ -2076,7 +2083,7 @@ fn resolve_all(
                             java_anon.insert(&e.target);
                         }
                     }
-                    let mut m: HashMap<String, Vec<(&str, &str)>> = HashMap::new();
+                    let mut m: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
                     for n in results.iter().flat_map(|r| &r.nodes) {
                         let l = n.label.as_str();
                         if n.file_type != "code"
@@ -2493,7 +2500,7 @@ fn resolve_all(
         groovy_stubs,
     } = TypeRefs::join(side_by_side(&refs_runs, |run| {
         let mut out = TypeRefs::default();
-        let (mut go_targets, mut py_use_mods) = (HashMap::new(), HashMap::new());
+        let (mut go_targets, mut py_use_mods) = (HashMap::default(), HashMap::default());
         for r in run {
             bind_refs(r, &mut out, &mut go_targets, &mut py_use_mods);
         }
@@ -2502,7 +2509,7 @@ fn resolve_all(
     drop(tops);
     let explicit = cs_explicit(results, &cs_bases, &cs_decls, &global, &id_file);
     drop(cs_bases);
-    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut supers: HashMap<String, Vec<String>> = HashMap::default();
     for (from, base, once) in super_list {
         // D-233: two halves of a partial type can name one base.
         let bs = supers.entry(from).or_default();
@@ -2526,7 +2533,7 @@ fn resolve_all(
             }
         }
     }
-    let mut php_traits: HashMap<String, Vec<String>> = HashMap::new();
+    let mut php_traits: HashMap<String, Vec<String>> = HashMap::default();
     for (from, used) in trait_list {
         php_traits.entry(from).or_default().push(used);
     }
@@ -2586,10 +2593,10 @@ fn resolve_all(
     // A Python file imports each top-level definition its from-imports name.
     let mut py_syms: Vec<Edge> = Vec::new();
     {
-        let mut py_mod: HashMap<Key2, String> = HashMap::new();
+        let mut py_mod: HashMap<Key2, String> = HashMap::default();
         for r in results {
-            let mut seen: HashSet<String> = HashSet::new();
-            let mut reexported: HashSet<String> = HashSet::new();
+            let mut seen: HashSet<String> = HashSet::default();
+            let mut reexported: HashSet<String> = HashSet::default();
             for a in &r.import_aliases {
                 // D-363 (#390): what a package's `__init__.py` imports, it re-exports.
                 if is_py_init(&r.file) && !a.in_func {
@@ -2654,7 +2661,7 @@ fn resolve_all(
     }
 
     // Go `refd`: the signature already links these.
-    let mut refd: HashSet<Key2> = HashSet::new();
+    let mut refd: HashSet<Key2> = HashSet::default();
     for e in &inherit {
         if new_callers.contains(e.source.as_str()) {
             refd.insert(k2(&e.source, &e.target));
@@ -2665,8 +2672,8 @@ fn resolve_all(
     // joined in file order.
     let call_runs = runs(results, workers, |r| r.calls.len());
     // Go struct field types by package directory, struct and field.
-    let mut go_fields: HashMap<String, String> = HashMap::new();
-    let mut go_types: HashMap<String, GoType> = HashMap::new();
+    let mut go_fields: HashMap<String, String> = HashMap::default();
+    let mut go_types: HashMap<String, GoType> = HashMap::default();
     let clauses = go_clauses(results);
     for r in results {
         for f in &r.go_fields {
@@ -2699,7 +2706,7 @@ fn resolve_all(
         }
     }
     // D-261: Go package variables by package directory, `package` clause and name.
-    let mut go_vars: HashMap<String, String> = HashMap::new();
+    let mut go_vars: HashMap<String, String> = HashMap::default();
     for r in results.iter().filter(|r| !r.go_pkg.is_empty()) {
         for (n, t) in r.go_vars.iter().filter_map(|v| v.split_once(' ')) {
             // Declarations of two types (a build-tag file pair) leave it unknown.
@@ -2711,7 +2718,7 @@ fn resolve_all(
             }
         }
     }
-    let mut ts_fields: HashMap<String, String> = HashMap::new();
+    let mut ts_fields: HashMap<String, String> = HashMap::default();
     for f in results.iter().flat_map(|r| &r.ts_fields) {
         let mut p = f.splitn(4, '\t');
         if let (Some(c), Some(k), Some(n), Some(t)) = (p.next(), p.next(), p.next(), p.next()) {
@@ -2744,7 +2751,7 @@ fn resolve_all(
         .collect();
     // D-373, D-419: what a function returns; empty for two Rust ones of one id (under `cfg`)
     // that return different types.
-    let mut returns: HashMap<&str, &str> = HashMap::new();
+    let mut returns: HashMap<&str, &str> = HashMap::default();
     for d in results.iter().flat_map(|r| &r.defs) {
         match returns.entry(&d.id) {
             std::collections::hash_map::Entry::Occupied(mut e) if has_ext(&d.file, ".rs") => {
@@ -2765,7 +2772,7 @@ fn resolve_all(
     // D-236: (module file or class id, fixture name) -> the fixture's id and the class it gives,
     // or "". Built from every file, as above. The last definition of a name wins. A `name=`
     // fixture is also under (scope, "\t" + its def) -> its id and fixture name.
-    let mut py_fixtures: HashMap<Key2, (&str, String)> = HashMap::new();
+    let mut py_fixtures: HashMap<Key2, (&str, String)> = HashMap::default();
     for r in results {
         for f in &r.py_fixtures {
             let mut p = f.splitn(4, '\t');
@@ -2800,7 +2807,7 @@ fn resolve_all(
         .iter()
         .flat_map(|r| r.no_recursion.iter().map(String::as_str))
         .collect();
-    let mut path_files: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut path_files: HashMap<&str, Vec<&str>> = HashMap::default();
     for f in id_file.values().map(|f| f.as_str()).collect::<HashSet<_>>() {
         for tok in path_tokens(f).collect::<HashSet<_>>() {
             path_files.entry(tok).or_default().push(f);
@@ -2897,7 +2904,7 @@ fn resolve_all(
     // declared in a sibling file of the package is that file's node (upstream folds same-id
     // nodes, resolution.py); a type of no corpus file gets a node here, as upstream mints one
     // (go.py:699-700).
-    let mut go_types: HashMap<String, &str> = HashMap::new();
+    let mut go_types: HashMap<String, &str> = HashMap::default();
     for r in results.iter().filter(|r| has_ext(&r.file, ".go")) {
         let label: HashMap<&str, &str> = r
             .nodes
@@ -2914,7 +2921,7 @@ fn resolve_all(
         }
     }
     // A C# namespace is one node for every file that declares it, the first file's.
-    let mut cs_ns: HashSet<String> = HashSet::new();
+    let mut cs_ns: HashSet<String> = HashSet::default();
     for r in results {
         let mut ns = r.nodes.clone();
         let mut es = r.edges.clone();
@@ -2927,7 +2934,7 @@ fn resolve_all(
                 .iter()
                 .map(|n| (n.id.as_str(), n.label.as_str()))
                 .collect();
-            let mut minted: HashSet<String> = HashSet::new();
+            let mut minted: HashSet<String> = HashSet::default();
             for e in es.iter_mut().filter(|e| e.relation == Relation::METHOD) {
                 let o = text(&owner, &e.target);
                 // The plain receiver id can be a var's or a function's too (casefolding), so
@@ -2962,7 +2969,7 @@ fn resolve_all(
         edges.extend(parts);
     }
     edges.push(inherit);
-    let mut at: HashMap<(String, String), usize> = HashMap::new();
+    let mut at: HashMap<(String, String), usize> = HashMap::default();
     for (mut e, target, key) in groovy_imps {
         e.target = target
             .unwrap_or_else(|| {
@@ -2994,7 +3001,7 @@ fn resolve_all(
     for r in results {
         // method id -> type id, and whether the edge is a C/C++ `method` (#311, D-167): not for a
         // constructor or destructor, which upstream makes no node of
-        let mut in_sibling: HashMap<&str, (&str, bool)> = HashMap::new();
+        let mut in_sibling: HashMap<&str, (&str, bool)> = HashMap::default();
         let ext = to_lower(lang_ext(&r.file));
         let c_fam = is_c_source(&ext) || is_c_header(&ext);
         for d in &r.defs {
@@ -3031,7 +3038,7 @@ fn resolve_all(
     edges.push(owned);
 
     // D-247: the module nodes whose import moved to a stub.
-    let mut rs_use_moved: HashSet<String> = HashSet::new();
+    let mut rs_use_moved: HashSet<String> = HashSet::default();
     let rs_use_names: HashSet<&str> = rs_use_stub.keys().map(|k| k[1].as_str()).collect();
     // A Go corpus has as many import edges as all the rest, so they go in parts too.
     for recs in imp_edges {
@@ -3092,7 +3099,7 @@ fn resolve_all(
         tf_dirs.entry(path::dir(f)).or_default().push(f);
     }
     // Directories whose names fold to one id (`a-b`, `a_b`) each take a salted anchor id.
-    let mut folded: HashMap<String, usize> = HashMap::new();
+    let mut folded: HashMap<String, usize> = HashMap::default();
     for dir in tf_dirs.keys() {
         *folded.entry(make_id(&["tfmodule", dir])).or_default() += 1;
     }
@@ -3103,8 +3110,8 @@ fn resolve_all(
         .chain(&out_nodes)
         .map(|n| n.id)
         .collect();
-    let mut anchors: HashMap<&str, String> = HashMap::new();
-    let mut anchor_ids: HashSet<String> = HashSet::new();
+    let mut anchors: HashMap<&str, String> = HashMap::default();
+    let mut anchor_ids: HashSet<String> = HashSet::default();
     for (dir, members) in &tf_dirs {
         let mut dir_id = make_id(&["tfmodule", dir]);
         if folded[&dir_id] > 1 || taken.contains(dir_id.as_str()) {
@@ -3130,11 +3137,11 @@ fn resolve_all(
         anchor_ids.insert(dir_id.clone());
         anchors.insert(dir, dir_id);
     }
-    let mut mod_seen: HashSet<String> = HashSet::new();
+    let mut mod_seen: HashSet<String> = HashSet::default();
     // The null-label wrapper chain keeps Go's caller relation, which is wider than the edges:
     // every module call with a source, literal or not, local or not, is a caller of its cleaned
     // source, labelled with the first spelling seen for that id.
-    let mut mod_dirs: HashMap<String, String> = HashMap::new();
+    let mut mod_dirs: HashMap<String, String> = HashMap::default();
     let mut callers: Vec<(&str, String)> = Vec::new();
     for r in results {
         for m in &r.mod_refs {
@@ -3294,8 +3301,8 @@ fn drop_taken_py_values(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     // JS/TS consts (D-340) do not step aside here.
     let is_value =
         |n: &&Node| n.attributes.contains_key(PY_VALUE) || n.attributes.contains_key(MEMBER_VALUE);
-    let mut file: HashMap<&str, &str> = HashMap::new();
-    let mut lost: HashSet<(String, String)> = HashSet::new();
+    let mut file: HashMap<&str, &str> = HashMap::default();
+    let mut lost: HashSet<(String, String)> = HashSet::default();
     for n in nodes.iter().flatten().filter(is_value) {
         if file.contains_key(n.id.as_str()) {
             lost.insert((n.id.to_string(), n.source_file.to_string()));
@@ -3346,15 +3353,15 @@ fn import_edges<'r>(
     }
     let mut imp_nodes: Vec<Node> = Vec::new();
     let mut parts: Vec<Vec<ImpRec<'r>>> = Vec::new();
-    let mut ext_seen: HashSet<String> = HashSet::new();
+    let mut ext_seen: HashSet<String> = HashSet::default();
     // A file can import from one module twice (a type import and a value import); only one
     // imports_from edge survives, so TypeOnly is the AND over every import of that target.
-    let mut imp_edge: HashMap<u64, u32> = HashMap::new();
-    let mut src_num: HashMap<&str, u32> = HashMap::new();
-    let mut tgt_num: HashMap<String, u32> = HashMap::new();
-    let mut tgt_ids: HashMap<&str, (String, u32)> = HashMap::new();
-    let mut dyn_seen: HashSet<(String, String, Relation)> = HashSet::new();
-    let mut up_seen: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut imp_edge: HashMap<u64, u32> = HashMap::default();
+    let mut src_num: HashMap<&str, u32> = HashMap::default();
+    let mut tgt_num: HashMap<String, u32> = HashMap::default();
+    let mut tgt_ids: HashMap<&str, (String, u32)> = HashMap::default();
+    let mut dyn_seen: HashSet<(String, String, Relation)> = HashSet::default();
+    let mut up_seen: HashSet<(String, String, Relation)> = HashSet::default();
     let mut n = 0usize;
     // D-107: the ids of the corpus files, which an absolute bash `source` never takes.
     let file_ids: HashSet<String> = results.iter().map(|r| make_id(&[&r.file])).collect();
@@ -3370,7 +3377,7 @@ fn import_edges<'r>(
         // a file-level import hides dynamic_import
         let mut file_has: Option<HashSet<String>> = None;
         if r.imps.iter().any(|im| im.dynamic == DYN_IMPORT) {
-            let mut fh = HashSet::new();
+            let mut fh = HashSet::default();
             for (im, ts) in r.imps.iter().zip(tg) {
                 if im.dynamic == DYN_IMPORT
                     || (im.dynamic == DYN_DEFERRED && im.file_id != fids.of(&im.file))
@@ -3552,7 +3559,7 @@ fn import_edges<'r>(
             {
                 // A Rust `use` group binding carries its own line after a tab. By id, read once:
                 // a group of n names else reads all n for each.
-                let mut lines: HashMap<String, Loc> = HashMap::new();
+                let mut lines: HashMap<String, Loc> = HashMap::default();
                 // #932: a declaration of the corpus has its own edge.
                 let bound: HashSet<String> = (im.up.iter())
                     .map(|u| u.split('\t').next().unwrap_or_default())
@@ -3970,7 +3977,7 @@ type RsUses<'a> = HashMap<&'a str, HashSet<&'a str>>;
 
 /// The [`RsUses`] of a text that `rs_near_uses` wrote.
 fn rs_uses(text: &str) -> RsUses<'_> {
-    let mut out = RsUses::new();
+    let mut out = RsUses::default();
     for (path, name) in text.split('\x05').filter_map(|u| u.split_once('\x06')) {
         out.entry(name).or_default().insert(path);
     }
@@ -4108,7 +4115,7 @@ fn rs_spread<'a>(
     mut todo: Vec<(&'a str, u8)>,
     edges: &HashMap<&'a str, Vec<&'a str>>,
 ) -> HashMap<&'a str, u8> {
-    let mut kinds: HashMap<&str, u8> = HashMap::new();
+    let mut kinds: HashMap<&str, u8> = HashMap::default();
     while let Some((name, kind)) = todo.pop() {
         let at = kinds.entry(name).or_default();
         if *at | kind != *at {
@@ -4192,7 +4199,7 @@ impl RsCrates {
                     .map(|f| (*f, e.target.as_str()))
             })
             .collect();
-        let mut names: HashMap<String, Vec<String>> = HashMap::new();
+        let mut names: HashMap<String, Vec<String>> = HashMap::default();
         for n in &pkgs {
             if !stubs.contains(&(n.source_file.as_str(), n.id.as_str())) {
                 let ds = names.entry(n.label.replace('-', "_")).or_default();
@@ -4202,7 +4209,7 @@ impl RsCrates {
                 }
             }
         }
-        let mut lib_names: HashMap<String, &str> = HashMap::new();
+        let mut lib_names: HashMap<String, &str> = HashMap::default();
         for l in results.iter().flat_map(|r| &r.rs_mods) {
             if let Some((lib, manifest)) = l.strip_prefix(".L\t").and_then(|l| l.split_once('\t')) {
                 let ds = names.entry(lib.to_string()).or_default();
@@ -4258,7 +4265,7 @@ impl RsCrates {
             }
             me.mount(r, corpus);
             me.impls(r);
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             for d in &r.defs {
                 if !seen.insert(&d.id) {
                     me.twice.insert(d.id.to_string());
@@ -4314,8 +4321,8 @@ impl RsCrates {
     // each wrapper in the key if a corpus loses an edge to it.
     fn wrapper_methods(&mut self, corpus: &Corpus) {
         let mut impls = std::mem::take(&mut self.trait_impls);
-        let mut stands_for: HashMap<&str, Vec<&str>> = HashMap::new();
-        let mut named_by: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut stands_for: HashMap<&str, Vec<&str>> = HashMap::default();
+        let mut named_by: HashMap<&str, Vec<&str>> = HashMap::default();
         for (name, of) in &self.renames {
             stands_for.entry(name).or_default().push(of);
             named_by.entry(of).or_default().push(name);
@@ -4326,7 +4333,7 @@ impl RsCrates {
         });
         let kinds = rs_spread(std_types.collect(), &named_by);
         // One lookup for each file and name: many `impl`s of one file take the same `use`.
-        let mut own: HashMap<(String, String), bool> = HashMap::new();
+        let mut own: HashMap<(String, String), bool> = HashMap::default();
         for (at, (file, i)) in impls.iter_mut().enumerate() {
             i.kinds = match kinds.get(i.ty.as_str()) {
                 _ if i.blanket != 0 => RS_POINTER | RS_OTHER_DEREF,
@@ -4397,7 +4404,7 @@ impl RsCrates {
                 let impls = self.of_trait.get(tr).into_iter().flatten();
                 impls.filter(move |at| *on == 'v' || self.trait_impls[**at].1.blanket != 2)
             });
-        let mut memo = HashMap::new();
+        let mut memo = HashMap::default();
         written.chain(defaults).any(|at| {
             let (file, i) = &self.trait_impls[*at];
             i.kinds & kinds != 0
@@ -4495,11 +4502,11 @@ impl RsCrates {
 
     /// Reads the types and `impl` methods of one file ([`Result::rs_mods`]).
     fn impls(&mut self, r: &Result) {
-        let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::new();
-        let mut delegating: HashSet<&str> = HashSet::new();
+        let mut of: HashMap<&str, Vec<RsImpl>> = HashMap::default();
+        let mut delegating: HashSet<&str> = HashSet::default();
         let mut impls: Vec<(&str, &str)> = Vec::new();
         let labels: LazyCell<HashMap<&str, Vec<&Node>>, _> = LazyCell::new(|| {
-            let mut out: HashMap<&str, Vec<&Node>> = HashMap::new();
+            let mut out: HashMap<&str, Vec<&Node>> = HashMap::default();
             for n in &r.nodes {
                 out.entry(&n.label).or_default().push(n);
             }
@@ -4794,8 +4801,8 @@ impl RsCrates {
     /// glob of this crate, which may re-export it.
     fn in_scope(&self, caller: &str, from: &str, tr: &str, corpus: &Corpus) -> bool {
         let declared = |file: &str, name: &str| {
-            let mut out = HashSet::new();
-            let mut seen = HashSet::new();
+            let mut out = HashSet::default();
+            let mut seen = HashSet::default();
             if self
                 .in_file(file, name, None, &mut seen, &mut out, corpus)
                 .is_none()
@@ -4837,9 +4844,9 @@ impl RsCrates {
         near: &[Rc<RsUses<'_>>],
         corpus: &Corpus,
     ) -> bool {
-        let mut theirs = HashSet::new();
+        let mut theirs = HashSet::default();
         if self
-            .in_file(from, tr, None, &mut HashSet::new(), &mut theirs, corpus)
+            .in_file(from, tr, None, &mut HashSet::default(), &mut theirs, corpus)
             .is_none()
         {
             theirs.clear();
@@ -5029,7 +5036,7 @@ impl RsCrates {
         if self.by_label.contains_key(&format!("{ty}.{name}")) {
             return String::new();
         }
-        let mut found = HashSet::new();
+        let mut found = HashSet::default();
         let impls = self.default_impls(ty, name);
         for (f, tr) in impls.flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr))) {
             let key = (tr.to_string(), name.to_string());
@@ -5038,8 +5045,8 @@ impl RsCrates {
             };
             let on = self.defaults.get(&key).is_some_and(|on| *on != 'n');
             // The trait the file of the `impl` names: `use std::io::Write` is not the corpus's.
-            let mut theirs = HashSet::new();
-            let seen = &mut HashSet::new();
+            let mut theirs = HashSet::default();
+            let seen = &mut HashSet::default();
             if self
                 .in_file(f, tr, None, seen, &mut theirs, corpus)
                 .is_none()
@@ -5429,8 +5436,8 @@ impl RsCrates {
 
     /// [`RsCrates::find_type`] without its memo.
     fn look_type(&self, from: &str, path: &str, name: &str, corpus: &Corpus) -> Option<RsTypes> {
-        let mut out = HashSet::new();
-        let mut seen = HashSet::new();
+        let mut out = HashSet::default();
+        let mut seen = HashSet::default();
         let (asker, files) = match path.strip_prefix('*') {
             Some(list) => (Some(from), self.listed(from, list, corpus)),
             None => (None, Arc::new(self.module_of(from, path, corpus)?)),
@@ -5440,7 +5447,7 @@ impl RsCrates {
                 .in_file(f, name, asker, &mut seen, &mut out, corpus)
                 .is_none()
             {
-                return Some(HashSet::new());
+                return Some(HashSet::default());
             }
         }
         Some(out)
@@ -5878,7 +5885,7 @@ fn many(index: &HashMap<Text, Vec<Text>>) -> impl Iterator<Item = &str> {
 
 /// The first of each of `files`, in order.
 fn once_each(files: impl Iterator<Item = String>) -> Vec<String> {
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     files.filter(|f| seen.insert(f.clone())).collect()
 }
 
@@ -5944,11 +5951,11 @@ impl<'a> KtTypes<'a> {
         id_file: &HashMap<Text, Text>,
     ) -> Self {
         let mut out = KtTypes {
-            supers: HashMap::new(),
-            open: HashSet::new(),
-            constants: HashMap::new(),
-            props: HashSet::new(),
-            extensions: HashMap::new(),
+            supers: HashMap::default(),
+            open: HashSet::default(),
+            constants: HashMap::default(),
+            props: HashSet::default(),
+            extensions: HashMap::default(),
         };
         if !results.iter().any(|r| is_kotlin(&r.file)) {
             return out;
@@ -6147,7 +6154,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             from: Vec<&'s str>,
             next: impl Fn(&str) -> Vec<&'s str>,
         ) -> HashSet<&'s str> {
-            let (mut seen, mut todo) = (HashSet::new(), from);
+            let (mut seen, mut todo) = (HashSet::default(), from);
             while let Some(f) = todo.pop() {
                 if seen.insert(f) {
                     todo.extend(next(f));
@@ -6160,7 +6167,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             of.map(String::as_str).collect()
         };
         let by = self.sh_sourcers.get_or_init(|| {
-            let mut by: HashMap<&str, Vec<&str>> = HashMap::new();
+            let mut by: HashMap<&str, Vec<&str>> = HashMap::default();
             for (f, of) in self.sh_sources.iter().chain(self.sh_maybe) {
                 for t in of {
                     by.entry(t).or_default().push(f);
@@ -6204,8 +6211,8 @@ impl<'a, 'j> Binder<'a, 'j> {
         let mut s = RsNamed {
             ids: keep(all, |id| !self.rs_trait_method.contains(id)),
             namesakes: OnceCell::new(),
-            free: HashMap::new(),
-            parts: HashMap::new(),
+            free: HashMap::default(),
+            parts: HashMap::default(),
         };
         for (i, id) in (0..).zip(&s.ids) {
             let (o, f) = (text(self.owner, id), text(self.id_file, id));
@@ -6887,11 +6894,11 @@ impl<'a, 'j> Binder<'a, 'j> {
     fn go_promoted(&self, typ: &str, scope: GoScope, callee: &str) -> String {
         let (typ, scope) = self.go_named(typ, scope);
         let mut level = vec![(typ, scope)];
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         while !level.is_empty() {
             let (mut hits, mut hidden, mut unknown) = (Vec::<&Text>::new(), false, false);
             let mut next: Vec<(&str, GoScope)> = Vec::new();
-            let mut count: HashMap<String, u8> = HashMap::new();
+            let mut count: HashMap<String, u8> = HashMap::default();
             for (typ, scope) in &level {
                 let keys = self.go_keys(typ, scope);
                 let own = keys.iter().flat_map(|k| {
@@ -6990,15 +6997,15 @@ impl<'a, 'j> Binder<'a, 'j> {
         let corpus = self.py.corpus;
         let mut edges: Vec<Vec<Edge>> = Vec::new();
         let imported = ImportedSet::new(self.imp_targets);
-        let mut py_mod: HashMap<Key2, String> = HashMap::new();
-        let mut kept: HashMap<String, Vec<Text>> = HashMap::new(); // callee\0qualifier
-        let mut bare_js: HashMap<String, Vec<Text>> = HashMap::new();
-        let mut bare_php: HashMap<String, Vec<Text>> = HashMap::new();
-        let mut bare_go: HashMap<String, Vec<Text>> = HashMap::new();
-        let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::new();
-        let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::new();
+        let mut py_mod: HashMap<Key2, String> = HashMap::default();
+        let mut kept: HashMap<String, Vec<Text>> = HashMap::default(); // callee\0qualifier
+        let mut bare_js: HashMap<String, Vec<Text>> = HashMap::default();
+        let mut bare_php: HashMap<String, Vec<Text>> = HashMap::default();
+        let mut bare_go: HashMap<String, Vec<Text>> = HashMap::default();
+        let mut bare_rs: HashMap<String, RsNamed<'a>> = HashMap::default();
+        let mut bare_cpp: HashMap<String, Option<Vec<Text>>> = HashMap::default();
         let mut csm = CsMemo::default();
-        let mut go_seen: HashMap<String, String> = HashMap::new();
+        let mut go_seen: HashMap<String, String> = HashMap::default();
         for r in results {
             let rf = file_of(&r.file);
             let java = has_ext(&r.file, ".java");
@@ -7022,17 +7029,17 @@ impl<'a, 'j> Binder<'a, 'j> {
             // By callee: the candidates of the file, their index and, for Rust, those of a bare
             // call and the free functions among them. By the key of `kept`, those a receiver
             // leaves. n calls beside n namesakes would else look at n² of them.
-            let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::new();
-            let mut here_kept: HashMap<String, Vec<Text>> = HashMap::new();
-            let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::new();
+            let mut here_sakes: HashMap<String, Namesakes<'a>> = HashMap::default();
+            let mut here_kept: HashMap<String, Vec<Text>> = HashMap::default();
+            let mut here_rs: HashMap<String, (RsNamed<'a>, Vec<Text>)> = HashMap::default();
             // The candidates of a name that the Java file imports.
-            let mut bare_java: HashMap<String, Option<Vec<Text>>> = HashMap::new();
+            let mut bare_java: HashMap<String, Option<Vec<Text>>> = HashMap::default();
             // Rust: a module path and its callee to what it can name, apart for a caller whose id two
             // functions share; a list of candidates to the nearest of them.
-            let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::new();
-            let mut nearest: HashMap<(*const Text, usize), String> = HashMap::new();
+            let mut rs_paths: HashMap<(bool, Key2), Vec<Text>> = HashMap::default();
+            let mut nearest: HashMap<(*const Text, usize), String> = HashMap::default();
             // Rust: what each factory that a receiver names returns ([`Binder::rs_made`]).
-            let mut rs_mades: HashMap<String, Option<(&str, &str)>> = HashMap::new();
+            let mut rs_mades: HashMap<String, Option<(&str, &str)>> = HashMap::default();
             let all_modules = || ws_modules.get_or_init(|| self.jm().modules(r, true));
             // #863: the class that `C` or `ns.C` is in a JS/TS file: its own, else the one an
             // import binds. "" is a name an import takes from outside the corpus.
@@ -7054,7 +7061,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             };
             let ws_names = self.ws_names.get(&r.file);
             let jargc = if self.jovl.is_empty() && self.arities.is_empty() {
-                HashMap::new()
+                HashMap::default()
             } else {
                 java_argc(r)
             };
@@ -7062,7 +7069,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let kt_calls = if is_kotlin(&r.file) {
                 kt_file_calls(r)
             } else {
-                HashMap::new()
+                HashMap::default()
             };
             let typed_recv: HashMap<usize, (&str, bool)> = r
                 .go_typed
@@ -7079,9 +7086,9 @@ impl<'a, 'j> Binder<'a, 'j> {
             // value (upstream `test_a_direct_call_takes_priority_over_a_method_value`).
             let has_values = matches!(lang_ext(&r.file), ".go" | ".py")
                 && r.call_text.iter().any(|t| t.starts_with(INDIRECT_RECV));
-            let mut called: HashSet<(Text, Text)> = HashSet::new();
+            let mut called: HashSet<(Text, Text)> = HashSet::default();
             // The pairs of the calls of a Kotlin file.
-            let mut kt_called: HashSet<Key2> = HashSet::new();
+            let mut kt_called: HashSet<Key2> = HashSet::default();
             let var_recv: HashMap<usize, &str> = r
                 .go_recvs
                 .iter()
@@ -7096,7 +7103,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 .filter_map(|i| i.parse().ok())
                 .collect();
             // #916: the `use`s around a Rust call, each scope read once.
-            let mut rs_near: HashMap<usize, Rc<RsUses>> = HashMap::new();
+            let mut rs_near: HashMap<usize, Rc<RsUses>> = HashMap::default();
             for (i, n) in r.calls.iter().enumerate() {
                 let mut c = r.call(n);
                 // D-152: a function passed or listed as a value.
@@ -7417,7 +7424,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                             && resolve_py_module(&r.file, spec, corpus).is_empty()
                             && let Some(f) = py_module_off_path(spec, corpus)
                         {
-                            let mut at = HashMap::from([(k2(&r.file, spec), f)]);
+                            let mut at = HashMap::from_iter([(k2(&r.file, spec), f)]);
                             tgt = self.py.symbol_at_run(&r.file, spec, &c.callee, &mut at);
                         }
                     } else if let def = self.py.symbol(&r.file, spec, name, &mut py_mod)
@@ -8163,7 +8170,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         // D-394: `kt_call` has looked in the types around a nested Kotlin caller.
                         && let Some(chain) =
                             if is_kotlin(&r.file) && self.nested.contains(c.caller_id.as_str()) {
-                                Some(HashSet::new())
+                                Some(HashSet::default())
                             } else {
                                 open_jvm_chain(
                                     self.named_class(text(owner, &c.caller_id)),
@@ -9321,7 +9328,7 @@ struct PathSymbols<'a> {
 impl<'a> PathSymbols<'a> {
     fn new(results: &'a [Cow<'_, Result>], value: &HashSet<Text>) -> Self {
         let mut s = Self::default();
-        let mut labels: HashMap<&str, &str> = HashMap::new();
+        let mut labels: HashMap<&str, &str> = HashMap::default();
         for r in results {
             labels.extend(r.nodes.iter().map(|n| (n.id.as_str(), n.label.as_str())));
             for e in &r.edges {
@@ -9383,12 +9390,12 @@ impl<'a> PathSymbols<'a> {
         for (depth, owner) in names.enumerate() {
             let wanted = named(owner);
             ids.retain(|id| {
-                let up = (0..=depth).fold(HashSet::from([*id]), |at, _| self.owners(&at));
+                let up = (0..=depth).fold(HashSet::from_iter([*id]), |at, _| self.owners(&at));
                 !up.is_disjoint(&wanted)
             });
         }
         let all = ids.clone();
-        ids.retain(|id| self.owners(&HashSet::from([*id])).is_disjoint(&all));
+        ids.retain(|id| self.owners(&HashSet::from_iter([*id])).is_disjoint(&all));
         match ids.len() {
             1 => ids.into_iter().next().unwrap_or(""),
             _ => "",
@@ -9446,9 +9453,9 @@ fn resolve_markdown(
     owner: &HashMap<Text, Text>,
 ) -> Vec<Edge> {
     let mut out = Vec::new();
-    let mut seen_sym: HashSet<String> = HashSet::new(); // FromID\0defID
-    let mut declared: HashMap<usize, Vec<String>> = HashMap::new(); // the predicates of `out[i]`
-    let mut linked: HashMap<(Text, Text), usize> = HashMap::new(); // a link's place in `out`
+    let mut seen_sym: HashSet<String> = HashSet::default(); // FromID\0defID
+    let mut declared: HashMap<usize, Vec<String>> = HashMap::default(); // the predicates of `out[i]`
+    let mut linked: HashMap<(Text, Text), usize> = HashMap::default(); // a link's place in `out`
     let any = results.iter().any(|r| !r.md_refs.is_empty());
     let defs: HashMap<&str, &Def> = results
         .iter()
@@ -9473,7 +9480,7 @@ fn resolve_markdown(
         .collect();
     let is_type = |d: &Def| !value.contains(d.id.as_str()) && !funcs.contains(d.id.as_str());
     // The types and the definitions without an owner, by name.
-    let mut of_name: HashMap<&str, Vec<&Def>> = HashMap::new();
+    let mut of_name: HashMap<&str, Vec<&Def>> = HashMap::default();
     for &d in defs.values().filter(|d| d.owner.is_empty() || is_type(d)) {
         of_name.entry(&d.name).or_default().push(d);
     }
@@ -9489,7 +9496,7 @@ fn resolve_markdown(
         })
         .map(|n| (n.source_file.as_str(), n.id.as_str()))
         .collect();
-    let mut by_base: HashMap<String, Vec<&str>> = HashMap::new();
+    let mut by_base: HashMap<String, Vec<&str>> = HashMap::default();
     if any {
         for f in corpus.iter() {
             by_base.entry(path::base(f)).or_default().push(f);
@@ -9516,8 +9523,8 @@ fn resolve_markdown(
                     .map_or(m.from_id.as_str(), |i| r.edges[i].target.as_str())
             })
             .collect();
-        let mut cited_ids: HashMap<&str, HashSet<String>> = HashMap::new();
-        let mut cited_files: HashMap<&str, HashSet<String>> = HashMap::new();
+        let mut cited_ids: HashMap<&str, HashSet<String>> = HashMap::default();
+        let mut cited_files: HashMap<&str, HashSet<String>> = HashMap::default();
         let mut hits: Vec<(String, String, bool)> = Vec::with_capacity(r.md_refs.len());
         for (m, &sec) in r.md_refs.iter().zip(&sections) {
             let tgt = resolve_md_target(&m.file, &m.target, m.wiki, corpus);
@@ -9736,8 +9743,8 @@ fn path_tokens(file: &str) -> impl Iterator<Item = &str> {
 /// Go `defQualifiers`: each code definition id to the tokens a qualified mention may cite it
 /// by: the labels of the nodes containing it and the segments of its source path.
 fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<Text, QualSet> {
-    let mut label: HashMap<&str, &str> = HashMap::new();
-    let mut parent: HashMap<&str, &str> = HashMap::new(); // contained id -> containing id
+    let mut label: HashMap<&str, &str> = HashMap::default();
+    let mut parent: HashMap<&str, &str> = HashMap::default(); // contained id -> containing id
     for r in results {
         for n in &r.nodes {
             label.insert(&n.id, &n.label);
@@ -9748,14 +9755,14 @@ fn def_qualifiers(results: &[Cow<'_, Result>]) -> HashMap<Text, QualSet> {
             }
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for r in results {
         let mut path_toks: Option<Arc<HashSet<String>>> = None;
         let mut file = "";
         for d in &r.defs {
             if path_toks.is_none() || d.file != file {
                 file = &d.file;
-                let mut s = HashSet::new();
+                let mut s = HashSet::default();
                 s.extend(path_tokens(&d.file).map(str::to_string));
                 path_toks = Some(Arc::new(s));
             }
@@ -9874,10 +9881,10 @@ fn go_generic(line: &str) -> Option<[&str; 3]> {
 /// Go `defOwners`: each method to the type that owns it: the node containing it, or for a Go
 /// method its receiver type within the package directory.
 fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
-    let mut owner: HashMap<Text, Text> = HashMap::new();
+    let mut owner: HashMap<Text, Text> = HashMap::default();
     // path without extension, type name -> top-level types of that name, for the owner names
     // only: foo.cpp finds its class in foo.h.
-    let mut sibling: HashMap<Key2, Vec<&super::extract::Def>> = HashMap::new();
+    let mut sibling: HashMap<Key2, Vec<&super::extract::Def>> = HashMap::default();
     for r in results {
         for d in &r.defs {
             if !d.owner.is_empty() {
@@ -9966,7 +9973,7 @@ fn def_owners(results: &[Cow<'_, Result>]) -> HashMap<Text, Text> {
 type PhpTypes = HashMap<String, Vec<(Text, Text)>>;
 
 fn php_types(results: &[Cow<'_, Result>]) -> PhpTypes {
-    let mut out = PhpTypes::new();
+    let mut out = PhpTypes::default();
     for r in (results.iter()).filter(|r| langfamily::of(&r.file) == "php") {
         // The label of a method is `T.m()`. A function declared above a type of its name gives
         // the node of both its label, `f()`.
@@ -9999,7 +10006,7 @@ fn php_without_stubs<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<Cow<'a, Resu
         return None;
     }
     // A method has no namespace: `T.m()` is no type or function `m`.
-    let (mut real, mut real_ids) = (HashSet::new(), HashSet::new());
+    let (mut real, mut real_ids) = (HashSet::default(), HashSet::default());
     for r in php() {
         let members: HashSet<Text> = (r.edges.iter())
             .filter(|e| e.relation == Relation::METHOD)
@@ -10061,7 +10068,7 @@ fn php_trait_methods<'m>(
 ) -> Vec<(&'m str, &'m str, Vec<Text>)> {
     let mut add: Vec<(&str, &str, Vec<Text>)> = Vec::new();
     for (cls, used) in traits {
-        let mut seen: HashSet<&str> = HashSet::from([cls.as_str()]);
+        let mut seen: HashSet<&str> = HashSet::from_iter([cls.as_str()]);
         let mut level: Vec<&str> = used.iter().map(String::as_str).collect();
         let names = |t: &str| methods.get(t).into_iter().flatten();
         let mut got: HashSet<&str> = names(cls).map(|(n, _)| n.as_str()).collect();
@@ -10179,7 +10186,7 @@ fn self_target_where(
 ) -> String {
     let mut level: Vec<&str> = vec![cls];
     // Each class once, or a cyclic chain fans out per level.
-    let mut seen: HashSet<&str> = HashSet::from([cls]);
+    let mut seen: HashSet<&str> = HashSet::from_iter([cls]);
     // Bounded so a cyclic inherits chain can't hang.
     let mut depth = 0;
     let mut stub = String::new();
@@ -10240,7 +10247,7 @@ fn open_jvm_chain<'a>(
     if cls.is_empty() {
         return None;
     }
-    let mut seen: HashSet<&str> = HashSet::from([cls]);
+    let mut seen: HashSet<&str> = HashSet::from_iter([cls]);
     let mut level = vec![cls];
     let mut open = false;
     // Bounded so a cyclic inherits chain can't hang.
@@ -10461,7 +10468,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, true, mods, &mut HashSet::new())
+        self.follow(from, spec, name, true, mods, &mut HashSet::default())
     }
 
     /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
@@ -10472,7 +10479,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, false, mods, &mut HashSet::new())
+        self.follow(from, spec, name, false, mods, &mut HashSet::default())
     }
 
     fn follow(
@@ -10564,7 +10571,7 @@ impl Py<'_> {
     /// to something else, to one of several, or only in a function: no namesake is meant.
     fn bound_elsewhere(&self, from: &str, spec: &str, name: &str) -> bool {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
-        let mut seen: HashSet<Key2> = HashSet::new();
+        let mut seen: HashSet<Key2> = HashSet::default();
         while let Some(f) = self.module(&from, &spec) {
             let key = k2(&f, &name);
             let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
@@ -10689,7 +10696,7 @@ impl Py<'_> {
     fn body_import(&self, r: &Result, name: &str) -> Option<PyName> {
         let mut found = (r.import_aliases.iter())
             .filter(|a| a.in_func && a.local == name)
-            .map(|a| self.imported(&r.file, a, &mut HashSet::new()));
+            .map(|a| self.imported(&r.file, a, &mut HashSet::default()));
         let first = found.next()?;
         Some(if found.all(|n| n == first) {
             first
@@ -10708,7 +10715,7 @@ impl Py<'_> {
     /// D-235: what `cur.name` is.
     fn member(&self, cur: &PyName, name: &str) -> PyName {
         match cur {
-            PyName::Module(f) => self.attr(f, name, &mut HashSet::new()),
+            PyName::Module(f) => self.attr(f, name, &mut HashSet::default()),
             PyName::Def(c) => Some(self.nested_in(c, name))
                 .filter(|id| !id.is_empty())
                 .map_or(PyName::Unknown, PyName::Def),
@@ -10721,7 +10728,7 @@ impl Py<'_> {
     fn path(&self, r: &Result, segs: &[&str], first: Option<PyName>) -> PyName {
         let name = segs[0];
         let mut rest = 1;
-        let mut cur = first.unwrap_or_else(|| self.attr(&r.file, name, &mut HashSet::new()));
+        let mut cur = first.unwrap_or_else(|| self.attr(&r.file, name, &mut HashSet::default()));
         let own = ids2(self.local, &r.file, name)
             .iter()
             .any(|id| text(self.owner, id).is_empty());
@@ -10777,7 +10784,7 @@ impl Py<'_> {
                 .map(|im| im.spec.as_str())
                 .filter(|m| !PY_STDLIB.contains(&m.split('.').next().unwrap_or("")))
                 .collect();
-            let mut seen: HashMap<&str, (usize, usize)> = HashMap::new();
+            let mut seen: HashMap<&str, (usize, usize)> = HashMap::default();
             for m in specs {
                 // ponytail: a scan root more than four packages deep is not found.
                 for (i, _) in m.match_indices('.').take(4).filter(|(i, _)| *i > 0) {
@@ -10917,9 +10924,9 @@ fn resolve_import_guided(
     id_file: &HashMap<Text, Text>,
     py: Py<'_>,
 ) -> (Vec<Edge>, HashSet<CallSite>) {
-    let mut py_mod: HashMap<Key2, String> = HashMap::new();
+    let mut py_mod: HashMap<Key2, String> = HashMap::default();
     // (module_stem, symbol) -> def ids, only for a stem some import names.
-    let mut want: HashSet<&str> = HashSet::new();
+    let mut want: HashSet<&str> = HashSet::default();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
@@ -10927,7 +10934,7 @@ fn resolve_import_guided(
             }
         }
     }
-    let mut index: HashMap<String, Vec<String>> = HashMap::new();
+    let mut index: HashMap<String, Vec<String>> = HashMap::default();
     if !want.is_empty() {
         for r in results {
             for d in &r.defs {
@@ -10948,12 +10955,12 @@ fn resolve_import_guided(
     }
 
     let mut out = Vec::new();
-    let mut resolved: HashSet<CallSite> = HashSet::new();
+    let mut resolved: HashSet<CallSite> = HashSet::default();
     for r in results {
         if r.import_aliases.is_empty() {
             continue;
         }
-        let mut aliases: HashMap<&str, &ImportAlias> = HashMap::new();
+        let mut aliases: HashMap<&str, &ImportAlias> = HashMap::default();
         for a in &r.import_aliases {
             if !a.in_func {
                 aliases.insert(&a.local, a); // last write wins, mirroring upstream alias dict
@@ -11148,7 +11155,7 @@ impl<'a> CsNamed<'a> {
             })
         }
         let near = self.near.get_or_init(|| {
-            let mut near: HashMap<&str, Option<CsDecl>> = HashMap::new();
+            let mut near: HashMap<&str, Option<CsDecl>> = HashMap::default();
             if self.decls.iter().any(|d| d.1 != self.decls[0].1) {
                 return near;
             }
@@ -11242,8 +11249,8 @@ impl<'a> CsDecls<'a> {
 }
 
 fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
-    let mut types: HashMap<_, CsNamed> = HashMap::new();
-    let mut spaces: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut types: HashMap<_, CsNamed> = HashMap::default();
+    let mut spaces: HashMap<&str, Option<&str>> = HashMap::default();
     for r in results.iter().filter(|r| has_ext(&r.file, ".cs")) {
         let names: HashMap<&str, &str> = (r.defs.iter())
             .map(|d| (d.id.as_str(), d.name.as_str()))
@@ -11276,7 +11283,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
             }
         }
     }
-    let mut kinds = HashMap::new();
+    let mut kinds = HashMap::default();
     for e in results.iter().flat_map(|r| &r.cs_types) {
         let mut f = e.split(' ');
         let (Some(id), Some(ns)) = (f.next(), f.next()) else {
@@ -11288,7 +11295,7 @@ fn cs_decls_of<'a>(results: &'a [Cow<'_, Result>]) -> CsDecls<'a> {
             *at = None;
         }
     }
-    let (mut nested, mut inner) = (HashMap::new(), HashMap::<_, Vec<_>>::new());
+    let (mut nested, mut inner) = (HashMap::default(), HashMap::<_, Vec<_>>::default());
     // The entry of its arity comes next.
     let mut last = None;
     for e in results.iter().flat_map(|r| &r.cs_nested) {
@@ -11348,7 +11355,7 @@ struct CsScope<'a> {
 
 impl<'a> CsScopes<'a> {
     fn new(r: &'a Result) -> Self {
-        let mut types: HashMap<&str, Vec<CsScope>> = HashMap::new();
+        let mut types: HashMap<&str, Vec<CsScope>> = HashMap::default();
         for e in &r.cs_types {
             let mut f = e.split(' ');
             let id = f.next().unwrap_or("");
@@ -11379,7 +11386,7 @@ impl<'a> CsScopes<'a> {
                 at.push(s);
             }
         }
-        let mut up = HashMap::new();
+        let mut up = HashMap::default();
         for e in &r.edges {
             if matches!(e.relation.as_str(), "method" | "defines" | "contains") {
                 up.entry(e.target.as_str()).or_insert(e.source.as_str());
@@ -11538,7 +11545,7 @@ fn cs_explicit<'a>(
     let arity = |qual: &str| qual.rsplit_once('`').map(|(_, n)| Text::from(n));
     // The bases of a type by id, and by name and arity.
     let sets: OnceCell<(HashSet<_>, HashSet<_>)> = OnceCell::new();
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for r in results {
         let mut scopes = None;
         for e in &r.cs_nested {
@@ -11913,7 +11920,7 @@ impl<'a> ImportedSet<'a> {
             return None;
         }
         if (self.memo.borrow().as_ref()).is_none_or(|(f, _)| f != file) {
-            let mut set = HashSet::new();
+            let mut set = HashSet::default();
             for ts in self.targets.get(file).map_or(&[][..], Vec::as_slice) {
                 set.extend(ts.iter().cloned());
             }
@@ -11996,7 +12003,7 @@ struct PsFiles<'a> {
 
 impl<'a> PsFiles<'a> {
     fn new(results: &'a [Cow<'_, Result>]) -> Self {
-        let (mut paths, mut names) = (HashMap::new(), HashMap::new());
+        let (mut paths, mut names) = (HashMap::default(), HashMap::default());
         for n in results.iter().flat_map(|r| &r.nodes) {
             let f = n.source_file.as_str();
             if f.is_empty() || n.label != path::base(f) {

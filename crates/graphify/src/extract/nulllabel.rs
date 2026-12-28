@@ -6,7 +6,8 @@
 //! Go's `segVal` and `labelInputs` are `SegVal` and `LabelInputs` in `extract.rs` (they ride in
 //! `Result`); their fields are the Go fields, in snake case.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fasthash::HashSet;
+use std::collections::BTreeMap;
 
 use arborist::Node;
 use gostd::strings::{to_lower, to_upper};
@@ -160,7 +161,7 @@ pub(super) fn compose_id(inp: &LabelInputs) -> String {
                 }
                 SegState::Known => {
                     let mut norm: Vec<String> = Vec::new();
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     for a in &inp.attrs {
                         let v = normalize_seg(a, &inp.value_case);
                         if v.is_empty() || !seen.insert(v.clone()) {

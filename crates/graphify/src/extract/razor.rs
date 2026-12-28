@@ -2,8 +2,8 @@
 //! `.razor` and `.cshtml`. The `context` and `metadata` of an edge are not carried (the model has
 //! no field for them).
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -116,7 +116,7 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
             file: rel.to_string(),
             ..Result::default()
         },
-        seen: HashMap::from([(file_id.clone(), file_id.clone())]),
+        seen: HashMap::from_iter([(file_id.clone(), file_id.clone())]),
     };
     r.node(
         &file_id,
@@ -243,7 +243,7 @@ pub(crate) fn bind_csharp(
     let razor = |f: &str| matches!(langfamily::lang_ext(f), ".razor" | ".cshtml");
     // (file, name) -> the line and qualifier of each `@inject` of that name. The file holds one
     // edge to the stub for all of them, or only the `calls` of a `<Name>` tag.
-    let mut injects: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::new();
+    let mut injects: HashMap<(&str, &str), Vec<(i64, &str)>> = HashMap::default();
     for r in results {
         for e in &r.razor_injects {
             let mut p = e.splitn(3, ' ');
@@ -254,7 +254,7 @@ pub(crate) fn bind_csharp(
         }
     }
     let by_id: HashMap<&str, &Node> = nodes.iter().flatten().map(|n| (n.id.as_str(), n)).collect();
-    let mut usings: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut usings: HashMap<&str, Vec<&str>> = HashMap::default();
     for e in edges.iter().flatten() {
         if e.relation == Relation::IMPORTS
             && razor(e.source_file.as_str())
@@ -286,11 +286,11 @@ pub(crate) fn bind_csharp(
         }
     };
     // (file, old target) -> new target
-    let mut remap: HashMap<(&str, &str), String> = HashMap::new();
+    let mut remap: HashMap<(&str, &str), String> = HashMap::default();
     // The `references` edges of the bound `@inject` lines, and the (file, stub) pairs whose
     // every line is bound.
     let mut added: Vec<Vec<Edge>> = vec![Vec::new(); edges.len()];
-    let mut bound: HashSet<(String, String)> = HashSet::new();
+    let mut bound: HashSet<(String, String)> = HashSet::default();
     for (p, part) in edges.iter().enumerate() {
         for e in part {
             let f = e.source_file.as_str();
@@ -404,7 +404,7 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     if named.is_empty() {
         return;
     }
-    let mut real: HashMap<String, Vec<&Node>> = HashMap::new();
+    let mut real: HashMap<String, Vec<&Node>> = HashMap::default();
     for n in nodes.iter().flatten() {
         let l = n.label.as_str();
         if n.file_type == "code"
@@ -465,7 +465,7 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
 fn one_per_pair(edges: Vec<Edge>) -> Vec<Edge> {
     let mut sorted: Vec<&Edge> = edges.iter().collect();
     sorted.sort_by(|a, b| (&a.target, a.relation.as_str()).cmp(&(&b.target, b.relation.as_str())));
-    let mut kept: HashMap<&str, &Edge> = HashMap::new();
+    let mut kept: HashMap<&str, &Edge> = HashMap::default();
     for e in sorted {
         let keep_old = kept.get(e.target.as_str()).is_some_and(|old| {
             (e.relation == Relation::REFERENCES && old.relation != Relation::REFERENCES)
@@ -477,7 +477,7 @@ fn one_per_pair(edges: Vec<Edge>) -> Vec<Edge> {
             kept.insert(&e.target, e);
         }
     }
-    let mut done: HashSet<&str> = HashSet::new();
+    let mut done: HashSet<&str> = HashSet::default();
     edges
         .iter()
         .filter(|e| done.insert(&e.target))

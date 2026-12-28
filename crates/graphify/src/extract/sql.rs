@@ -4,8 +4,8 @@
 //! is the SQL part of upstream `_rewire_unique_stub_nodes`; D-970. [`bind_schemas`] gives each
 //! schema one node that contains the objects named in it (D-972).
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use arborist::Node;
@@ -451,7 +451,7 @@ fn body_refs(masked: &str, plsql: bool) -> Vec<(&'static str, String, usize, boo
     });
 
     let mut reads: Vec<(usize, &str)> = Vec::new();
-    let mut aliases: HashMap<String, &str> = HashMap::new();
+    let mut aliases: HashMap<String, &str> = HashMap::default();
     // The `writes` before a read are passed once: both lists are in source order.
     let mut w = 0;
     find_all(&BODY_READ, masked, 0, |m| {
@@ -935,7 +935,7 @@ impl<'s> Sql<'s> {
 
     /// The REFERENCES of a table's columns and table constraints.
     fn columns(&mut self, table: &str, col: Node<'_>, at: usize) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut has_error = false;
         let mut names = Vec::new();
         for cd in kids(col) {
@@ -1185,7 +1185,7 @@ impl<'s> Sql<'s> {
         // The CTE names in force, and per node how many of them it sees.
         let mut ctes: Vec<String> = Vec::new();
         // Per FROM clause, the table of each alias; a node knows the clause that it is in.
-        let mut scopes: Vec<HashMap<String, String>> = vec![HashMap::new()];
+        let mut scopes: Vec<HashMap<String, String>> = vec![HashMap::default()];
         let mut stack = vec![(top, 0, 0)];
         while let Some((n, depth, mut scope)) = stack.pop() {
             ctes.truncate(depth);
@@ -1290,7 +1290,7 @@ impl<'s> Sql<'s> {
             }
         }
         // A bare name finds its one schema-qualified definition.
-        let mut bare: HashMap<String, Option<String>> = HashMap::new();
+        let mut bare: HashMap<String, Option<String>> = HashMap::default();
         for (key, id) in &self.tables {
             if let Some((_, name)) = key.rsplit_once('.') {
                 let one = bare.entry(name.to_string()).or_insert(Some(id.clone()));
@@ -1470,17 +1470,17 @@ impl<'s> Sql<'s> {
             body_end(&masked[..next.map_or(masked.len(), |&s| s)], pos)
         };
         // Two routines can share a line.
-        let mut on_line: HashMap<usize, HashSet<String>> = HashMap::new();
+        let mut on_line: HashMap<usize, HashSet<String>> = HashMap::default();
         for &(at, _, name) in &routines {
             (on_line.entry(at).or_default()).insert(make_id(&[&self.b.file, name]));
         }
         // The walk's routines by line: one under another id than the scan's is a misread header.
-        let mut walked: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut walked: HashMap<usize, Vec<String>> = HashMap::default();
         for (id, at) in &self.routine_lines {
             walked.entry(*at).or_default().push(id.clone());
         }
         // What the walk found of each routine with an ERROR; the scan adds the rest.
-        let mut refs: HashMap<String, HashSet<(&'static str, String)>> = HashMap::new();
+        let mut refs: HashMap<String, HashSet<(&'static str, String)>> = HashMap::default();
         for e in &self.b.res.edges {
             let relation = ["reads_from", "writes_to"]
                 .into_iter()
@@ -1515,7 +1515,7 @@ impl<'s> Sql<'s> {
 
         // Bodies before specs, so a member has the line of its definition.
         packages.sort_by_key(|p| !p.0);
-        let mut member_seen: HashMap<String, HashSet<(&'static str, String)>> = HashMap::new();
+        let mut member_seen: HashMap<String, HashSet<(&'static str, String)>> = HashMap::default();
         for (is_body, start, end, package) in packages {
             let package_id = make_id(&[&self.b.file, package]);
             let first = self.line_at(start);
@@ -1604,11 +1604,11 @@ pub(super) fn extract_sql(rel_path: &str, raw: &[u8]) -> Option<Result> {
         b: Builder::new(rel_path),
         src: &src,
         newlines: src.match_indices('\n').map(|(i, _)| i).collect(),
-        tables: HashMap::new(),
-        routines: HashMap::new(),
-        routine_lines: HashMap::new(),
-        error_routines: HashSet::new(),
-        dropped: HashMap::new(),
+        tables: HashMap::default(),
+        routines: HashMap::default(),
+        routine_lines: HashMap::default(),
+        error_routines: HashSet::default(),
+        dropped: HashMap::default(),
     };
     parse_root(&patched, arborist_grammars::sql::language(), |root| {
         sql.walk(root)
@@ -1668,10 +1668,10 @@ pub(crate) fn bind_stubs(
             ".yaml" | ".yml"
         )
     };
-    let mut defined: HashSet<&str> = HashSet::new();
-    let mut types: HashMap<String, Vec<&GraphNode>> = HashMap::new();
-    let mut folded: HashMap<String, Vec<&GraphNode>> = HashMap::new();
-    let mut functions: HashMap<String, Vec<&GraphNode>> = HashMap::new();
+    let mut defined: HashSet<&str> = HashSet::default();
+    let mut types: HashMap<String, Vec<&GraphNode>> = HashMap::default();
+    let mut folded: HashMap<String, Vec<&GraphNode>> = HashMap::default();
+    let mut functions: HashMap<String, Vec<&GraphNode>> = HashMap::default();
     for n in nodes.iter().flatten().filter(|n| !n.source_file.is_empty()) {
         defined.insert(n.id.as_str());
         let (label, file) = (trim_space(&n.label), n.source_file.as_str());
@@ -1743,7 +1743,7 @@ pub(crate) fn bind_stubs(
 /// D-972: one node per schema name in the corpus, the one a `CREATE SCHEMA` made when there is
 /// one, and `contains` for the marked edges. A schema left with no file and no object goes.
 pub(crate) fn bind_schemas(nodes: &mut [Vec<GraphNode>], edges: &mut [Vec<Edge>]) {
-    let mut best: HashMap<String, bool> = HashMap::new();
+    let mut best: HashMap<String, bool> = HashMap::default();
     for n in nodes
         .iter()
         .flatten()
@@ -1755,12 +1755,12 @@ pub(crate) fn bind_schemas(nodes: &mut [Vec<GraphNode>], edges: &mut [Vec<Edge>]
         return;
     }
     let mark = rel(SCHEMA_MARK);
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: HashSet<String> = HashSet::default();
     for e in edges.iter_mut().flatten().filter(|e| e.relation == mark) {
         e.relation = Relation::CONTAINS;
         used.insert(e.source.to_string());
     }
-    let mut made: HashSet<String> = HashSet::new();
+    let mut made: HashSet<String> = HashSet::default();
     for part in nodes {
         part.retain_mut(|n| {
             if n.file_type != SCHEMA_MARK {

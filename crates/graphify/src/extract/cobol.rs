@@ -3,8 +3,9 @@
 //! COBOL. Upstream's `resolve_cobol_copybook_performs` (a `PERFORM` of a paragraph that a
 //! copybook or the copying program holds) runs over every file at once: [`copybook_performs`].
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -361,7 +362,7 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
     let source = crate::detect::go_lossy(src);
     let mut c = Cob {
         b: Builder::new(rel),
-        seen_edges: HashSet::new(),
+        seen_edges: HashSet::default(),
     };
     let file_id = c.b.file_id.clone();
     let lines = code_lines(&source);
@@ -369,11 +370,11 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
     let mut current_scope = file_id.clone();
     let mut in_procedure = false;
     let mut in_exec = false;
-    let mut paragraphs: HashMap<(String, String), String> = HashMap::new();
+    let mut paragraphs: HashMap<(String, String), String> = HashMap::default();
     // (scope, program, name, line)
     let mut performs: Vec<(String, String, String, usize)> = Vec::new();
     let mut go_tos: Vec<(String, String, String, usize)> = Vec::new();
-    let mut order: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    let mut order: HashMap<String, Vec<(String, bool)>> = HashMap::default();
     // (scope, program, first, last, line)
     let mut ranges: Vec<(String, String, String, String, usize)> = Vec::new();
     let mut program_stack: Vec<String> = Vec::new();
@@ -612,9 +613,9 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
     let fids = FileIds::new(results);
     let mut files: BTreeSet<String> = BTreeSet::new();
     let mut programs: BTreeSet<String> = BTreeSet::new();
-    let mut owner: HashMap<&str, &str> = HashMap::new();
-    let mut labels: HashMap<&str, String> = HashMap::new();
-    let mut copied: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut owner: HashMap<&str, &str> = HashMap::default();
+    let mut labels: HashMap<&str, String> = HashMap::default();
+    let mut copied: HashMap<String, BTreeSet<String>> = HashMap::default();
     for r in &cobol {
         let fid = fids.of(&r.file);
         files.insert(fid.clone());
@@ -647,7 +648,7 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         .filter(|e| e.relation == Relation::CALLS)
         .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
-    let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::new();
+    let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::default();
     for (&p, &scope) in &owner {
         by_scope
             .entry(scope)

@@ -1,6 +1,6 @@
 //! Port of `verilog.go`. Filled by graphify-rs-ihc.41.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -93,7 +93,7 @@ impl Builder {
     /// the module of this file that bears the name, else a reference the resolver binds to the one
     /// module of the corpus or leaves as a stub.
     fn verilog_instances(&mut self, root: Node<'_>, src: &[u8]) {
-        let mut locals = HashSet::new();
+        let mut locals = HashSet::default();
         walk(Some(root), |c| {
             if c.kind() == "module_declaration" {
                 locals.insert(header_name(c, src));
@@ -643,7 +643,7 @@ impl Builder {
         let mut sv = Sv {
             b: self,
             labels,
-            supers: HashSet::new(),
+            supers: HashSet::default(),
         };
         let nl = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as i64;
         // Matches come in order, so the char offset and raw line count advance incrementally.

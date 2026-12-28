@@ -2,7 +2,7 @@
 //! and Lazarus `.lpk` (`extract.py` `extract_slnx`, `extract_csproj`, `extract_lazarus_package`)
 //! (D-192). Also the small ElementTree the XAML extractor reads its tree from.
 
-use std::collections::HashSet;
+use crate::fasthash::HashSet;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -232,7 +232,7 @@ impl Out {
                 file: rel.to_string(),
                 ..Result::default()
             },
-            seen: HashSet::new(),
+            seen: HashSet::default(),
         };
         let id = make_id(&[rel]);
         o.node(&id, &gostd::filepath::base(rel), "code", rel, loc);
@@ -302,7 +302,7 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
     let src = crate::detect::go_lossy(src);
     let mut o = Out::new(rel, Loc::default());
     let mut file_id = o.file_id();
-    let mut guids: std::collections::HashMap<String, String> = Default::default();
+    let mut guids: crate::fasthash::HashMap<String, String> = Default::default();
     for m in SLN_PROJECT.find_all_string_submatch(&src, -1) {
         let name = m[1].unwrap_or("");
         let path = m[2].unwrap_or("").replace('\\', "/");
@@ -372,7 +372,7 @@ pub(crate) fn extract_slnx(rel: &str, src: &[u8]) -> Option<Result> {
     let mut o = Out::new(rel, Loc::default());
     let file_id = o.file_id();
     let ns = tree.space.clone();
-    let mut projects: HashSet<String> = HashSet::new();
+    let mut projects: HashSet<String> = HashSet::default();
     let mut ids = Vec::new();
     for p in tree.iter_tag(&ns, "Project") {
         let Some(path) = p.get("Path").filter(|s| !s.is_empty()) else {

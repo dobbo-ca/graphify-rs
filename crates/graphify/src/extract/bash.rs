@@ -1,7 +1,7 @@
 //! Port of `bash.go`. Filled by graphify-rs-ihc.35.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -18,7 +18,7 @@ static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `extractBash`: `None` when the parse budget stops the parse (see `builder`). Function
 /// definitions, `source`/`.` includes and call edges out of a shell script.
 pub(crate) fn extract_bash(rel: &str, src: &[u8]) -> Option<Result> {
-    extract_bash_with(rel, src, HashMap::new())
+    extract_bash_with(rel, src, HashMap::default())
 }
 
 /// [`extract_bash`] with directory variables set from outside, each relative to the script's
@@ -78,7 +78,7 @@ fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mask = *BASH_FUNC_KINDS
         .get()
         .expect("kinds::register_kinds was not called");
-    let mut funcs = HashSet::new();
+    let mut funcs = HashSet::default();
     walk_kinds(Some(n), mask, |cv| {
         let name = field_text(cv, "name", src);
         if !name.is_empty() {
@@ -95,7 +95,7 @@ fn collect_bash_funcs(n: Node<'_>, src: &[u8]) -> HashSet<String> {
 /// values end in, else "".
 // ponytail: `read V` and `printf -v V` are not seen.
 fn collect_bash_sets(n: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut set = HashMap::new();
+    let mut set = HashMap::default();
     let mut insert = |name: String, value: &str| {
         let file = |v: &str| unquote(v).rsplit('/').next().unwrap_or("").to_string();
         let old = set.entry(name).or_insert_with(|| value.to_string());
@@ -471,7 +471,7 @@ fn bash_sourced(
             _ => {}
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let found = words.into_iter();
     let found = found.filter_map(|w| bash_pattern(w, file, vars, set));
     found.filter(|f| seen.insert(f.clone())).collect()
@@ -509,7 +509,7 @@ fn bash_put(word: &str, var: &str, vals: &[String]) -> Vec<String> {
 
 /// The arguments of each command of the file `root`, by the name of the command.
 fn bash_args(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<Vec<String>>> {
-    let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    let mut out: HashMap<String, Vec<Vec<String>>> = HashMap::default();
     root.preorder(|c| {
         if c.kind() == "command" {
             let args = (0..c.named_child_count()).filter_map(|i| c.named_child(i));

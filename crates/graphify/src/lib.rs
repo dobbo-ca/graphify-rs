@@ -10,6 +10,7 @@ pub mod cluster;
 pub mod detect;
 pub mod export;
 pub mod extract;
+mod fasthash;
 pub mod fsutil;
 pub mod goerr;
 pub mod graph;

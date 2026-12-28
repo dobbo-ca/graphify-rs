@@ -12,10 +12,10 @@
 //! `ts.ErrBudget` panic), and `file_from_bytes` then returns the file node with `over_budget`
 //! set, as Go's `FileFromBytes` recover does.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
 
 use arborist::{Language, Node, TreeCursor};
 use gostd::strings::trim_space;
@@ -83,14 +83,14 @@ impl Builder {
                 file: rel.to_string(),
                 ..Result::default()
             },
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             js_ns: Vec::new(),
             js_ns_defs: Vec::new(),
-            strs: HashMap::new(),
-            go_imps: HashMap::new(),
-            go_generic: HashSet::new(),
-            java_nested: HashSet::new(),
-            go_method_tparams: HashMap::new(),
+            strs: HashMap::default(),
+            go_imps: HashMap::default(),
+            go_generic: HashSet::default(),
+            java_nested: HashSet::default(),
+            go_method_tparams: HashMap::default(),
             go_late: false,
             claims: RefCell::default(),
             raws: RefCell::default(),
@@ -139,7 +139,7 @@ impl Builder {
     pub(crate) fn flush_fields(&mut self) {
         // The ids of the stubs the resolver may make for a referenced type.
         let stubs: HashSet<String> = self.res.type_refs.iter().map(stub_id).collect();
-        let mut done = HashSet::new();
+        let mut done = HashSet::default();
         for (owner_id, owner, name, kind, loc) in std::mem::take(&mut self.fields) {
             if !done.insert((owner_id.clone(), name.clone())) {
                 continue;

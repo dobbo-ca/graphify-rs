@@ -1,7 +1,8 @@
 //! Port of `manifest.go`: the package-manifest pass (`pyproject.toml`, `Cargo.toml`, `go.mod`,
 //! `pom.xml`, plus D-173 `apm.yml`; D-240 reads the JS workspaces). Filled by graphify-rs-ihc.17.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fasthash::HashSet;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -124,11 +125,11 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
         }
         res.nodes.push(n);
     }
-    let mut stubbed: HashSet<String> = HashSet::new(); // external dep ids already emitted
+    let mut stubbed: HashSet<String> = HashSet::default(); // external dep ids already emitted
     for m in modules.values().flatten() {
         let own_id = make_id(&["pkg", &m.name]);
         let mut dep_names: Vec<&str> = Vec::with_capacity(m.deps.len());
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         for dep in &m.deps {
             if dep.is_empty() {
                 continue;

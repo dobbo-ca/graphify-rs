@@ -4,7 +4,7 @@
 //! initializers, subscripts and enum cases, free functions, `import` modules, supertypes, the
 //! types of fields, parameters and return types, and call edges out of a .swift file.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 
 use arborist::Node;
 
@@ -603,7 +603,7 @@ fn operand_tail(mut n: Node<'_>) -> Option<Node<'_>> {
 /// `_swift_type_parameters_in_scope`: the generic parameters of `n` and every declaration
 /// around it, which name no corpus type.
 fn type_params_in_scope(n: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut scope = Some(n);
     while let Some(s) = scope {
         for tp in kids(s).filter(|c| c.kind() == "type_parameters") {

@@ -5,7 +5,8 @@
 //! and `Workspaces::alias` resolves a specifier through them (upstream `_resolve_js_module_path`).
 //! #636: and `#subpath` specifiers through `imports` of the nearest `package.json`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::fasthash::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use gostd::filepath::match_pattern;

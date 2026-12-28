@@ -2,8 +2,8 @@
 //! D-193): a component tree from `object Name: TClass ... end` blocks, by regex.
 //! Tests: `src/extract/tests/pascal.rs`.
 
+use crate::fasthash::HashSet;
 use std::borrow::Cow;
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -140,8 +140,8 @@ pub(crate) fn extract_form(rel: &str, src: &[u8], binary: bool, lfm: bool) -> Re
         ..Result::default()
     };
     let file_id = make_id(&[rel]);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut seen_edges: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
+    let mut seen_edges: HashSet<(String, String, Relation)> = HashSet::default();
     let src_file = file_of(rel);
     let mut add_node = |res: &mut Result, id: &str, label: &str, n: i64| {
         if seen.insert(id.to_string()) {

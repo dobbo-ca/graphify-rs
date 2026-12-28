@@ -3,7 +3,7 @@
 //!
 //! `Node::parent` descends from the root, so nothing here asks it of each call or function.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 
 use arborist::Node;
 

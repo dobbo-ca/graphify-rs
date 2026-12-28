@@ -3,7 +3,7 @@
 //! nested under their type. Calls are recorded by the called name and resolved against the corpus
 //! by `resolve`.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -477,7 +477,7 @@ fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebinds {
         return out;
     }
     // The variables that may hold any value: assigned one, or a parameter of a closure.
-    let mut open: HashSet<String> = HashSet::new();
+    let mut open: HashSet<String> = HashSet::default();
     let mut stack: Vec<Node<'_>> = kids(method)
         .filter(|c| c.kind() != "formal_parameters")
         .collect();
@@ -690,13 +690,13 @@ fn php_consts(cx: &mut Cx, from: &str, n: Option<Node<'_>>, src: &[u8]) {
 /// is a type of this file (matched without case). No stub is made for any other scope, and a
 /// type does not reference itself.
 fn php_const_edges(b: &mut Builder, cx: Cx) {
-    let mut by_label: HashMap<String, String> = HashMap::new();
+    let mut by_label: HashMap<String, String> = HashMap::default();
     for n in &b.res.nodes {
         by_label
             .entry(to_lower(&n.label))
             .or_insert_with(|| n.id.to_string());
     }
-    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut seen: HashSet<(String, String)> = HashSet::default();
     for (from, name, loc) in cx.consts {
         let Some(to) = by_label.get(&to_lower(&name)) else {
             continue;

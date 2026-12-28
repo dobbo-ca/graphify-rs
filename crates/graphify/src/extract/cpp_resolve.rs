@@ -12,8 +12,9 @@
 //! - the class is defined more than once (two `Impl` structs in two files);
 //! - the call goes through a smart pointer with `.` (`p.reset()` is the pointer's own).
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use gostd::path;
@@ -137,11 +138,11 @@ const LIBC_HEADERS: &str = " aio.h alloca.h assert.h byteswap.h complex.h conio.
 impl<'a> CIncludes<'a> {
     pub(crate) fn new(results: &'a [Cow<'_, Result>]) -> CIncludes<'a> {
         let base = |f: &'a str| f.rsplit('/').next().unwrap_or(f);
-        let mut named: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<&str>> = HashMap::default();
         for r in results {
             named.entry(base(&r.file)).or_default().push(&r.file);
         }
-        let mut direct: HashMap<&str, Vec<(&str, bool)>> = HashMap::new();
+        let mut direct: HashMap<&str, Vec<(&str, bool)>> = HashMap::default();
         for r in results.iter().filter(|r| is_c_family(&r.file)) {
             let dir = path::dir(&r.file);
             for i in &r.imps {
@@ -174,7 +175,7 @@ impl<'a> CIncludes<'a> {
         }
         CIncludes {
             direct,
-            memo: HashMap::new(),
+            memo: HashMap::default(),
             held: 0,
         }
     }
@@ -183,7 +184,7 @@ impl<'a> CIncludes<'a> {
         if let Some(r) = self.memo.get(file) {
             return r.clone();
         }
-        let mut out: HashMap<&'a str, bool> = HashMap::new();
+        let mut out: HashMap<&'a str, bool> = HashMap::default();
         for sure in [true, false] {
             let mut todo: Vec<&str> = vec![file];
             todo.extend(out.keys());
@@ -346,8 +347,8 @@ fn include_closure(
     root: bool,
 ) -> Closure {
     let base = |f: &str| f.rsplit('/').next().unwrap_or_default().to_string();
-    let mut number: HashMap<String, u32> = HashMap::new();
-    let mut named: HashMap<String, Vec<(&str, u32)>> = HashMap::new();
+    let mut number: HashMap<String, u32> = HashMap::default();
+    let mut named: HashMap<String, Vec<(&str, u32)>> = HashMap::default();
     for (i, r) in (0..).zip(results) {
         number.insert(r.file.clone(), i);
         named.entry(base(&r.file)).or_default().push((&r.file, i));
@@ -400,18 +401,18 @@ fn include_closure(
 /// the definition is not alone in the corpus: the declaration then stays a node of its own.
 fn prove_forwards(closure: &Closure, fwds: &[Fact], heads: &[Fact]) -> HashMap<String, String> {
     // A class id ignores the namespace: an id seen under two paths is not one class.
-    let mut paths: HashMap<&str, &str> = HashMap::new();
-    let mut mixed: HashSet<&str> = HashSet::new();
+    let mut paths: HashMap<&str, &str> = HashMap::default();
+    let mut mixed: HashSet<&str> = HashSet::default();
     for &(_, id, path, ..) in fwds.iter().chain(heads) {
         if *paths.entry(id).or_insert(path) != path {
             mixed.insert(id);
         }
     }
-    let mut defs: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
+    let mut defs: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::default();
     for &(file, id, path, name, _) in heads {
         defs.entry((path, name)).or_default().push((file, id));
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for &(file, id, path, name, _) in fwds {
         let Some(&[(dfile, did)]) = defs.get(&(path, name)).map(Vec::as_slice) else {
             continue;
@@ -440,8 +441,8 @@ impl CppTypes {
         // D-150: `(file, ns path, name, id)` of a plain class forward declaration (`W`) and of
         // a class definition (`H`), and the `(file, spec)` includes under a conditional (`Z`).
         let (mut fwds, mut heads): (Vec<Fact>, Vec<Fact>) = (Vec::new(), Vec::new());
-        let mut cond: HashSet<(&str, &str)> = HashSet::new();
-        x.closure = include_closure(results, &HashSet::new(), false);
+        let mut cond: HashSet<(&str, &str)> = HashSet::default();
+        x.closure = include_closure(results, &HashSet::default(), false);
         for e in results.iter().flat_map(|r| &r.cpp_types) {
             if let Some((class, at)) = e.strip_prefix("C\t").and_then(|c| c.split_once('\t')) {
                 let at_of = x.classes.entry(class.to_string()).or_default();
@@ -627,7 +628,7 @@ impl CppTypes {
         }
         x.nested_types(results);
         if !defs.is_empty() || !x.scoped.is_empty() {
-            x.root_closure = include_closure(results, &HashSet::new(), true);
+            x.root_closure = include_closure(results, &HashSet::default(), true);
             x.folds = x.prove_folds(&decls, &defs, &bodies, &x.root_closure);
         }
         if !x.scoped.is_empty() {
@@ -642,8 +643,8 @@ impl CppTypes {
 
     /// #493: the owner paths of the nested classes (a class a class contains) and their methods.
     fn nested_types(&mut self, results: &[Cow<'_, Result>]) {
-        let mut parent: HashMap<&str, &str> = HashMap::new();
-        let mut label: HashMap<&str, &str> = HashMap::new();
+        let mut parent: HashMap<&str, &str> = HashMap::default();
+        let mut label: HashMap<&str, &str> = HashMap::default();
         let mut methods: Vec<(&str, &str)> = Vec::new();
         for r in results.iter().filter(|r| !r.cpp_types.is_empty()) {
             let file_node = r.nodes.first().map_or("", |n| n.id.as_str());
@@ -805,7 +806,7 @@ impl CppTypes {
     ) -> Vec<(String, String, String)> {
         // (class path, member) to the `(file, id, sig)` of its declarations or definitions.
         type Members<'a> = BTreeMap<(String, &'a str), Vec<(&'a str, &'a str, &'a str)>>;
-        let mut classes: HashMap<String, usize> = HashMap::new();
+        let mut classes: HashMap<String, usize> = HashMap::default();
         for (file, path) in bodies {
             *classes.entry(self.class_path(path, file)).or_default() += 1;
         }
@@ -817,7 +818,7 @@ impl CppTypes {
                 .push((file, id, sig));
         }
         // File to the namespaces its file-level `using namespace` lines name.
-        let mut using: HashMap<&str, Vec<&str>> = HashMap::new();
+        let mut using: HashMap<&str, Vec<&str>> = HashMap::default();
         for (file, usings) in &self.usings {
             for (scope, ns, kind) in usings {
                 if scope.is_empty() && kind == "d" {
@@ -859,7 +860,7 @@ impl CppTypes {
                 .push((d.file, d.id, d.sig));
         }
         // An id ignores the namespace: one that two members share stands for neither.
-        let mut uses: HashMap<&str, usize> = HashMap::new();
+        let mut uses: HashMap<&str, usize> = HashMap::default();
         for group in declared.values().chain(defined.values()) {
             let ids: HashSet<&str> = group.iter().map(|m| m.1).collect();
             for id in ids {
@@ -922,7 +923,7 @@ impl CppTypes {
             .iter()
             .map(|(d, x, f)| (d.as_str(), (x.as_str(), f.as_str())))
             .collect();
-        let mut at: HashMap<&str, (&str, String)> = HashMap::new();
+        let mut at: HashMap<&str, (&str, String)> = HashMap::default();
         for part in nodes.iter_mut() {
             part.retain(|n| {
                 let Some(&(x, file)) = to.get(n.id.as_str()) else {
@@ -1231,7 +1232,7 @@ impl CppTypes {
         if self.scoped.is_empty() {
             return;
         }
-        let mut out: HashMap<(String, String), Vec<NsFn>> = HashMap::new();
+        let mut out: HashMap<(String, String), Vec<NsFn>> = HashMap::default();
         for (name, id, owner, file) in defs {
             if self.paths.contains_key(id) && self.fn_kind(id, owner, file) == FnKind::Free {
                 let full = self.fn_path(id, file, name);
@@ -1373,7 +1374,7 @@ impl CppTypes {
     /// defined in the corpus. A base that is not (`ExtBase`, a template parameter) may have a
     /// field of any name.
     fn fields_known(&self, class: &str) -> bool {
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: HashSet<&str> = HashSet::default();
         let mut todo = vec![class];
         while let Some(c) = todo.pop() {
             if !seen.insert(c) {
