@@ -1716,7 +1716,11 @@ impl Js {
             }
             "type_identifier" | "identifier" => {
                 let name = node_text(c, src);
-                if !JS_PRIMITIVE.contains(&*name) && !js_type_param_in_scope(c, &name, src) {
+                // No climb for a name that is no type parameter anywhere in the file.
+                if !JS_PRIMITIVE.contains(&*name)
+                    && !(self.js_news.type_params.contains(&*name)
+                        && js_type_param_in_scope(c, &name, src))
+                {
                     self.b.type_ref(id, &name, "references", loc);
                 }
                 true

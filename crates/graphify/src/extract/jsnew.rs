@@ -65,6 +65,8 @@ pub(super) struct JsNews {
     classes: HashMap<Span, HashSet<String>>,
     /// The start byte of every declarator of a `var`.
     vars: HashSet<u32>,
+    /// The name of every type parameter of the file.
+    pub(super) type_params: HashSet<String>,
     /// Names that hold a module: `import * as ns`, and what is read from a module.
     modules: HashSet<String>,
     /// What each variable and property (`.x`) of the file holds, made by [`JsNews::held`].
@@ -486,6 +488,9 @@ impl JsNews {
             }
         }
         match kind {
+            "type_parameter" => {
+                self.type_params.insert(field_text(n, "name", src));
+            }
             "namespace_import" => {
                 if let Some(nm) = n.named_child(0) {
                     self.modules.insert(node_text(nm, src).into_owned());
