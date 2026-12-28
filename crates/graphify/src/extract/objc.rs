@@ -1382,6 +1382,12 @@ fn fold(
     nodes: &mut [Vec<GraphNode>],
     edges: &mut [Vec<Edge>],
 ) -> HashMap<String, String> {
+    // Only a group with a header folds: without one the corpus is not indexed.
+    let mut groups = twins(classes);
+    groups.retain(|g| keeper(g).is_some());
+    if groups.is_empty() && extended.is_empty() {
+        return HashMap::new();
+    }
     let mut methods: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in edges.iter().flatten() {
         if e.relation == Relation::METHOD {
@@ -1394,10 +1400,7 @@ fn fold(
     let mut moved: HashMap<String, String> = HashMap::new();
     // kept id -> (file, location) of its definition
     let mut defined: HashMap<String, (String, String)> = HashMap::new();
-    for group in twins(classes) {
-        if keeper(&group).is_none() {
-            continue;
-        }
+    for group in groups {
         // selector -> its methods
         let mut members: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
         for &(file, id) in &group {
@@ -1502,14 +1505,33 @@ fn bind_sends(
             }
         }
     }
-    let by_id: HashMap<&str, &GraphNode> =
-        nodes.iter().flatten().map(|n| (n.id.as_str(), n)).collect();
+    // The method nodes and the pairs of the senders, not those of the whole corpus (#764).
+    let targets: HashSet<&str> = edges
+        .iter()
+        .flatten()
+        .filter(|e| e.relation == Relation::METHOD)
+        .map(|e| e.target.as_str())
+        .collect();
+    let by_id: HashMap<&str, &GraphNode> = nodes
+        .iter()
+        .flatten()
+        .filter(|n| targets.contains(n.id.as_str()))
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let senders: HashSet<String> = results
+        .iter()
+        .flat_map(|r| &r.objc)
+        .filter_map(|f| f.strip_prefix("C\t")?.split('\t').next())
+        .map(new_id)
+        .collect();
     let mut methods: HashMap<(&str, &str), &str> = HashMap::new();
     let mut enclosing: HashMap<&str, &str> = HashMap::new();
     let mut bases: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut pairs: HashSet<(String, String)> = HashSet::new();
     for e in edges.iter().flatten() {
-        pairs.insert((e.source.to_string(), e.target.to_string()));
+        if senders.contains(e.source.as_str()) {
+            pairs.insert((e.source.to_string(), e.target.to_string()));
+        }
         if e.relation == Relation::METHOD {
             enclosing.entry(&e.target).or_insert(&e.source);
             if let Some(n) = by_id.get(e.target.as_str()) {
