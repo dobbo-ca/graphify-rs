@@ -1,7 +1,7 @@
 //! Port of `model.go`: Node, Edge, Extraction and the assembled Graph.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::mem::take;
 
 use gostd::json::{
