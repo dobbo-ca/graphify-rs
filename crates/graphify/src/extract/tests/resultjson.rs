@@ -241,6 +241,7 @@ fn full() -> Result {
         py_fixtures: Vec::new(),
         py_rebound: vec!["m_c".to_string()],
         jl_base: vec!["length".to_string()],
+        vb_refs: vec!["i\ta".to_string()],
         ex_refs: vec!["m\ta_ex_m\tM".to_string()],
         sol_refs: vec!["t\ta\tb\tC".to_string()],
         path_refs: vec!["a.sh".to_string()],
