@@ -256,9 +256,14 @@ static CPP_STRING_TEST_RE: LazyLock<gostd::regexp::Regexp> = LazyLock::new(|| {
     )
 });
 
-/// Whether `src` holds `s`; a text that is not UTF-8 may.
-fn has_text(src: &[u8], s: &str) -> bool {
-    std::str::from_utf8(src).map_or(true, |t| t.contains(s))
+/// Whether a line of `src` may start a `CPP_STRING_TEST_RE` match; a text that is not UTF-8 may.
+fn has_test_line(src: &[u8]) -> bool {
+    std::str::from_utf8(src).map_or(true, |t| {
+        t.split('\n').any(|l| {
+            let l = l.trim_start_matches([' ', '\t']);
+            l.starts_with("TEST_CASE") || l.starts_with("SCENARIO")
+        })
+    })
 }
 
 /// Go `blankCppExportMacros` (`cpp.go:36`): the ALL-CAPS export macros between `class`/`struct`
@@ -350,7 +355,7 @@ impl Cpp {
                 self.b.res.cpp_types.push(format!("J\t{tag}"));
             }
             match c.kind() {
-                "function_definition" => self.cpp_func(c, src),
+                "function_definition" => self.cpp_func(c, n, src),
                 "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
                     self.cpp_type(c, src)
                 }
@@ -438,11 +443,9 @@ impl Cpp {
     /// smart pointer), empty when it is not one type (a template alias).
     fn cpp_alias_facts(&mut self, root: Node<'_>, src: &[u8]) {
         let mut facts: Vec<String> = Vec::new();
-        walk(Some(root), |n| {
+        let mask = *CPP_ALIAS_KINDS.get().expect("register_kinds");
+        walk_kinds(Some(root), mask, |n| {
             let alias = n.kind() == "alias_declaration";
-            if !alias && n.kind() != "type_definition" {
-                return true;
-            }
             // A member, local or in-template alias is scoped: record it with no target, so a
             // namespace-scope alias of the same name is poisoned (two targets bind nothing).
             let mut scoped = false;
@@ -654,11 +657,11 @@ impl Cpp {
     /// Go `cppFunc`: records a free function (or an out-of-line method definition such as
     /// `Server::start`). Out-of-line definitions whose declarator names a scope are scoped under
     /// that type so they share the type's method node.
-    fn cpp_func(&mut self, n: Node<'_>, src: &[u8]) {
+    fn cpp_func(&mut self, n: Node<'_>, parent: Node<'_>, src: &[u8]) {
         let (mut scope, mut name) = cpp_declarator_name(n.child_by_field_name("declarator"), src);
-        let spec = cpp_specialization(n, src);
+        let spec = cpp_specialization(n, parent, src);
         // #932: `void Box<int>::f() {..}` is a member of the specialization `Box<int>`.
-        let spec_scope = self.cpp_spec_scope(n, src);
+        let spec_scope = self.cpp_spec_scope(n, parent, src);
         if let Some(s) = &spec_scope {
             scope.clone_from(s);
         }
@@ -691,7 +694,7 @@ impl Cpp {
             // B12: a definition of a member a header declares may fold into the declaration
             // (`Y` facts, see `cpp_resolve`). Every one counts, also where the file declares
             // the class: the resolver drops those of a file that defines it.
-            let sig = cpp_member_sig(n, src);
+            let sig = cpp_member_sig(n, Some(parent), src);
             let ns = self.nsp.join("::");
             self.b
                 .res
@@ -709,8 +712,9 @@ impl Cpp {
                     ..Def::default()
                 });
                 self.cpp_signature(&mid, n, src);
-                self.cpp_record_types(&mid, n, &scope_name, src);
-                self.cpp_calls(n, &mid, src);
+                let parts = cpp_bodies(n);
+                self.cpp_record_types(&mid, n, &scope_name, &parts, src);
+                self.cpp_calls(n, &parts, &mid, src);
                 self.qual.clear();
                 return;
             }
@@ -735,8 +739,9 @@ impl Cpp {
                 ..Def::default()
             });
             self.cpp_signature(&mid, n, src);
-            self.cpp_record_types(&mid, n, &scope_name, src);
-            self.cpp_calls(n, &mid, src);
+            let parts = cpp_bodies(n);
+            self.cpp_record_types(&mid, n, &scope_name, &parts, src);
+            self.cpp_calls(n, &parts, &mid, src);
             self.qual.clear();
             return;
         }
@@ -761,7 +766,8 @@ impl Cpp {
             None => self.b.id(&[&name]),
         };
         self.b.def(&id, &name, &format!("{name}()"), line(n));
-        self.cpp_record_types(&id, n, "", src);
+        let parts = cpp_bodies(n);
+        self.cpp_record_types(&id, n, "", &parts, src);
         self.cpp_signature(&id, n, src);
         // A `static` function has internal linkage, like a function of an anonymous namespace.
         if (0..n.child_count()).any(|i| {
@@ -771,7 +777,7 @@ impl Cpp {
         }) {
             self.qual = "@anon".to_string();
         }
-        self.cpp_calls(n, &id, src);
+        self.cpp_calls(n, &parts, &id, src);
         self.qual.clear();
     }
 
@@ -779,7 +785,7 @@ impl Cpp {
     /// (`Box<int>` for `void Box<int>::f() {..}`), when the file defines it. With no `template`
     /// before it, it can also be one of another file; the resolver takes the primary when none is.
     /// `template <> void Box<int>::f() {..}` is a member of the primary.
-    fn cpp_spec_scope(&self, n: Node<'_>, src: &[u8]) -> Option<String> {
+    fn cpp_spec_scope(&self, n: Node<'_>, parent: Node<'_>, src: &[u8]) -> Option<String> {
         let mut d = n.child_by_field_name("declarator")?;
         while d.kind() != "qualified_identifier" {
             d = d
@@ -796,8 +802,7 @@ impl Cpp {
             return Some(full);
         }
         let primary = cpp_base_name(&full);
-        (n.parent()
-            .is_none_or(|p| p.kind() != "template_declaration")
+        (parent.kind() != "template_declaration"
             && !self.b.seen.contains(&self.b.plain_id(&[primary])))
         .then_some(full)
     }
@@ -907,7 +912,7 @@ impl Cpp {
     /// quoted name for each `TEST_CASE("name")` line, contained by the file.
     fn cpp_string_tests(&mut self, src: &[u8]) {
         // Few files have one, and the regexp steps over every byte.
-        if !has_text(src, "TEST_CASE") && !has_text(src, "SCENARIO") {
+        if !has_test_line(src) {
             return;
         }
         for m in CPP_STRING_TEST_RE.find_all_submatch_index(src, -1) {
@@ -1121,7 +1126,7 @@ impl Cpp {
                     if let Some(c) = m.named_child(j)
                         && c.kind() == "function_definition"
                     {
-                        self.cpp_func(c, src);
+                        self.cpp_func(c, m, src);
                     }
                 }
             }
@@ -1180,8 +1185,9 @@ impl Cpp {
             ..Def::default()
         });
         self.cpp_signature(&mid, m, src);
-        self.cpp_record_types(&mid, m, name, src);
-        self.cpp_calls(m, &mid, src);
+        let parts = cpp_bodies(m);
+        self.cpp_record_types(&mid, m, name, &parts, src);
+        self.cpp_calls(m, &parts, &mid, src);
     }
 
     /// The class a declared type names, for the receiver of a member call: `T`, `T*`, `const T&`,
@@ -1246,7 +1252,14 @@ impl Cpp {
     /// it is visible in and the line it is declared on; a name the resolver cannot type (`auto`,
     /// a structured binding) is recorded without a type, so that it still hides a field of the
     /// same name. Lambda and `catch` parameters and range-for variables are locals too.
-    fn cpp_record_types(&mut self, id: &str, func: Node<'_>, class: &str, src: &[u8]) {
+    fn cpp_record_types(
+        &mut self,
+        id: &str,
+        func: Node<'_>,
+        class: &str,
+        parts: &[CppPart<'_>],
+        src: &[u8],
+    ) {
         if !class.is_empty() {
             self.b.res.cpp_types.push(format!("M\t{id}\t{class}"));
         }
@@ -1275,64 +1288,61 @@ impl Cpp {
                 }
             }
         }
-        for part in cpp_bodies(func) {
-            walk(Some(part), |n| {
-                match n.kind() {
-                    "declaration" => {
-                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                        let (from, to) = cpp_scope(n, &CPP_BLOCKS, (fs, fe));
-                        for i in 0..n.child_count() {
-                            if let Some(d) = n.child(i)
-                                && n.field_name_for_child(i) == Some("declarator")
-                            {
-                                for (name, typed) in cpp_bound_names(d, src) {
-                                    let t = if typed { t.clone() } else { String::new() };
-                                    vars.push((name, t, cpp_span(n).0, from, to));
-                                }
-                            }
-                        }
-                    }
-                    // A lambda or `catch` parameter.
-                    "parameter_declaration" => {
-                        // Only the parameter list of a lambda or `catch` declares names in the body:
-                        // a function type, a function pointer or a local class's method does not.
-                        let list = n.parent();
-                        let up = list.and_then(|l| l.parent());
-                        let kinds = (
-                            up.map(|o| o.kind()),
-                            up.and_then(|o| o.parent()).map(|o| o.kind()),
-                        );
-                        if !matches!(
-                            kinds,
-                            (Some("catch_clause" | "lambda_expression"), _)
-                                | (
-                                    Some("abstract_function_declarator" | "lambda_declarator"),
-                                    Some("lambda_expression")
-                                )
-                        ) {
-                            return true;
-                        }
-                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                        let (from, to) =
-                            cpp_scope(n, &["lambda_expression", "catch_clause"], (fs, fe));
-                        if let Some(d) = n.child_by_field_name("declarator") {
-                            vars.push((cpp_field_name(d, src), t, from, from, to));
-                        }
-                    }
-                    "for_range_loop" => {
-                        let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
-                        let (from, to) = cpp_span(n);
-                        if let Some(d) = n.child_by_field_name("declarator") {
+        for local in parts.iter().flat_map(|(_, locals)| locals) {
+            let n = local.node;
+            match n.kind() {
+                "declaration" => {
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = local.scope().map_or((fs, fe), cpp_span);
+                    for i in 0..n.child_count() {
+                        if let Some(d) = n.child(i)
+                            && n.field_name_for_child(i) == Some("declarator")
+                        {
                             for (name, typed) in cpp_bound_names(d, src) {
                                 let t = if typed { t.clone() } else { String::new() };
-                                vars.push((name, t, from, from, to));
+                                vars.push((name, t, cpp_span(n).0, from, to));
                             }
                         }
                     }
-                    _ => {}
                 }
-                true
-            });
+                // A lambda or `catch` parameter.
+                "parameter_declaration" => {
+                    // Only the parameter list of a lambda or `catch` declares names in the body:
+                    // a function type, a function pointer or a local class's method does not.
+                    let list = n.parent();
+                    let up = list.and_then(|l| l.parent());
+                    let kinds = (
+                        up.map(|o| o.kind()),
+                        up.and_then(|o| o.parent()).map(|o| o.kind()),
+                    );
+                    if !matches!(
+                        kinds,
+                        (Some("catch_clause" | "lambda_expression"), _)
+                            | (
+                                Some("abstract_function_declarator" | "lambda_declarator"),
+                                Some("lambda_expression")
+                            )
+                    ) {
+                        continue;
+                    }
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = local.scope().map_or((fs, fe), cpp_span);
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        vars.push((cpp_field_name(d, src), t, from, from, to));
+                    }
+                }
+                "for_range_loop" => {
+                    let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
+                    let (from, to) = cpp_span(n);
+                    if let Some(d) = n.child_by_field_name("declarator") {
+                        for (name, typed) in cpp_bound_names(d, src) {
+                            let t = if typed { t.clone() } else { String::new() };
+                            vars.push((name, t, from, from, to));
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         for (v, t, decl, from, to) in vars {
             if !v.is_empty() {
@@ -1489,7 +1499,7 @@ impl Cpp {
                 path: self.tpath.clone(),
                 name: mname,
                 loc: line(d),
-                sig: cpp_member_sig(m, src),
+                sig: cpp_member_sig(m, m.parent(), src),
             });
         }
     }
@@ -1895,14 +1905,17 @@ impl Cpp {
     /// The locals and parameters of the function whose body is `body`, as `(name, from, to)` byte
     /// ranges in which the name is bound: a local from the end of its declaration to the end of
     /// its block, a parameter in the whole function (graphify-rs-0gc.60).
-    fn cpp_shadows(&self, body: Option<Node<'_>>, src: &[u8]) -> Vec<(String, u32, u32)> {
+    fn cpp_shadows(
+        &self,
+        func: Node<'_>,
+        body: Node<'_>,
+        locals: &[CppLocal<'_>],
+        src: &[u8],
+    ) -> Vec<(String, u32, u32)> {
         let mut out = Vec::new();
-        let Some(body) = body else { return out };
         let whole = (body.start_byte(), body.end_byte());
-        let mut decl = body
-            .parent()
-            .filter(|f| f.kind() == "function_definition")
-            .and_then(|f| f.child_by_field_name("declarator"));
+        let bytes = |s: Node<'_>| (s.start_byte(), s.end_byte());
+        let mut decl = func.child_by_field_name("declarator");
         while let Some(d) = decl
             && d.kind() != "function_declarator"
         {
@@ -1920,10 +1933,11 @@ impl Cpp {
                 }
             }
         }
-        walk(Some(body), |n| {
+        for local in locals {
+            let n = local.node;
             match n.kind() {
                 "declaration" => {
-                    let (_, to) = cpp_block_bytes(n, &CPP_BLOCKS, whole);
+                    let (_, to) = local.scope().map_or(whole, bytes);
                     for i in 0..n.child_count() {
                         // A local prototype (`int box(int);`) names the function, not a value.
                         if let Some(d) = n.child(i)
@@ -1943,14 +1957,14 @@ impl Cpp {
                         .and_then(|o| o.parent())
                         .is_some_and(|o| o.kind() == "lambda_expression") =>
                 {
-                    let (from, to) = cpp_block_bytes(n, &["lambda_expression"], whole);
+                    let (from, to) = local.scope().map_or(whole, bytes);
                     if let Some(d) = n.child_by_field_name("declarator") {
                         out.push((cpp_field_name(d, src), from, to));
                     }
                 }
                 // `[make = 3] {..}`
                 "lambda_capture_initializer" => {
-                    let (from, to) = cpp_block_bytes(n, &["lambda_expression"], whole);
+                    let (from, to) = local.scope().map_or(whole, bytes);
                     if let Some(d) = n.child_by_field_name("left") {
                         out.push((node_text(d, src).to_string(), from, to));
                     }
@@ -1964,8 +1978,7 @@ impl Cpp {
                 }
                 _ => {}
             }
-            true
-        });
+        }
         out.retain(|(n, _, _)| !n.is_empty());
         out
     }
@@ -1973,14 +1986,24 @@ impl Cpp {
     /// Go `cppCalls`: walks a function body and records each call site. Direct calls (`f()`),
     /// member calls (`x.f()` / `p->f()`), and scoped calls (`N::f()`) all record the trailing
     /// called name.
-    fn cpp_calls(&mut self, func: Node<'_>, caller_id: &str, src: &[u8]) {
-        for part in cpp_bodies(func) {
-            self.cpp_calls_in(Some(part), caller_id, src);
+    fn cpp_calls(&mut self, func: Node<'_>, parts: &[CppPart<'_>], caller_id: &str, src: &[u8]) {
+        for (body, locals) in parts {
+            self.cpp_calls_in(func, *body, locals, caller_id, src);
         }
     }
 
-    fn cpp_calls_in(&mut self, body: Option<Node<'_>>, caller_id: &str, src: &[u8]) {
-        self.b.distrust_broken(body, caller_id);
+    fn cpp_calls_in(
+        &mut self,
+        func: Node<'_>,
+        body: Node<'_>,
+        locals: &[CppLocal<'_>],
+        caller_id: &str,
+        src: &[u8],
+    ) {
+        // `Builder::distrust_broken`, once per part, without the climb to `func`.
+        if func.has_error() {
+            self.b.res.no_recursion.push(caller_id.to_string());
+        }
         let mut path = self.nsp.clone();
         path.extend(
             self.qual
@@ -1995,25 +2018,25 @@ impl Cpp {
                 .push(format!("P\t{caller_id}\t{}", path.join("::")));
         }
         let umask = *CPP_USING_KINDS.get().expect("register_kinds");
-        walk_kinds(body, umask, |c| {
+        walk_kinds(Some(body), umask, |c| {
             if c.kind() == "using_declaration" {
                 self.cpp_using_facts(c, src, |_| Some(format!("f:{caller_id}")));
             }
             true
         });
-        let shadows = self.cpp_shadows(body, src);
-        let (bs, be) = body.map_or((0, 0), |b| (b.start_byte(), b.end_byte()));
+        let shadows = self.cpp_shadows(func, body, locals, src);
+        let (bs, be) = (body.start_byte(), body.end_byte());
         // The functions and classes in the body.
         let mut inner: Vec<(u32, u32)> = Vec::new();
         let local = *CPP_LOCAL_KINDS.get().expect("register_kinds");
-        walk_kinds(body, local, |n| {
+        walk_kinds(Some(body), local, |n| {
             if (n.start_byte(), n.end_byte()) != (bs, be) {
                 inner.push((n.start_byte(), n.end_byte()));
             }
             true
         });
         let mask = *CPP_CALL_KINDS.get().expect("register_kinds");
-        walk_kinds(body, mask, |c| {
+        walk_kinds(Some(body), mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
                 return true;
             };
@@ -2106,7 +2129,7 @@ impl Cpp {
 /// The parts of the function `func` that run: the member-initializer list of a constructor, which
 /// lies beside the body, and the body. The body of `S::S() try : v(f()) {} catch (...) {}` is on
 /// no field.
-fn cpp_bodies(func: Node<'_>) -> Vec<Node<'_>> {
+fn cpp_bodies(func: Node<'_>) -> Vec<CppPart<'_>> {
     let body = func.child_by_field_name("body");
     (0..func.child_count())
         .filter_map(|i| func.child(i))
@@ -2114,19 +2137,74 @@ fn cpp_bodies(func: Node<'_>) -> Vec<Node<'_>> {
             c.kind() == "field_initializer_list" || c.kind() == "try_statement" && body.is_none()
         })
         .chain(body)
+        .map(|part| (part, cpp_locals(part)))
         .collect()
 }
 
-/// `cpp_scope` in bytes: the span of the nearest ancestor of `n` that is one of `kinds`.
-fn cpp_block_bytes(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
-    let mut p = n.parent();
-    while let Some(x) = p {
-        if kinds.contains(&x.kind()) {
-            return (x.start_byte(), x.end_byte());
-        }
-        p = x.parent();
+/// A part of a function that runs, with its `cpp_locals`.
+type CppPart<'t> = (Node<'t>, Vec<CppLocal<'t>>);
+
+/// A node that declares names in a function body.
+struct CppLocal<'t> {
+    node: Node<'t>,
+    /// The nearest `cpp_scope_kinds` node around it that the walk of the part passed.
+    around: Option<Node<'t>>,
+}
+
+impl<'t> CppLocal<'t> {
+    /// The node that scopes its names; `None` for the whole function. The climb is for a scope
+    /// outside the part.
+    fn scope(&self) -> Option<Node<'t>> {
+        let kinds = cpp_scope_kinds(self.node.kind());
+        self.around.or_else(|| {
+            std::iter::successors(self.node.parent(), |p| p.parent())
+                .find(|p| kinds.contains(&p.kind()))
+        })
     }
-    whole
+}
+
+/// The kinds that scope what a `kind` node declares.
+fn cpp_scope_kinds(kind: &str) -> &'static [&'static str] {
+    match kind {
+        "declaration" => &CPP_BLOCKS,
+        "parameter_declaration" => &["lambda_expression", "catch_clause"],
+        // Never a `catch`: a capture the parse left outside its lambda hides in the function.
+        "lambda_capture_initializer" => &["lambda_expression"],
+        _ => &[],
+    }
+}
+
+/// The nodes of `part` that declare names, in document order.
+fn cpp_locals(part: Node<'_>) -> Vec<CppLocal<'_>> {
+    let mut out = Vec::new();
+    // The scope nodes around the node the walk is at.
+    let mut open: Vec<Node<'_>> = Vec::new();
+    let mask = *CPP_DECL_KINDS.get().expect("register_kinds");
+    walk_kinds(Some(part), mask, |n| {
+        while open.last().is_some_and(|s| n.start_byte() >= s.end_byte()) {
+            open.pop();
+        }
+        let kind = n.kind();
+        if matches!(
+            kind,
+            "declaration"
+                | "parameter_declaration"
+                | "for_range_loop"
+                | "lambda_capture_initializer"
+        ) {
+            let kinds = cpp_scope_kinds(kind);
+            let around = open.iter().rev().find(|s| kinds.contains(&s.kind()));
+            out.push(CppLocal {
+                node: n,
+                around: around.copied(),
+            });
+        }
+        if CPP_BLOCKS.contains(&kind) || matches!(kind, "lambda_expression" | "catch_clause") {
+            open.push(n);
+        }
+        true
+    });
+    out
 }
 
 /// The class, struct, union or enum specifier that spans bytes `start..end` under `n`.
@@ -2155,18 +2233,6 @@ const CPP_BLOCKS: [&str; 6] = [
     "while_statement",
     "switch_statement",
 ];
-
-/// The lines of the nearest ancestor of `n` that is one of `kinds`, else `whole`.
-fn cpp_scope(n: Node<'_>, kinds: &[&str], whole: (u32, u32)) -> (u32, u32) {
-    let mut p = n.parent();
-    while let Some(x) = p {
-        if kinds.contains(&x.kind()) {
-            return cpp_span(x);
-        }
-        p = x.parent();
-    }
-    whole
-}
 
 /// The lines `n` spans, as `Loc` holds them.
 fn cpp_span(n: Node<'_>) -> (u32, u32) {
@@ -2264,7 +2330,7 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
 /// the parameter list: `const`, `&`, `noexcept`). Empty when the member cannot fold with its
 /// counterpart: it is a template, a constructor, destructor or operator, is
 /// pure (`= 0`), defaulted or deleted, or lies under a preprocessor conditional.
-fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
+fn cpp_member_sig(m: Node<'_>, parent: Option<Node<'_>>, src: &[u8]) -> String {
     let norm = |n: Node<'_>| gostd::strings::fields(&node_text(n, src)).join(" ");
     let Some(ty) = m.child_by_field_name("type") else {
         return String::new();
@@ -2279,8 +2345,7 @@ fn cpp_member_sig(m: Node<'_>, src: &[u8]) -> String {
             }
         }
     }
-    if m.parent()
-        .is_some_and(|p| p.kind() == "template_declaration")
+    if parent.is_some_and(|p| p.kind() == "template_declaration")
         || cpp_conditional(m, src)
         || (m.kind() == "function_definition"
             && m.child_by_field_name("body")
@@ -2482,8 +2547,8 @@ fn cpp_declarator_name(n: Option<Node<'_>>, src: &[u8]) -> (String, String) {
 /// Nor is one whose head has a parse error: an unknown macro before the return type makes the
 /// grammar name it after the macro or the type.
 /// Nor is a CUDA one: `cpp_blank` leaves its specifiers, and the misread they cause has its calls.
-fn cpp_specialization(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
-    let template = n.parent().filter(|p| p.kind() == "template_declaration")?;
+fn cpp_specialization(n: Node<'_>, parent: Node<'_>, src: &[u8]) -> Option<(String, String)> {
+    let template = Some(parent).filter(|p| p.kind() == "template_declaration")?;
     if template
         .child_by_field_name("parameters")?
         .named_child_count()
@@ -2621,6 +2686,8 @@ fn cpp_name_text(n: Option<Node<'_>>, src: &[u8]) -> String {
 static CPP_CALL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_USING_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_LOCAL_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_DECL_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_ALIAS_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `trimDelims`: strips a single leading open and trailing close delimiter if both are
 /// present (e.g. `"foo.h"` -> foo.h, `<vector>` -> vector).
@@ -2644,6 +2711,23 @@ pub(super) fn register_kinds() {
     let _ = CPP_USING_KINDS.set(
         arborist_grammars::cpp::language()
             .kind_mask(&["using_declaration", "namespace_alias_definition"]),
+    );
+    // What `cpp_locals` collects, and the scope nodes around it.
+    let _ = CPP_DECL_KINDS.set(arborist_grammars::cpp::language().kind_mask(&[
+        "declaration",
+        "parameter_declaration",
+        "lambda_capture_initializer",
+        "compound_statement",
+        "for_statement",
+        "for_range_loop",
+        "if_statement",
+        "while_statement",
+        "switch_statement",
+        "lambda_expression",
+        "catch_clause",
+    ]));
+    let _ = CPP_ALIAS_KINDS.set(
+        arborist_grammars::cpp::language().kind_mask(&["alias_declaration", "type_definition"]),
     );
 }
 

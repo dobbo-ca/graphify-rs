@@ -103,6 +103,16 @@ enum Kind {
 fn next_tok(s: &[u8], from: usize) -> Option<(usize, usize, Kind)> {
     for i in from..s.len() {
         let c = s[i];
+        let line_start = i == 0 || s[i - 1] == b'\n';
+        // No token starts at another byte, but for a directive at the start of a line.
+        if !line_start
+            && !matches!(
+                c,
+                b'/' | b'0'..=b'9' | b'"' | b'\'' | b'u' | b'U' | b'L' | b'R'
+            )
+        {
+            continue;
+        }
         if c == b'/' && s.get(i + 1) == Some(&b'/') {
             return Some((i, line_end(s, i + 2), Kind::Line));
         }
@@ -120,7 +130,7 @@ fn next_tok(s: &[u8], from: usize) -> Option<(usize, usize, Kind)> {
         {
             return Some((i, e, Kind::Quote));
         }
-        if i == 0 || s[i - 1] == b'\n' {
+        if line_start {
             let mut j = i;
             while j < s.len() && b" \t\x0b\x0c".contains(&s[j]) {
                 j += 1;
