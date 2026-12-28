@@ -3057,8 +3057,11 @@ impl Js {
     fn is_import(&self, name: &str) -> bool {
         self.b.res.imps.iter().any(|im| {
             !im.export
-                && (im.names.iter())
-                    .any(|n| n.split_once(" as ").map_or(n.as_str(), |(_, l)| l) == name)
+                // The local name is a suffix of `n`, so this drops most before the search.
+                && (im.names.iter()).any(|n| {
+                    n.ends_with(name)
+                        && n.split_once(" as ").map_or(n.as_str(), |(_, l)| l) == name
+                })
         })
     }
 
