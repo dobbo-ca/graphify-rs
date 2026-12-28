@@ -191,3 +191,163 @@ fn test_objc_header_and_m_routing() {
     assert!(r.nodes.iter().any(|n| n.label == "FlagA"), "{:?}", r.nodes);
     assert!(file_from_bytes("c.h", b"struct s { int a; };\n").plain_c);
 }
+
+/// Another class `Info`, so that the name alone does not say which one a reference is to.
+const OTHER: (&str, &str) = ("other/Info.h", "@interface Info : NSObject\n@end\n");
+
+/// The files of the targets of `relation` from the node `from`.
+fn target_files<'x>(x: &'x Extraction, from: &str, relation: &str) -> Vec<&'x str> {
+    let node = |id: &str| x.nodes.iter().find(|n| n.id == id);
+    x.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == relation)
+        .filter(|e| node(&e.source).is_some_and(|n| n.label == from))
+        .filter_map(|e| node(&e.target).map(|n| n.source_file.as_str()))
+        .collect()
+}
+
+#[test]
+fn test_objc_reference_to_a_type_of_the_same_file() {
+    // An `@implementation` or a category counts, also further on.
+    for own in ["@implementation Info\n@end\n", "@interface Info ()\n@end\n"] {
+        let user = "@interface User : NSObject\n@property Info *info;\n@end\n";
+        for text in [format!("{own}{user}"), format!("{user}{own}")] {
+            let x = run(&[OTHER, ("User.m", &text)]);
+            assert_eq!(
+                target_files(&x, "User", "references"),
+                ["User.m"],
+                "{text}: {:#?}",
+                edges(&x)
+            );
+        }
+    }
+}
+
+#[test]
+fn test_objc_no_type_for_an_array_or_a_block() {
+    let x = run(&[
+        (
+            "Product.m",
+            "@implementation Product\n- (void)use {}\n@end\n",
+        ),
+        (
+            "Shop.m",
+            "@implementation Shop\n- (void)open {\n    Product *ps[2];\n    Product *(^make)(void);\n    [ps use];\n    [make use];\n}\n@end\n",
+        ),
+    ]);
+    let got = edges(&x);
+    assert!(!got.iter().any(|e| e == "-open calls -use"), "{got:#?}");
+}
+
+#[test]
+fn test_objc_fold_wants_a_declaration() {
+    let x = run(&[
+        ("S.h", "@interface S : NSObject\n- (void)said;\n@end\n"),
+        (
+            "S.m",
+            "@implementation S\n- (void)said {}\n- (void)twice {}\n@end\n",
+        ),
+        ("S+A.m", "@implementation S (A)\n- (void)twice {}\n@end\n"),
+        // A name with `+` that is no category, and suffixes in upper case.
+        ("S+B.h", "@interface Helper : NSObject\n@end\n"),
+        ("S.B.m", "@implementation Helper\n@end\n"),
+        ("U.H", "@interface U : NSObject\n@end\n"),
+        ("U.M", "@implementation U\n@end\n"),
+    ]);
+    let count = |l| labels(&x, l).len();
+    assert_eq!(
+        [
+            count("S"),
+            count("-said"),
+            count("-twice"),
+            count("Helper"),
+            count("U")
+        ],
+        [1, 1, 2, 2, 1],
+        "{:#?}",
+        edges(&x)
+    );
+}
+
+#[test]
+fn test_objc_class_and_protocol_of_one_name() {
+    let x = run(&[
+        (
+            "Image.h",
+            "@protocol Image <NSObject>\n- (void)load;\n@end\n",
+        ),
+        (
+            "Image.m",
+            "@interface Image : NSObject <Image>\n@end\n@implementation Image\n- (void)load {}\n@end\n",
+        ),
+        (
+            "User.m",
+            "@implementation User\n- (void)go {\n    Image *i;\n    [i load];\n}\n@end\n",
+        ),
+    ]);
+    // Upstream's id has no kind, so the two are one node.
+    let images = labels(&x, "Image").len() + labels(&x, "<Image>").len();
+    let loads = labels(&x, "-load").len();
+    assert_eq!([images, loads], [1, 1], "{:#?}", edges(&x));
+    want(&x, &["-go calls -load"]);
+}
+
+/// Two files whose ids collide: the facts follow the ids that `idsalt` gives.
+#[test]
+fn test_objc_facts_follow_salted_ids() {
+    let part = |c: &str| {
+        format!(
+            "@interface {c} : NSObject {{\n    Product *_p;\n}}\n@end\n@implementation {c}\n- (void)go {{ [_p use]; }}\n@end\n"
+        )
+    };
+    let x = run(&[
+        (
+            "Product.m",
+            "@implementation Product\n- (void)use {}\n@end\n",
+        ),
+        ("A+B.m", &part("A")),
+        ("A_B.m", &part("A")),
+    ]);
+    let calls = |e: &&String| *e == "-go calls -use";
+    assert_eq!(
+        edges(&x).iter().filter(calls).count(),
+        2,
+        "{:#?}",
+        edges(&x)
+    );
+}
+
+#[test]
+fn test_objc_implementation_without_a_name() {
+    let x = run(&[(
+        "A.m",
+        "#import <A.h>\n@implementation\n- (void)go {}\n@end\n",
+    )]);
+    assert!(x.nodes.iter().all(|n| !n.label.is_empty()), "{:?}", x.nodes);
+    want(&x, &["A.m method -go"]);
+}
+
+/// Upstream `test_swift_extension_folds_onto_objc_class`, and an ObjC reference to that class.
+#[test]
+fn test_objc_class_with_a_swift_extension() {
+    let swift = "extension Widget {\n    func render() {}\n}\n";
+    let x = run(&[
+        ("Widget.h", "@interface Widget : NSObject\n@end\n"),
+        ("Widget.m", "@implementation Widget\n@end\n"),
+        ("Extra.swift", swift),
+        ("Button.h", "@interface Button : Widget\n@end\n"),
+    ]);
+    assert_eq!(labels(&x, "Widget").len(), 1, "{:#?}", edges(&x));
+    want(
+        &x,
+        &["Widget method .render()", "Extra.swift contains Widget"],
+    );
+    assert_eq!(target_files(&x, "Button", "inherits"), ["Widget.h"]);
+    // Two classes of the name: no one is it.
+    let x = run(&[
+        ("a/Widget.h", "@interface Widget : NSObject\n@end\n"),
+        ("b/Widget.h", "@interface Widget : NSObject\n@end\n"),
+        ("Extra.swift", swift),
+    ]);
+    assert_eq!(labels(&x, "Widget").len(), 3, "{:#?}", edges(&x));
+}

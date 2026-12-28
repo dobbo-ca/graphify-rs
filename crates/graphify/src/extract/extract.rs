@@ -530,7 +530,7 @@ pub struct Result {
     pub pas: Vec<String>,
     /// What an ObjC file leaves to the corpus (`objc.rs`), split by tabs: `K id name` a class,
     /// `F class field type` a property or ivar and `C caller f|r receiver type callee line` a
-    /// message the file could not bind.
+    /// message the file could not bind. Of a Swift file `E id`, a type it only extends.
     pub objc: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,

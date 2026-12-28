@@ -184,6 +184,14 @@ impl Builder {
             }
         }
 
+        // For `objc::extensions`: a type this file only extends.
+        if decl_keyword(n) == Some("extension")
+            && !s.classes.contains(&name)
+            && !s.protocols.contains(&name)
+        {
+            self.res.objc.push(format!("E\t{id}"));
+        }
+
         // Swift spells a superclass and a protocol the same way (`_swift_classify_base`).
         let protocol = n.kind() == "protocol_declaration";
         let kind = decl_keyword(n);

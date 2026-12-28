@@ -4,17 +4,18 @@
 //! are one class) and `_resolve_objc_member_calls` (a message binds by its receiver's type).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
 use arborist::Node;
 use gostd::path;
 use gostd::regexp::Regexp;
-use gostd::strings::trim_space;
+use gostd::strings::{to_lower, trim_space};
 
 use super::builder::{Builder, line, node_text, parse_root, take_syntax_error};
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
+use crate::langfamily::{self, lang_ext};
 use crate::model::{
     Confidence, Edge, Node as GraphNode, Relation, file_of, line as model_line, rel,
 };
@@ -27,6 +28,10 @@ const MARKERS: [&[u8]; 5] = [
     b"@import",
     b"#import",
 ];
+
+/// How many classes a lookup goes up from subclass to superclass: a bound on generated chains, far
+/// above any real one.
+const MAX_BASES: usize = 256;
 
 fn head(src: &[u8]) -> &[u8] {
     &src[..src.len().min(256 * 1024)]
@@ -119,6 +124,11 @@ fn first<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     kids(n).into_iter().find(|c| c.kind() == kind)
 }
 
+/// The name of a class or a protocol; none when the parser had to supply it.
+fn name_of(n: Node<'_>) -> Option<Node<'_>> {
+    first(n, "identifier").filter(|c| c.start_byte() < c.end_byte())
+}
+
 /// Preorder over `n` and its descendants.
 fn descendants<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     let mut out = Vec::new();
@@ -144,21 +154,54 @@ fn leaves(n: Node<'_>) -> Vec<Node<'_>> {
     out
 }
 
-/// The name a declarator declares.
-fn declarator_name(n: Node<'_>, src: &[u8]) -> Option<String> {
-    let mut n = n;
+/// Upstream `_cpp_declarator_name`: the name of a plain or pointer declarator, `None` for an array,
+/// a function pointer or a block.
+fn declarator_name(mut n: Node<'_>, src: &[u8]) -> Option<String> {
     loop {
-        match n.kind() {
+        n = match n.kind() {
             "identifier" | "field_identifier" => return Some(node_text(n, src).into_owned()),
-            _ => {
-                n = n.child_by_field_name("declarator").or_else(|| {
-                    descendants(n)
-                        .into_iter()
-                        .find(|c| c.kind() == "identifier")
+            "pointer_declarator" | "init_declarator" => {
+                n.child_by_field_name("declarator").or_else(|| {
+                    let plain = ["identifier", "field_identifier", "pointer_declarator"];
+                    kids(n).into_iter().find(|c| plain.contains(&c.kind()))
                 })?
             }
+            _ => return None,
         }
     }
+}
+
+/// The variables in scope, by name: the last declared of a name wins until its scope ends.
+#[derive(Default)]
+struct Scope<T> {
+    by_name: HashMap<String, Vec<T>>,
+    order: Vec<String>,
+}
+
+impl<T> Scope<T> {
+    fn get(&self, name: &str) -> Option<&T> {
+        self.by_name.get(name)?.last()
+    }
+
+    fn push(&mut self, name: String, value: T) {
+        self.by_name.entry(name.clone()).or_default().push(value);
+        self.order.push(name);
+    }
+
+    fn truncate(&mut self, len: usize) {
+        for name in self.order.drain(len.min(self.order.len())..) {
+            self.by_name.get_mut(&name).and_then(Vec::pop);
+        }
+    }
+}
+
+/// A type that a declaration or a body names, bound when the file is read.
+struct Ref {
+    from: String,
+    name: String,
+    relation: &'static str,
+    context: &'static str,
+    line: i64,
 }
 
 struct Method<'t> {
@@ -186,8 +229,12 @@ struct Objc<'t> {
     selectors: HashMap<(String, &'static str, String, usize), String>,
     /// (class id, joined selector) of each method of the file
     local_names: HashSet<(String, String)>,
-    /// (label, id) of each class and protocol of the file
-    classes: Vec<(String, String)>,
+    /// name -> id of each class of the file, and of each protocol
+    classes: HashMap<String, String>,
+    protocols: HashMap<String, String>,
+    /// The classes with an `@interface` that is no category
+    defined: HashSet<String>,
+    refs: Vec<Ref>,
     /// class id -> superclass name
     bases: HashMap<String, String>,
     /// (class id, field) -> type, `None` after two different ones
@@ -206,13 +253,15 @@ pub(crate) fn extract_objc(rel: &str, src: &[u8]) -> Option<Result> {
     }
     // The grammar cannot expand these, and then reads no `@interface` after them.
     for m in [&b"NS_ASSUME_NONNULL_BEGIN"[..], b"NS_ASSUME_NONNULL_END"] {
-        while let Some(at) = source.windows(m.len()).position(|w| w == m) {
-            source[at..at + m.len()].fill(b' ');
+        let mut from = 0;
+        while let Some(at) = source[from..].windows(m.len()).position(|w| w == m) {
+            source[from + at..from + at + m.len()].fill(b' ');
+            from += at + m.len();
         }
     }
     let src = &source[..];
     let mut b = Builder::new(rel);
-    let enums = parse_root(src, arborist_grammars::objc::language(), |root| {
+    let (enums, types) = parse_root(src, arborist_grammars::objc::language(), |root| {
         let mut o = Objc::default();
         o.walk(&mut b, root, src);
         o.calls(&mut b, src);
@@ -221,7 +270,7 @@ pub(crate) fn extract_objc(rel: &str, src: &[u8]) -> Option<Result> {
                 b.res.objc.push(format!("F\t{class}\t{field}\t{ty}"));
             }
         }
-        macro_enums(root, src)
+        (macro_enums(root, src), (o.refs, o.classes, o.protocols))
     })?;
     for e in enums {
         if let Some(members) = e.members(src) {
@@ -232,6 +281,7 @@ pub(crate) fn extract_objc(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
     }
+    bind_refs(&mut b, types.0, &types.1, &types.2);
     let members = b
         .res
         .edges
@@ -261,12 +311,35 @@ fn line_no(n: Node<'_>) -> i64 {
     i64::from(n.start_position().row) + 1
 }
 
-/// A type the resolver binds by name, or a stub of it.
-fn type_ref(b: &mut Builder, from: &str, name: &str, relation: &str, context: &str, n: Node<'_>) {
-    let before = b.res.type_refs.len();
-    b.ref_(from, name, relation, false, line(n));
-    if let Some(t) = b.res.type_refs.get_mut(before) {
-        t.context = context.into();
+/// A type of this file is the one a reference names, whatever else the corpus holds; the resolver
+/// binds the other names, or makes a stub.
+fn bind_refs(
+    b: &mut Builder,
+    refs: Vec<Ref>,
+    classes: &HashMap<String, String>,
+    protocols: &HashMap<String, String>,
+) {
+    let defs = b.res.defs.iter();
+    let other: HashMap<String, String> = defs
+        .map(|d| (d.name.to_string(), d.id.to_string()))
+        .collect();
+    for r in refs {
+        let maps = if r.relation == "implements" {
+            [protocols, classes, &other]
+        } else {
+            [classes, protocols, &other]
+        };
+        if let Some(id) = maps.iter().find_map(|m| m.get(&r.name)) {
+            if *id != r.from {
+                edge(b, &r.from, id, rel(r.relation), r.line, r.context);
+            }
+            continue;
+        }
+        let before = b.res.type_refs.len();
+        b.ref_(&r.from, &r.name, r.relation, false, model_line(r.line));
+        if let Some(t) = b.res.type_refs.get_mut(before) {
+            t.context = r.context.into();
+        }
     }
 }
 
@@ -291,14 +364,14 @@ impl<'t> Objc<'t> {
                         b.imp(module, line(n));
                     }
                 }
-                "class_interface" => match first(n, "identifier") {
+                "class_interface" => match name_of(n) {
                     Some(name) => {
                         let methods = self.interface(b, n, &node_text(name, src), src);
                         below(&mut stack, methods.0, &Some(methods.1));
                     }
                     None => below(&mut stack, kids(n), &parent),
                 },
-                "class_implementation" => match first(n, "identifier") {
+                "class_implementation" => match name_of(n) {
                     Some(name) => {
                         let name = node_text(name, src);
                         let id = b.id(&[&name]);
@@ -306,7 +379,7 @@ impl<'t> Objc<'t> {
                             b.add_node(&id, &name, line(n));
                             b.contains(&id, line(n));
                         }
-                        self.class(b, &name, &id);
+                        self.class(b, &name, &id, first(n, "(").is_some());
                         let mut inner = Vec::new();
                         for c in kids(n) {
                             match c.kind() {
@@ -320,7 +393,7 @@ impl<'t> Objc<'t> {
                     None => below(&mut stack, kids(n), &parent),
                 },
                 "protocol_declaration" => {
-                    let Some(name) = first(n, "identifier") else {
+                    let Some(name) = name_of(n) else {
                         continue;
                     };
                     let name = node_text(name, src);
@@ -336,14 +409,15 @@ impl<'t> Objc<'t> {
                         });
                     }
                     b.contains(&id, line(n));
-                    self.classes.push((label, id.clone()));
+                    b.res.objc.push(format!("P\t{id}\t{name}"));
+                    self.protocols.insert(name.into_owned(), id.clone());
                     // `@protocol Derived <Base, Other>`
                     for list in kids(n)
                         .into_iter()
                         .filter(|c| c.kind() == "protocol_reference_list")
                     {
                         for base in kids(list).into_iter().filter(|c| c.kind() == "identifier") {
-                            type_ref(b, &id, &node_text(base, src), "implements", "", n);
+                            self.type_ref(&id, &node_text(base, src), "implements", "", n);
                         }
                     }
                     below(&mut stack, kids(n), &Some(id));
@@ -378,9 +452,28 @@ impl<'t> Objc<'t> {
         }
     }
 
-    fn class(&mut self, b: &mut Builder, name: &str, id: &str) {
-        self.classes.push((name.to_string(), id.to_string()));
-        b.res.objc.push(format!("K\t{id}\t{name}"));
+    /// `category`: `Foo (Cat)` and `Foo ()`, whose class is the one of the file `Foo`.
+    fn class(&mut self, b: &mut Builder, name: &str, id: &str, category: bool) {
+        self.classes.insert(name.to_string(), id.to_string());
+        let kind = if category { "X" } else { "K" };
+        b.res.objc.push(format!("{kind}\t{id}\t{name}"));
+    }
+
+    fn type_ref(
+        &mut self,
+        from: &str,
+        name: &str,
+        relation: &'static str,
+        context: &'static str,
+        n: Node<'_>,
+    ) {
+        self.refs.push(Ref {
+            from: from.to_string(),
+            name: name.to_string(),
+            relation,
+            context,
+            line: line_no(n),
+        });
     }
 
     /// `@interface Name : Super <Protocols>`; gives its method declarations and its id.
@@ -396,14 +489,13 @@ impl<'t> Objc<'t> {
         let children = kids(n);
         // `Foo (Cat)` and `Foo ()` extend a class that another `@interface` declares.
         let category = children.iter().any(|c| c.kind() == "(");
-        if !category && !b.res.defs.iter().any(|d| d.id == id) {
-            b.add_node(&id, name, loc);
+        if !category && self.defined.insert(id.clone()) {
             b.def(&id, name, name, loc);
         } else {
             b.add_node(&id, name, loc);
             b.contains(&id, loc);
         }
-        self.class(b, name, &id);
+        self.class(b, name, &id, category);
         let mut methods = Vec::new();
         let mut colon = false;
         for c in children {
@@ -411,7 +503,7 @@ impl<'t> Objc<'t> {
                 ":" => colon = true,
                 "identifier" if colon => {
                     let base = node_text(c, src);
-                    type_ref(b, &id, &base, "inherits", "", n);
+                    self.type_ref(&id, &base, "inherits", "", n);
                     self.bases.insert(id.clone(), base.into_owned());
                     colon = false;
                 }
@@ -421,7 +513,7 @@ impl<'t> Objc<'t> {
                             .into_iter()
                             .filter(|p| p.kind() == "type_identifier")
                         {
-                            type_ref(b, &id, &node_text(p, src), "implements", "", n);
+                            self.type_ref(&id, &node_text(p, src), "implements", "", n);
                         }
                     }
                 }
@@ -442,7 +534,7 @@ impl<'t> Objc<'t> {
                                 }
                                 let t = node_text(t, src);
                                 if seen.insert(t.to_string()) {
-                                    type_ref(b, &id, &t, "references", "field", c);
+                                    self.type_ref(&id, &t, "references", "field", c);
                                 }
                             }
                         }
@@ -543,19 +635,25 @@ impl<'t> Objc<'t> {
 
     /// The message sends, property reads and `@selector`s of the method bodies.
     fn calls(&mut self, b: &mut Builder, src: &[u8]) {
-        let local_classes: HashMap<&str, &str> = self
-            .classes
+        let mut refs = std::mem::take(&mut self.refs);
+        let local_classes = &self.classes;
+        let class_names: HashMap<&str, &str> = local_classes
             .iter()
-            .map(|(l, i)| (l.as_str(), i.as_str()))
+            .map(|(l, i)| (i.as_str(), l.as_str()))
             .collect();
-        let class_names: HashMap<&str, &str> =
-            local_classes.iter().map(|(&l, &i)| (i, l)).collect();
-        let base = |class: &str| {
-            self.bases
-                .get(class)
-                .and_then(|name| local_classes.get(name.as_str()))
-                .map(|id| id.to_string())
-        };
+        let base = |class: &str| local_classes.get(self.bases.get(class)?).cloned();
+        // selector -> the methods of the file with it, for `@selector`
+        let mut by_selector: HashMap<&str, HashSet<&str>> = HashMap::new();
+        for m in &self.methods {
+            let tail = m.id.strip_prefix(m.container.as_str());
+            if let Some(name) = tail.and_then(|t| t.strip_prefix('_')) {
+                by_selector.entry(name).or_default().insert(&m.id);
+            }
+        }
+        let known: HashSet<_> = self.selectors.keys().map(|k| (k.1, &*k.2, k.3)).collect();
+        // The method that a class inherits, by the key of `selectors`.
+        let mut inherited: HashMap<(String, &'static str, String, usize), Option<String>> =
+            HashMap::new();
         let mut siblings: HashMap<&str, HashSet<&str>> = HashMap::new();
         for m in &self.methods {
             siblings.entry(&m.container).or_default().insert(&m.id);
@@ -572,9 +670,13 @@ impl<'t> Objc<'t> {
             let class = class_names.get(m.container.as_str()).copied();
             // The variables in scope with a class type, and those a `x.getter` can be read on
             // (with the sigil of the getter, "" for another type). The last of a name wins.
-            let mut types: Vec<(String, String)> = Vec::new();
-            let mut dots: Vec<(String, &'static str)> = vec![("self".into(), kind)];
-            dots.extend(class.map(|c| (c.to_string(), "+")));
+            let mut types: Scope<String> = Scope::default();
+            let mut dots: Scope<&'static str> = Scope::default();
+            dots.push("self".into(), kind);
+            if let Some(c) = class {
+                dots.push(c.to_string(), "+");
+            }
+            let mut cursor = m.node.walk();
             // `None`: the scope that had these lengths ends.
             let mut stack = vec![(Some(m.node), 0, 0)];
             while let Some((n, types_len, dots_len)) = stack.pop() {
@@ -585,17 +687,10 @@ impl<'t> Objc<'t> {
                 };
                 let k = n.kind();
                 if matches!(k, "compound_statement" | "for_statement") {
-                    stack.push((None, types.len(), dots.len()));
+                    stack.push((None, types.order.len(), dots.order.len()));
                 } else if k == "block_literal" {
-                    stack.push((None, usize::MAX, dots.len()));
+                    stack.push((None, usize::MAX, dots.order.len()));
                 }
-                let local = |name: &str| {
-                    types
-                        .iter()
-                        .rev()
-                        .find(|(v, _)| v == name)
-                        .map(|(_, t)| t.clone())
-                };
                 match k {
                     "method_parameter" => {
                         if let Some(class) = class
@@ -603,7 +698,7 @@ impl<'t> Objc<'t> {
                             && let Some(t) = first(n, "method_type")
                         {
                             let own = instance_pointer(t, class, src);
-                            dots.push((node_text(p, src).into(), if own { "-" } else { "" }));
+                            dots.push(node_text(p, src).into(), if own { "-" } else { "" });
                         }
                     }
                     "declaration" | "parameter_declaration" | "for_statement" => {
@@ -616,11 +711,7 @@ impl<'t> Objc<'t> {
                                 .take(1)
                                 .collect()
                         } else {
-                            (0..)
-                                .zip(kids(n))
-                                .filter(|&(i, _)| n.field_name_for_child(i) == Some("declarator"))
-                                .map(|(_, c)| c)
-                                .collect()
+                            n.children_by_field_name("declarator", &mut cursor)
                         };
                         for mut decl in decls {
                             if decl.kind() == "init_declarator" {
@@ -638,28 +729,23 @@ impl<'t> Objc<'t> {
                                     .is_some_and(|i| i.kind() == "identifier");
                             let own = class.is_some()
                                 && typ.map(|t| node_text(t, src)).as_deref() == class;
-                            dots.push((var, if pointer && own { "-" } else { "" }));
+                            dots.push(var, if pointer && own { "-" } else { "" });
                         }
                     }
                     _ => {}
                 }
-                if let Some((var, t)) = declarations.get(&n.start_byte()) {
-                    types.push((var.clone(), t.clone()));
+                if k == "declaration"
+                    && let Some((var, t)) = declarations.get(&n.start_byte())
+                {
+                    types.push(var.clone(), t.clone());
                 }
-                let local = |name: &str| {
-                    types
-                        .iter()
-                        .rev()
-                        .find(|(v, _)| v == name)
-                        .map(|(_, t)| t.clone())
-                };
                 if k == "message_expression" {
                     let method = n.child_by_field_name("method");
                     let recv = n.child_by_field_name("receiver");
                     let name = recv
                         .filter(|r| r.kind() == "identifier")
                         .map_or_else(String::new, |r| node_text(r, src).into_owned());
-                    let ty = local(&name);
+                    let ty = types.get(&name).cloned();
                     // `[Foo alloc]` references `Foo`.
                     if !name.is_empty()
                         && ty.is_none()
@@ -667,15 +753,20 @@ impl<'t> Objc<'t> {
                             m.kind() == "identifier" && node_text(m, src) == "alloc"
                         })
                     {
-                        type_ref(b, &m.id, &name, "references", "type", n);
+                        refs.push(Ref {
+                            from: m.id.clone(),
+                            name: name.clone(),
+                            relation: "references",
+                            context: "type",
+                            line: line_no(n),
+                        });
                     }
                     let children = kids(n);
-                    let parts: Vec<Cow<'_, str>> = (0..)
-                        .zip(&children)
-                        .filter(|&(i, c)| {
-                            n.field_name_for_child(i) == Some("method") && c.kind() == "identifier"
-                        })
-                        .map(|(_, c)| node_text(*c, src))
+                    let parts: Vec<Cow<'_, str>> = n
+                        .children_by_field_name("method", &mut cursor)
+                        .into_iter()
+                        .filter(|c| c.kind() == "identifier")
+                        .map(|c| node_text(c, src))
                         .collect();
                     let callee = parts.concat();
                     if !callee.is_empty() {
@@ -688,40 +779,47 @@ impl<'t> Objc<'t> {
                             } else if name == "super" {
                                 (owner, sig) = (base(&m.container), kind);
                             } else if let Some(t) = &ty {
-                                owner = local_classes.get(t.as_str()).map(|i| i.to_string());
+                                owner = local_classes.get(t.as_str()).cloned();
                             } else if let Some(id) = local_classes.get(name.as_str()) {
-                                (owner, sig) = (Some(id.to_string()), "+");
+                                (owner, sig) = (Some(id.clone()), "+");
                             }
                         } else if let Some(r) = recv.filter(|r| r.kind() == "message_expression")
                             && let Some(inner) = r.child_by_field_name("receiver")
                             && let Some(sel) = r.child_by_field_name("method")
                             && inner.kind() == "identifier"
-                            && local(&node_text(inner, src)).is_none()
+                            && types.get(&node_text(inner, src)).is_none()
                             && node_text(sel, src) == "alloc"
                         {
-                            owner = local_classes
-                                .get(&*node_text(inner, src))
-                                .map(|i| i.to_string());
+                            owner = local_classes.get(&*node_text(inner, src)).cloned();
                         }
                         let arity = children.iter().filter(|c| c.kind() == ":").count();
                         let local_name = owner.as_ref().is_some_and(|o| {
                             self.local_names.contains(&(o.clone(), callee.clone()))
                         });
                         let mut key = (String::new(), sig, parts.join(":"), arity);
+                        // No class of the file has it: no walk up the superclasses.
+                        owner = owner.filter(|_| known.contains(&(sig, &*key.2, arity)));
                         let mut candidate = None;
                         let mut visited = HashSet::new();
                         while let Some(o) = owner {
-                            if !visited.insert(o.clone()) {
+                            if visited.len() == MAX_BASES || !visited.insert(o.clone()) {
                                 break;
                             }
                             key.0 = o;
-                            candidate = self.selectors.get(&key);
-                            if candidate.is_some() {
+                            candidate = match inherited.get(&key) {
+                                Some(known) => known.clone(),
+                                None => self.selectors.get(&key).cloned(),
+                            };
+                            if candidate.is_some() || inherited.contains_key(&key) {
                                 break;
                             }
                             owner = base(&key.0);
                         }
-                        if let Some(c) = candidate
+                        for class in visited {
+                            key.0 = class;
+                            inherited.insert(key.clone(), candidate.clone());
+                        }
+                        if let Some(c) = &candidate
                             && *c != m.id
                             && called.insert((&m.id, c.clone()))
                         {
@@ -764,8 +862,7 @@ impl<'t> Objc<'t> {
                         && let Some(field) = n.child_by_field_name("field")
                     {
                         let r = node_text(r, src);
-                        let sig = dots.iter().rev().find(|(v, _)| *v == r).map(|(_, s)| *s);
-                        if let Some(sig) = sig.filter(|s| !s.is_empty()) {
+                        if let Some(&sig) = dots.get(&r).filter(|s| !s.is_empty()) {
                             let field = node_text(field, src).into_owned();
                             let key = (m.container.clone(), sig, field, 0);
                             if let Some(target) = self.selectors.get(&key)
@@ -786,17 +883,10 @@ impl<'t> Objc<'t> {
                         .filter(|c| c.kind() == "identifier")
                         .map(|c| node_text(c, src))
                         .collect();
-                    let mut hits: Vec<&String> = self
-                        .methods
-                        .iter()
-                        .filter(|x| x.id != m.id && x.id == make_id(&[&x.container, &name]))
-                        .map(|x| &x.id)
-                        .collect();
-                    hits.sort();
-                    hits.dedup();
-                    if !name.is_empty()
-                        && let [hit] = hits[..]
-                        && called.insert((&m.id, hit.clone()))
+                    let methods = by_selector.get(make_id(&[&name]).as_str());
+                    let mut hits = methods.into_iter().flatten().filter(|&&id| id != m.id);
+                    if let (Some(&hit), None) = (hits.next(), hits.next())
+                        && called.insert((&m.id, hit.to_string()))
                     {
                         edge(b, &m.id, hit, Relation::CALLS, line_no(n), "call");
                     }
@@ -804,6 +894,7 @@ impl<'t> Objc<'t> {
                 stack.extend(kids(n).into_iter().rev().map(|c| (Some(c), 0, 0)));
             }
         }
+        self.refs = refs;
         for s in sends {
             let mut ty = s.ty;
             // A capitalized receiver that no local shadows is a class name.
@@ -930,6 +1021,29 @@ fn macro_enums(root: Node<'_>, src: &[u8]) -> Vec<MacroEnum> {
         return Vec::new();
     }
     let tokens = leaves(root);
+    // For each `{`, the token of its `}`; for each token, the first `;` and the first brace from
+    // it on.
+    let mut close_of: HashMap<usize, usize> = HashMap::new();
+    let mut open = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        match t.kind() {
+            "{" => open.push(i),
+            "}" => {
+                if let Some(o) = open.pop() {
+                    close_of.insert(o, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut next = vec![(None, None); tokens.len() + 1];
+    for (i, t) in tokens.iter().enumerate().rev() {
+        next[i] = match t.kind() {
+            ";" if !t.is_missing() => (Some(i), next[i + 1].1),
+            "{" | "}" => (next[i + 1].0, Some(i)),
+            _ => next[i + 1],
+        };
+    }
     let mut out = Vec::new();
     for mac in descendants(root) {
         if mac.kind() != "macro_type_specifier"
@@ -966,15 +1080,13 @@ fn macro_enums(root: Node<'_>, src: &[u8]) -> Vec<MacroEnum> {
                     && n.end_byte() <= comma.start_byte()
             })
             .collect();
-        let outer: Vec<Node<'_>> = types
-            .iter()
-            .copied()
-            .filter(|n| {
-                !types.iter().any(|o| {
-                    o != n && o.start_byte() <= n.start_byte() && n.end_byte() <= o.end_byte()
-                })
-            })
-            .collect();
+        // In document order, so one inside another comes after it.
+        let mut outer: Vec<Node<'_>> = Vec::new();
+        for t in types {
+            if outer.last().is_none_or(|o| o.end_byte() < t.end_byte()) {
+                outer.push(t);
+            }
+        }
         let names: Vec<Node<'_>> = own
             .iter()
             .copied()
@@ -1005,28 +1117,18 @@ fn macro_enums(root: Node<'_>, src: &[u8]) -> Vec<MacroEnum> {
         }) {
             continue;
         }
-        let after = &tokens[tokens.partition_point(|t| t.start_byte() < end)..];
-        let Some(brace) = after.first().filter(|t| t.kind() == "{") else {
+        let at = tokens.partition_point(|t| t.start_byte() < end);
+        let Some(&last) = close_of.get(&at) else {
             continue;
         };
-        let mut depth = 0;
-        let close_brace = after.iter().find(|t| {
-            match t.kind() {
-                "{" => depth += 1,
-                "}" => depth -= 1,
-                _ => {}
-            }
-            depth == 0
-        });
-        let Some(last) = close_brace else {
+        // An enum with no `;` before the next brace has no trailer that the pattern takes.
+        let (Some(semi), brace) = next[last + 1] else {
             continue;
         };
-        let Some(semi) = after
-            .iter()
-            .find(|t| t.start_byte() >= last.end_byte() && t.kind() == ";" && !t.is_missing())
-        else {
+        if brace.is_some_and(|b| b < semi) {
             continue;
-        };
+        }
+        let (brace, last, semi) = (tokens[at], tokens[last], tokens[semi]);
         let trailer = enum_text(&src[last.start_byte() as usize..semi.end_byte() as usize]);
         if !WHOLE_TRAILER_RE.match_string(&trailer) {
             continue;
@@ -1055,28 +1157,27 @@ impl MacroEnum {
             if !root.has_error() || !has(&fragment, b"__attribute__") {
                 return masked;
             }
-            for attr in descendants(root) {
-                if attr.kind() != "attribute_specifier"
-                    || attr.has_error()
-                    || attr.parent().is_none_or(|p| p.kind() != "enumerator_list")
-                {
+            for list in descendants(root) {
+                if list.kind() != "enumerator_list" {
                     continue;
                 }
-                let end = attr.end_byte() as usize;
-                let prev = attr.parent().and_then(|p| {
-                    let before = kids(p).into_iter().take_while(|c| *c != attr);
-                    before.filter(|c| c.is_named()).last()
-                });
-                if prev.is_none_or(|p| {
-                    p.kind() != "enumerator" || p.child_by_field_name("value").is_some()
-                }) || !fragment[end..].trim_ascii_start().starts_with(b"=")
-                {
-                    continue;
-                }
-                for c in &mut masked[attr.start_byte() as usize..end] {
-                    if !matches!(*c, b'\r' | b'\n') {
-                        *c = b' ';
+                let mut before: Option<Node<'_>> = None;
+                for c in kids(list).into_iter().filter(|c| c.is_named()) {
+                    let end = c.end_byte() as usize;
+                    if c.kind() == "attribute_specifier"
+                        && !c.has_error()
+                        && before.is_some_and(|p| {
+                            p.kind() == "enumerator" && p.child_by_field_name("value").is_none()
+                        })
+                        && fragment[end..].trim_ascii_start().starts_with(b"=")
+                    {
+                        for b in &mut masked[c.start_byte() as usize..end] {
+                            if !matches!(*b, b'\r' | b'\n') {
+                                *b = b' ';
+                            }
+                        }
                     }
+                    before = Some(c);
                 }
             }
             masked
@@ -1099,30 +1200,23 @@ impl MacroEnum {
             {
                 return None;
             }
-            let children = kids(list);
-            // A conditional member would give a partial enum.
-            if children.iter().any(|c| {
-                !matches!(
-                    c.kind(),
-                    "{" | "}" | "," | "comment" | "enumerator" | "attribute_specifier"
-                )
-            }) {
-                return None;
-            }
             let mut out = Vec::new();
-            let mut previous = None;
-            for m in children.iter().filter(|c| c.kind() == "enumerator") {
-                // The grammar accepts `Bad Other` as two members.
-                if previous.is_some_and(|p| {
-                    !children.iter().any(|t| {
-                        t.kind() == "," && p <= t.start_byte() && t.start_byte() < m.start_byte()
-                    })
-                }) {
-                    return None;
+            let mut comma = true;
+            for m in kids(list) {
+                match m.kind() {
+                    "{" | "}" | "comment" | "attribute_specifier" => continue,
+                    "," => {
+                        comma = true;
+                        continue;
+                    }
+                    // The grammar accepts `Bad Other` as two members.
+                    "enumerator" if comma => comma = false,
+                    // A conditional member would give a partial enum.
+                    _ => return None,
                 }
                 let id = m
                     .child_by_field_name("name")
-                    .or_else(|| first(*m, "identifier"))?;
+                    .or_else(|| first(m, "identifier"))?;
                 if m.has_error() || id.start_byte() < list.start_byte() {
                     return None;
                 }
@@ -1133,24 +1227,44 @@ impl MacroEnum {
                 }
                 let row = i64::from(id.start_position().row - list.start_position().row);
                 out.push((text.into_owned(), self.body_row + row + 1));
-                previous = Some(m.end_byte());
             }
             Some(out)
         })?
     }
 }
 
-/// (id, name, file) of each class of the ObjC files.
-fn classes<'r>(results: &'r [Cow<'_, Result>]) -> Vec<(&'r str, &'r str, &'r str)> {
+/// A class or a protocol of an ObjC file.
+struct Class<'r> {
+    /// `K` a class, `X` a category or extension of one, `P` a protocol
+    kind: &'r str,
+    id: &'r str,
+    name: &'r str,
+    file: &'r str,
+}
+
+fn classes<'r>(results: &'r [Cow<'_, Result>]) -> Vec<Class<'r>> {
     let mut out = Vec::new();
     for r in results {
+        let mut seen = HashSet::new();
         for f in &r.objc {
-            if let ["K", id, name] = f.split('\t').collect::<Vec<_>>()[..] {
-                out.push((id, name, r.file.as_str()));
+            if let [kind @ ("K" | "X" | "P"), id, name] = f.split('\t').collect::<Vec<_>>()[..]
+                && seen.insert(f)
+            {
+                let file = r.file.as_str();
+                out.push(Class {
+                    kind,
+                    id,
+                    name,
+                    file,
+                });
             }
         }
     }
     out
+}
+
+fn is_header(file: &str) -> bool {
+    lang_ext(file).eq_ignore_ascii_case(".h")
 }
 
 fn stem(file: &str) -> String {
@@ -1159,47 +1273,85 @@ fn stem(file: &str) -> String {
         .map_or(base.clone(), |(s, _)| s.to_string())
 }
 
-/// The classes of one name in the header and implementation files of one directory and stem
-/// (`Foo+Cat` is `Foo`), as (file, id): the header's first, the one the others become.
-fn twins<'r>(classes: &[(&'r str, &'r str, &'r str)]) -> Vec<Vec<(&'r str, &'r str)>> {
-    // (directory, base stem, name) -> (file, id)
-    type Groups<'r> = BTreeMap<(String, String, &'r str), Vec<(&'r str, &'r str)>>;
-    let mut groups = Groups::new();
-    for &(id, name, file) in classes {
-        let s = stem(file);
-        let key = (path::dir(file), base_stem(&s).to_string(), name);
-        let group = groups.entry(key).or_default();
-        if !group.contains(&(file, id)) {
-            group.push((file, id));
+/// Of the nodes of one symbol, as (file, id), the one the others become: that of the header, of
+/// several the one of no category (`Foo+Cat.h`), else the first. `None` without a header.
+fn keeper<'r>(group: &[(&'r str, &'r str)]) -> Option<(&'r str, &'r str)> {
+    let headers = group.iter().copied().filter(|(f, _)| is_header(f));
+    headers.min_by_key(|(f, _)| (stem(f).contains('+'), stem(f)))
+}
+
+/// Nodes, as (file, id).
+type Places<'r> = BTreeSet<(&'r str, &'r str)>;
+
+/// Upstream's groups of one id: the classes and protocols of one name in the header and
+/// implementation files of one directory and stem, where a category in `Foo+Cat` is in `Foo`.
+/// As (file, id), sorted.
+fn twins<'r>(classes: &[Class<'r>]) -> Vec<Vec<(&'r str, &'r str)>> {
+    // (directory, stem, name) -> (file, id)
+    let mut groups: BTreeMap<(String, String, String), Places<'_>> = BTreeMap::new();
+    for c in classes {
+        let mut s = stem(c.file);
+        if c.kind == "X" {
+            s = base_stem(&s).to_string();
         }
+        let key = (path::dir(c.file), s, make_id(&[c.name]));
+        groups.entry(key).or_default().insert((c.file, c.id));
     }
-    let mut out = Vec::new();
-    for mut group in groups.into_values().filter(|g| g.len() > 1) {
-        group.sort();
-        let headers: Vec<usize> = (0..group.len())
-            .filter(|&i| group[i].0.ends_with(".h"))
-            .collect();
-        let base: Vec<usize> = headers
-            .iter()
-            .copied()
-            .filter(|&i| !stem(group[i].0).contains('+'))
-            .collect();
-        let keeper = match (&base[..], headers.first()) {
-            ([one], _) => *one,
-            ([], Some(&first)) => first,
-            _ => continue,
-        };
-        group[..=keeper].rotate_right(1);
-        out.push(group);
-    }
-    out
+    let many = groups.into_values().filter(|g| g.len() > 1);
+    many.map(Vec::from_iter).collect()
 }
 
 /// The classes that become another one, so that no type reference binds to them.
 pub(crate) fn folded<'r>(results: &'r [Cow<'_, Result>]) -> HashSet<&'r str> {
     let mut out = HashSet::new();
     for group in twins(&classes(results)) {
-        out.extend(group[1..].iter().map(|&(_, id)| id));
+        if let Some((_, kept)) = keeper(&group) {
+            out.extend(group.iter().map(|&(_, id)| id).filter(|&id| id != kept));
+        }
+    }
+    let extended = extensions(results, &out);
+    out.extend(extended.into_keys());
+    out
+}
+
+/// D-204: each Swift `extension` of the one type of its name, declared in an ObjC, C or C++ file,
+/// and that type (the part of upstream `_merge_swift_extensions` that leaves Swift).
+fn extensions<'r>(
+    results: &'r [Cow<'_, Result>],
+    folded: &HashSet<&str>,
+) -> HashMap<&'r str, &'r str> {
+    let facts = results.iter().flat_map(|r| &r.objc);
+    let ids: HashSet<&str> = facts.filter_map(|f| f.strip_prefix("E\t")).collect();
+    if ids.is_empty() {
+        return HashMap::new();
+    }
+    let all = || results.iter().flat_map(|r| &r.nodes);
+    let names: HashSet<&str> = all()
+        .filter(|n| ids.contains(n.id.as_str()))
+        .map(|n| n.label.as_str())
+        .collect();
+    // name -> its types, as (file, id)
+    let mut types: HashMap<&str, Places<'_>> = HashMap::new();
+    for n in all() {
+        let (id, name, file) = (n.id.as_str(), n.label.as_str(), n.source_file.as_str());
+        if names.contains(name)
+            && n.file_type == "code"
+            && langfamily::of(file) == "native"
+            && !n.is_package()
+            && !ids.contains(id)
+            && !folded.contains(id)
+        {
+            types.entry(name).or_default().insert((file, id));
+        }
+    }
+    let mut out = HashMap::new();
+    for n in all().filter(|n| ids.contains(n.id.as_str())) {
+        if let Some(of) = types.get(n.label.as_str())
+            && let [(file, id)] = Vec::from_iter(of)[..]
+            && lang_ext(file) != ".swift"
+        {
+            out.insert(n.id.as_str(), *id);
+        }
     }
     out
 }
@@ -1211,24 +1363,25 @@ pub(crate) fn resolve(
     nodes: &mut [Vec<GraphNode>],
     edges: &mut [Vec<Edge>],
 ) {
-    let classes = classes(results);
-    if classes.is_empty() {
+    if results.iter().all(|r| r.objc.is_empty()) {
         return;
     }
-    let moved = fold(&classes, nodes, edges);
+    let classes = classes(results);
+    let extended = extensions(results, &folded(results));
+    let moved = fold(&classes, &extended, nodes, edges);
     let new_id = |id: &str| moved.get(id).map_or_else(|| id.to_string(), Clone::clone);
     bind_sends(results, &classes, &new_id, nodes, edges);
 }
 
-/// Upstream `_merge_decl_def_classes`: the classes of one name in the header and implementation
-/// files of one directory and stem (`Foo+Cat` is `Foo`) become the header's, and so do their
-/// methods of one selector. Gives each id that went and the one that took its place.
+/// Upstream `_merge_decl_def_classes`: the [`twins`] become the header's class, and the methods of
+/// one selector the one that a header declares; the `extended` go to their types. Gives each id that went and the one that took its
+/// place.
 fn fold(
-    classes: &[(&str, &str, &str)],
+    classes: &[Class<'_>],
+    extended: &HashMap<&str, &str>,
     nodes: &mut [Vec<GraphNode>],
     edges: &mut [Vec<Edge>],
 ) -> HashMap<String, String> {
-    let is_header = |f: &str| f.ends_with(".h");
     let mut methods: HashMap<&str, Vec<&str>> = HashMap::new();
     for e in edges.iter().flatten() {
         if e.relation == Relation::METHOD {
@@ -1242,36 +1395,36 @@ fn fold(
     // kept id -> (file, location) of its definition
     let mut defined: HashMap<String, (String, String)> = HashMap::new();
     for group in twins(classes) {
-        let keeper = group[0];
-        let mut define = |kept: &str, gone: &str, file: &str| {
-            if !is_header(file)
-                && let Some(n) = by_id.get(gone)
-            {
-                defined
-                    .entry(kept.to_string())
-                    .or_insert_with(|| (file.to_string(), n.source_location.to_string()));
-            }
-        };
-        // selector -> method id, the keeper's first
-        let mut members: HashMap<&str, &str> = HashMap::new();
-        for (file, id) in group {
-            if id != keeper.1 {
-                define(keeper.1, id, file);
-                moved.insert(id.to_string(), keeper.1.to_string());
-            }
+        if keeper(&group).is_none() {
+            continue;
+        }
+        // selector -> its methods
+        let mut members: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+        for &(file, id) in &group {
             for &m in methods.get(id).into_iter().flatten() {
-                let Some(n) = by_id.get(m) else {
-                    continue;
-                };
-                let kept = *members
-                    .entry(n.label.trim_start_matches(['+', '-']))
-                    .or_insert(m);
-                if kept != m {
-                    define(kept, m, file);
-                    moved.insert(m.to_string(), kept.to_string());
+                if let Some(n) = by_id.get(m) {
+                    let same = members.entry(n.label.trim_start_matches(['+', '-']));
+                    same.or_default().push((file, m));
                 }
             }
         }
+        for same in members.values().chain([&group]) {
+            let Some((_, kept)) = keeper(same) else {
+                continue;
+            };
+            for &(file, id) in same.iter().filter(|(_, id)| *id != kept) {
+                moved.insert(id.to_string(), kept.to_string());
+                if !is_header(file)
+                    && let Some(n) = by_id.get(id)
+                {
+                    let at = (file.to_string(), n.source_location.to_string());
+                    defined.entry(kept.to_string()).or_insert(at);
+                }
+            }
+        }
+    }
+    for (id, to) in extended {
+        moved.insert(id.to_string(), to.to_string());
     }
     if moved.is_empty() {
         return moved;
@@ -1313,7 +1466,7 @@ fn fold(
 /// a class name that several classes answer to unless one alone defines the method.
 fn bind_sends(
     results: &[Cow<'_, Result>],
-    classes: &[(&str, &str, &str)],
+    classes: &[Class<'_>],
     new_id: &dyn Fn(&str) -> String,
     nodes: &[Vec<GraphNode>],
     edges: &mut [Vec<Edge>],
@@ -1331,9 +1484,10 @@ fn bind_sends(
             .to_ascii_lowercase()
     };
     let mut named: HashMap<String, Vec<String>> = HashMap::new();
-    for &(id, name, _) in classes {
-        let id = new_id(id);
-        let of = named.entry(key(name)).or_default();
+    // A protocol is no receiver.
+    for c in classes.iter().filter(|c| c.kind != "P") {
+        let id = new_id(c.id);
+        let of = named.entry(key(c.name)).or_default();
         if !of.contains(&id) {
             of.push(id);
         }
@@ -1371,7 +1525,7 @@ fn bind_sends(
         let mut seen = HashSet::new();
         let mut queue = VecDeque::from([class]);
         while let Some(c) = queue.pop_front() {
-            if !seen.insert(c) {
+            if seen.len() == MAX_BASES || !seen.insert(c) {
                 continue;
             }
             if let Some(Some(t)) = fields.get(&(c.to_string(), field)) {
@@ -1385,8 +1539,7 @@ fn bind_sends(
     let defines = |id: &str| {
         by_id.get(id).is_some_and(|n| {
             n.attributes.get("definition_file").is_some()
-                || n.source_file.ends_with(".m")
-                || n.source_file.ends_with(".mm")
+                || matches!(&*to_lower(lang_ext(&n.source_file)), ".m" | ".mm")
         })
     };
     let mut made = Vec::new();

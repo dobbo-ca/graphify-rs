@@ -532,6 +532,7 @@ fn rename(r: &mut Result, old: &str, new: &str) {
         .chain(&mut r.cs_types)
         .chain(&mut r.cs_nested)
         .chain(&mut r.pas)
+        .chain(&mut r.objc)
     {
         if s.contains(old) {
             *s = s
