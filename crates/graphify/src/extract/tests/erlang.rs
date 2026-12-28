@@ -125,3 +125,53 @@ fn erlang_malformed_tail_and_comments_make_no_phantoms() {
     assert!(nodes.iter().any(|n| n == "valid/0"), "{nodes:?}");
     assert!(!nodes.iter().any(|n| n == "ghost/0"));
 }
+
+/// D-991: a behaviour is a module of that very name, never a record, and two names with one id
+/// (`my-beh`, `my_beh`) are two behaviours.
+#[test]
+fn erlang_behaviour_is_the_module_of_that_name() {
+    let (nodes, edges) = run(&[
+        ("a.erl", "-module('my-beh').\n"),
+        ("b.erl", "-module(my_beh).\n-record(application, {}).\n"),
+        ("c.erl", "-module(c).\n-behaviour('my-beh').\n"),
+        (
+            "d.erl",
+            "-module(d).\n-behaviour(my_beh).\n-behaviour(application).\n",
+        ),
+        ("e.erl", "-module(e).\n-behaviour('My_Beh').\n"),
+    ]);
+    assert!(has(&edges, "implements", "c", "my-beh"), "{edges:?}");
+    assert!(has(&edges, "implements", "d", "my_beh"), "{edges:?}");
+    assert!(has(&edges, "implements", "e", "My_Beh"), "{edges:?}");
+    // The record, and the behaviour that no module of the corpus declares.
+    let n = nodes.iter().filter(|n| *n == "application").count();
+    assert_eq!(n, 2, "{nodes:?}");
+}
+
+#[test]
+fn erlang_names_of_macros_and_punctuation_and_arities_with_underscores() {
+    let (nodes, edges) = run(&[
+        (
+            "a.erl",
+            "-module('!').\n-export([f/1_0]).\n-record(?R, {a}).\n\
+             f(A, B, C, D, E, F, G, H, I, J) -> 'b':g().\nh() -> fun f/1_0.\n",
+        ),
+        ("b.erl", "-module(b).\ng() -> '!':h().\n"),
+    ]);
+    assert!(nodes.iter().any(|n| n == "?R"), "{nodes:?}");
+    assert!(has(&edges, "exports", "!", "f/10"), "{edges:?}");
+    assert!(has(&edges, "indirect_call", "h/0", "f/10"), "{edges:?}");
+    assert!(has(&edges, "calls", "g/0", "h/0"), "{edges:?}");
+}
+
+/// D-992: without the limit each of these takes minutes. Closed doc strings are no such text.
+#[test]
+fn erlang_endless_quotes_are_not_parsed() {
+    for src in ["\"".repeat(200_000), "x \"\"\"\n".repeat(60_000)] {
+        let r = file_from_bytes("a.erl", src.as_bytes());
+        assert!(r.over_budget && r.nodes.len() == 1);
+    }
+    let src = "-doc \"\"\"\na\n\"\"\".\nf() -> \"\".\n".repeat(10_000);
+    let r = file_from_bytes("a.erl", src.as_bytes());
+    assert!(!r.over_budget && r.nodes.len() == 2);
+}

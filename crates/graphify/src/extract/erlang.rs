@@ -46,8 +46,10 @@ fn descendant<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     found
 }
 
-fn behaviour_id(name: &str) -> String {
-    make_id(&["erlang", "behaviour", name])
+/// The arity of `name/arity`, as Python's `int` reads it (`1_0` is 10).
+fn arity_of(n: Node<'_>, src: &[u8]) -> Option<usize> {
+    let digits = node_text(descendant(n, "integer")?, src).replace('_', "");
+    digits.parse().ok()
 }
 
 struct Ctx {
@@ -113,10 +115,7 @@ impl Ctx {
                     if let (Some(name), Some(arity)) =
                         (n.child_by_field_name("fun"), n.child_by_field_name("arity"))
                     {
-                        let digits: String = (node_text(arity, src).chars())
-                            .filter(char::is_ascii_digit)
-                            .collect();
-                        let key = digits.parse().ok().map(|a| (atom_of(name, src), a));
+                        let key = arity_of(arity, src).map(|a| (atom_of(name, src), a));
                         if let Some(target) = key.and_then(|k| self.functions.get(&k)).cloned() {
                             self.edge(caller, &target, "indirect_call", n);
                         }
@@ -129,8 +128,33 @@ impl Ctx {
     }
 }
 
-/// `None` when the parse budget stops the parse (see `builder`).
+/// The scanner of the grammar reads a run of quotes to its end at each `""` in it, and from a
+/// `"""` that no line closes to the end of the file: 1 MB of quotes takes 8 minutes (D-992). True
+/// when it would read more than 2^30 bytes that way.
+// ponytail: an estimate; a scanner in arborist-rs that remembers where it found no end needs none
+fn endless_quotes(src: &[u8]) -> bool {
+    let quotes = |b: &&u8| **b == b'"';
+    let (mut cost, mut after, mut close) = (0, 0, 0);
+    for line in src.split(|&b| b == b'\n').rev() {
+        after += line.len() + 1;
+        let line = line.trim_ascii();
+        for run in line.split(|&b| b != b'"') {
+            cost += run.len() * run.len() / 4;
+        }
+        let open = line.iter().rev().take_while(quotes).count();
+        if open > 2 && open > close {
+            cost += after * open / 2;
+        }
+        close = close.max(line.iter().take_while(quotes).count());
+    }
+    cost > 1 << 30
+}
+
+/// `None` when the parse budget stops the parse (see `builder`), or [`endless_quotes`].
 pub(crate) fn extract_erlang(rel: &str, src: &[u8]) -> Option<Result> {
+    if crate::ts::budget() != 0 && endless_quotes(src) {
+        return None;
+    }
     parse_root(src, arborist_grammars::erlang::language(), |root| {
         let mut c = Ctx {
             b: Builder::new(rel),
@@ -157,8 +181,7 @@ pub(crate) fn extract_erlang(rel: &str, src: &[u8]) -> Option<Result> {
                 "export_attribute" => walk(Some(n), |fa| {
                     if fa.kind() == "fa"
                         && let (Some(name), Some(arity)) =
-                            (descendant(fa, "atom"), descendant(fa, "integer"))
-                        && let Ok(arity) = node_text(arity, src).parse()
+                            (descendant(fa, "atom"), arity_of(fa, src))
                     {
                         exports.push(((atom_of(name, src), arity), fa));
                     }
@@ -167,7 +190,7 @@ pub(crate) fn extract_erlang(rel: &str, src: &[u8]) -> Option<Result> {
                 "behaviour_attribute" => {
                     if let Some(name) = n.child_by_field_name("name") {
                         let text = atom_of(name, src);
-                        let id = behaviour_id(&text);
+                        let id = make_id(&["erlang", "behaviour", &text]);
                         c.stub(&id, &text, name);
                         c.edge(&module_id, &id, "implements", n);
                     }
@@ -198,7 +221,9 @@ pub(crate) fn extract_erlang(rel: &str, src: &[u8]) -> Option<Result> {
                     let name_node = holder.child_by_field_name("name").unwrap_or(holder);
                     let name = match kind {
                         "macro" => node_text(name_node, src).into_owned(),
-                        _ => atom_of(name_node, src),
+                        "type" => atom_of(name_node, src),
+                        // `-record(?R, ..)`: the holder is a macro call with a name of its own.
+                        _ => atom_of(holder, src),
                     };
                     let label = match kind {
                         "type" => {
@@ -262,8 +287,10 @@ pub(crate) fn extract_erlang(rel: &str, src: &[u8]) -> Option<Result> {
 
 /// The module of an Erlang file: the id and name of its `-module` node, or the file's own.
 fn module_of(r: &Result) -> (String, String) {
-    let prefix = make_id(&[&r.file, "module"]) + "_";
-    if let Some(n) = r.nodes.iter().find(|n| n.id.starts_with(&prefix)) {
+    // The bare id: a name with no letter or digit (`'!'`) adds nothing to it.
+    let bare = make_id(&[&r.file, "module"]);
+    let prefix = bare.clone() + "_";
+    if let Some(n) = (r.nodes.iter()).find(|n| n.id == bare || n.id.starts_with(&prefix)) {
         return (n.id.to_string(), n.label.to_string());
     }
     let base = filepath::base(&r.file);
@@ -337,21 +364,32 @@ pub(crate) fn bind(
         }
     }
 
-    let behaviours: HashMap<String, &str> = (modules.iter())
-        .filter_map(|(name, ids)| match ids.as_slice() {
-            [id] => Some((behaviour_id(name), id.as_str())),
-            _ => None,
-        })
-        .collect();
-    let mut bound = HashSet::new();
-    for e in edges.iter_mut().flatten() {
-        if e.relation == Relation::IMPLEMENTS
-            && let Some(id) = behaviours.get(e.target.as_str())
-        {
-            bound.insert(e.target.to_string());
-            e.target = (*id).into();
+    // (file, behaviour stub) -> module, by the name as the file writes it: names that differ only in
+    // what an id drops (`my-beh`, `my_beh`) share a stub.
+    let mut behaviours: HashMap<(&str, &str), &str> = HashMap::new();
+    for r in &erlang {
+        for n in r.nodes.iter().filter(|n| n.source_file.is_empty()) {
+            if let Some([id]) = modules.get(n.label.as_str()).map(Vec::as_slice) {
+                behaviours.insert((&r.file, &n.id), id);
+            }
         }
     }
+    let (mut bound, mut unbound) = (HashSet::new(), HashSet::new());
+    for e in edges.iter_mut().flatten() {
+        if e.relation != Relation::IMPLEMENTS {
+            continue;
+        }
+        match behaviours.get(&(e.source_file.as_str(), e.target.as_str())) {
+            Some(id) => {
+                bound.insert(e.target.to_string());
+                e.target = (*id).into();
+            }
+            None => {
+                unbound.insert(e.target.to_string());
+            }
+        }
+    }
+    bound.retain(|id| !unbound.contains(id));
     for part in nodes {
         part.retain(|n| !(n.source_file.is_empty() && bound.contains(n.id.as_str())));
     }
