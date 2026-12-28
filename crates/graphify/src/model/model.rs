@@ -2,6 +2,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::mem::take;
 
 use gostd::json::{
     self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
@@ -481,37 +482,48 @@ impl Graph {
     /// does; a NUL-key collision relinks them from the kept edges.
     pub fn add_edges_at(&mut self, edges: Vec<Edge>, order: &[i32], src: &[u32], tgt: &[u32]) {
         self.edges.reserve(order.len());
-        for &i in order {
-            let i = i as usize;
-            if src[i] != NO_NODE {
-                self.link(src[i], tgt[i]);
-            }
-        }
-        let mut edges: Vec<Option<Edge>> = edges.into_iter().map(Some).collect();
+        // The neighbour lists are apart from the edges, so another thread links them.
+        let mut links = Graph {
+            pairs: take(&mut self.pairs),
+            adj: take(&mut self.adj),
+            ..Graph::default()
+        };
         let mut collided = false;
-        for &i in order {
-            let i = i as usize;
-            if src[i] == NO_NODE {
-                continue;
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for &i in order {
+                    let i = i as usize;
+                    if src[i] != NO_NODE {
+                        links.link(src[i], tgt[i]);
+                    }
+                }
+            });
+            let mut edges: Vec<Option<Edge>> = edges.into_iter().map(Some).collect();
+            for &i in order {
+                let i = i as usize;
+                if src[i] == NO_NODE {
+                    continue;
+                }
+                let Some(mut e) = edges[i].take() else {
+                    continue;
+                };
+                let (s, t) = (src[i], tgt[i]);
+                if e.source != self.order[s as usize] || e.target != self.order[t as usize] {
+                    e.source = self.order[s as usize];
+                    e.target = self.order[t as usize];
+                    let (keep, by_string) = self.store(e, s, t);
+                    collided |= !keep && by_string;
+                    continue;
+                }
+                let (dup, by_string) = self.dup(&e, s, t);
+                if !dup {
+                    self.edges.push(e);
+                } else if by_string {
+                    collided = true;
+                }
             }
-            let Some(mut e) = edges[i].take() else {
-                continue;
-            };
-            let (s, t) = (src[i], tgt[i]);
-            if e.source != self.order[s as usize] || e.target != self.order[t as usize] {
-                e.source = self.order[s as usize];
-                e.target = self.order[t as usize];
-                let (keep, by_string) = self.store(e, s, t);
-                collided |= !keep && by_string;
-                continue;
-            }
-            let (dup, by_string) = self.dup(&e, s, t);
-            if !dup {
-                self.edges.push(e);
-            } else if by_string {
-                collided = true;
-            }
-        }
+        });
+        (self.pairs, self.adj) = (links.pairs, links.adj);
         if collided {
             self.pairs.clear();
             for a in &mut self.adj {
