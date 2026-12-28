@@ -326,7 +326,7 @@ impl<'a> FileIds<'a> {
             let id: &str = &r.nodes.first()?.id;
             let f = path_of(r);
             // A salted id ends in `_` and 12 hex digits: no hash for one that does not.
-            let salted = id.len() > 13 && id.as_bytes()[id.len() - 13] == b'_';
+            let salted = id.len() >= 13 && id.as_bytes()[id.len() - 13] == b'_';
             (salted && id == salt_id(&make_id(&[f]), f)).then_some((f, id))
         });
         FileIds(salted.collect())

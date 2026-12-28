@@ -796,3 +796,16 @@ fn test_every_reference_to_a_folded_file_follows_it() {
     assert!(!has(&run, &run));
     assert!(has("m_cbl_program_m", &id("k/l.cpy")), "{:?}", ext.edges);
 }
+
+/// A path of punctuation alone folds to the empty id: its salted id is the 13 bytes of the salt,
+/// and an import of the file still ends on it.
+#[test]
+fn import_of_a_salted_file_with_an_empty_plain_id() {
+    let ext = run(&[
+        ("_", "#!/bin/bash\nfoo() { echo a; }\n"),
+        ("__", "#!/bin/bash\nbar() { echo b; }\n"),
+        ("main.sh", "#!/bin/bash\nsource ./__\nbar\n"),
+    ]);
+    let want = ("main.sh".into(), "imports_from".into(), "__".into());
+    assert!(edges(&ext).contains(&want), "{:?}", edges(&ext));
+}
