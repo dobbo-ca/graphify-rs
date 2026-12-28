@@ -5,9 +5,8 @@
 //! for each map, so that one map filled in the order of another does not degrade. It is not a
 //! proven defence against chosen keys, as SipHash is.
 
+use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) type HashMap<K, V> = std::collections::HashMap<K, V, Seeded>;
 pub(crate) type HashSet<T> = std::collections::HashSet<T, Seeded>;
@@ -18,14 +17,17 @@ pub(crate) struct Seeded(u64, u64);
 
 impl Default for Seeded {
     fn default() -> Seeded {
-        static KEYS: LazyLock<(u64, u64)> = LazyLock::new(|| {
-            let os = RandomState::new();
-            (os.hash_one(0u8), os.hash_one(1u8))
-        });
-        static MAPS: AtomicU64 = AtomicU64::new(0);
-        let n = MAPS.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+        // Per thread, as `RandomState`: one shared counter is slow when each worker makes maps.
+        thread_local! {
+            static KEYS: Cell<(u64, u64)> = {
+                let os = RandomState::new();
+                Cell::new((os.hash_one(0u8), os.hash_one(1u8)))
+            };
+        }
+        let (a, b) = KEYS.get();
+        KEYS.set((a.wrapping_add(0x9E37_79B9_7F4A_7C15), b));
         // The multiplier is odd, so it is never zero.
-        Seeded(KEYS.0 ^ n, KEYS.1 | 1)
+        Seeded(a, b | 1)
     }
 }
 
