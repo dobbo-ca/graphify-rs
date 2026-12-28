@@ -98,3 +98,5 @@
 .escript erlang
 .m objc
 .mm objc
+.ml ocaml
+.mli ocaml

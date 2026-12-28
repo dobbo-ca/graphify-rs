@@ -245,6 +245,8 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".escript",
     ".m",
     ".mm",
+    ".ml",
+    ".mli",
     ".md",
     ".mdx",
     ".qmd",

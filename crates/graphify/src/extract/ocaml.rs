@@ -1,0 +1,461 @@
+//! Port of upstream `extractors/ocaml.py` (0.9.133): the modules, values, types, variant
+//! constructors, classes and `open`s of a `.ml` or `.mli` file, and the calls of a `.ml` file.
+//! [`bind_stubs`] is upstream `_rewire_unique_stub_nodes` for the names a file does not define;
+//! D-1010, D-1011.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use arborist::Node;
+use gostd::strings::to_lower;
+
+use super::builder::{Builder, line, node_text, parse_root};
+use super::extract::Result;
+use crate::idutil::make_id;
+use crate::langfamily;
+use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation, rel};
+
+fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    n.children(&mut out);
+    out
+}
+
+fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    children(n).into_iter().find(|c| c.kind() == kind)
+}
+
+fn child_text<'s>(n: Node<'_>, kind: &str, src: &'s [u8]) -> Option<Cow<'s, str>> {
+    child(n, kind).map(|c| node_text(c, src))
+}
+
+/// The last name of a `*_path` node (`Geo.area` is `area`); the qualifier is in a child.
+fn last_name(path: Node<'_>, src: &[u8]) -> Option<String> {
+    let name = |c: &Node<'_>| matches!(c.kind(), "value_name" | "module_name" | "constructor_name");
+    let last = children(path).into_iter().rfind(name)?;
+    Some(node_text(last, src).into_owned())
+}
+
+/// The first module of a qualified path (`Stdlib.List.map` is `Stdlib`).
+fn root_module(path: Node<'_>, src: &[u8]) -> Option<String> {
+    let mut at = child(path, "module_path")?;
+    while let Some(inner) = child(at, "module_path") {
+        at = inner;
+    }
+    child_text(at, "module_name", src).map(Cow::into_owned)
+}
+
+/// The `object ... end` of a class binding; a parametric class holds it deeper.
+fn object_body(binding: Node<'_>) -> Option<Node<'_>> {
+    let mut stack = children(binding);
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "object_expression" | "class_body_type") {
+            return Some(n);
+        }
+        stack.extend(children(n));
+    }
+    None
+}
+
+/// What the walk does with a node.
+enum Role {
+    /// `top`: the parent is the file or a `struct`, where a `let` is a definition.
+    Any {
+        top: bool,
+    },
+    Let {
+        top: bool,
+    },
+    Module,
+    Class,
+    /// A member of the class of this name.
+    Member(Rc<str>),
+}
+
+struct Item<'t> {
+    node: Node<'t>,
+    role: Role,
+    /// The node that contains a definition here.
+    owner: Rc<str>,
+    /// The node that makes a call here.
+    scope: Rc<str>,
+}
+
+impl<'t> Item<'t> {
+    fn new(node: Node<'t>, role: Role, owner: &Rc<str>, scope: &Rc<str>) -> Self {
+        Item {
+            node,
+            role,
+            owner: owner.clone(),
+            scope: scope.clone(),
+        }
+    }
+}
+
+fn push_children<'t>(next: &mut Vec<Item<'t>>, node: Node<'t>, owner: &Rc<str>, scope: &Rc<str>) {
+    let top = matches!(node.kind(), "compilation_unit" | "structure");
+    for c in children(node) {
+        next.push(Item::new(c, Role::Any { top }, owner, scope));
+    }
+}
+
+/// Only the bindings of a `let ... and`, `module ... and` or `class ... and`.
+fn push_bindings<'t>(
+    next: &mut Vec<Item<'t>>,
+    node: Node<'t>,
+    kind: &str,
+    role: impl Fn() -> Role,
+    owner: &Rc<str>,
+    scope: &Rc<str>,
+) {
+    for c in children(node).into_iter().filter(|c| c.kind() == kind) {
+        next.push(Item::new(c, role(), owner, scope));
+    }
+}
+
+struct Site {
+    caller: Rc<str>,
+    callee: String,
+    qualifier: Option<String>,
+    path: String,
+    loc: Loc,
+}
+
+struct Ocaml {
+    b: Builder,
+    /// Name -> its definition, for the calls of the file.
+    defs: HashMap<String, String>,
+    /// Names the file defines twice, which no call binds to.
+    ambiguous: HashSet<String>,
+    modules: HashSet<String>,
+}
+
+impl Ocaml {
+    fn edge(&mut self, from: &str, to: &str, relation: Relation, confidence: Confidence, loc: Loc) {
+        self.b.res.edges.push(Edge {
+            source: from.into(),
+            target: to.into(),
+            relation,
+            confidence,
+            source_file: self.b.src,
+            source_location: loc,
+            weight: 1.0,
+            ..Edge::default()
+        });
+    }
+
+    /// The node of a definition that `owner` holds; its id.
+    fn define(&mut self, owner: &str, parts: &[&str], name: &str, loc: Loc) -> Rc<str> {
+        let id = self.b.plain_id(parts);
+        self.b.add_node(&id, name, loc);
+        let relation = if owner == self.b.file_id {
+            "defines"
+        } else {
+            "contains"
+        };
+        self.edge(owner, &id, rel(relation), Confidence::EXTRACTED, loc);
+        id.into()
+    }
+
+    fn register(&mut self, name: &str, id: &str) {
+        if self.ambiguous.contains(name) {
+            return;
+        }
+        if self.defs.get(name).is_some_and(|d| d != id) {
+            self.ambiguous.insert(name.into());
+            self.defs.remove(name);
+            return;
+        }
+        self.defs.insert(name.into(), id.into());
+    }
+
+    /// The node with no source of a name another file may define.
+    fn stub(&mut self, name: &str) -> String {
+        let id = make_id(&[name]);
+        if self.b.seen.insert(id.clone()) {
+            self.b.res.nodes.push(GraphNode {
+                id: (&id).into(),
+                label: name.into(),
+                file_type: "code".into(),
+                ..GraphNode::default()
+            });
+        }
+        id
+    }
+
+    /// No recursion: expressions nest without limit.
+    fn walk(&mut self, root: Node<'_>, src: &[u8]) -> Vec<Site> {
+        let mut sites = Vec::new();
+        let file: Rc<str> = self.b.file_id.as_str().into();
+        let mut stack = vec![Item {
+            node: root,
+            role: Role::Any { top: false },
+            owner: file.clone(),
+            scope: file,
+        }];
+        while let Some(Item {
+            node,
+            role,
+            owner,
+            scope,
+        }) = stack.pop()
+        {
+            let at = line(node);
+            // The items that come from this node, in source order.
+            let mut next = Vec::new();
+            match (role, node.kind()) {
+                (Role::Let { top }, _) => {
+                    let mut inner = scope.clone();
+                    if top && let Some(name) = child_text(node, "value_name", src) {
+                        inner = self.define(&owner, &[&name], &name, at);
+                        self.register(&name, &inner);
+                    }
+                    for c in children(node) {
+                        next.push(Item::new(c, Role::Any { top: false }, &owner, &inner));
+                    }
+                }
+                (Role::Module, _) => {
+                    if let Some(name) = child_text(node, "module_name", src) {
+                        let id = self.define(&owner, &[&name], &name, at);
+                        self.register(&name, &id);
+                        self.modules.insert(name.into_owned());
+                        push_children(&mut next, node, &id, &scope);
+                    }
+                }
+                (Role::Class, _) => {
+                    if let Some(name) = child_text(node, "class_name", src) {
+                        let id = self.define(&owner, &[&name], &name, at);
+                        self.register(&name, &id);
+                        let name: Rc<str> = name.as_ref().into();
+                        for m in object_body(node).map(children).unwrap_or_default() {
+                            next.push(Item::new(m, Role::Member(name.clone()), &id, &scope));
+                        }
+                    }
+                }
+                (Role::Member(class), "method_definition" | "method_specification") => {
+                    if let Some(name) = child_text(node, "method_name", src) {
+                        let id: Rc<str> = self.b.plain_id(&[&class, &name]).into();
+                        self.b.add_node(&id, &name, at);
+                        self.edge(&owner, &id, Relation::METHOD, Confidence::EXTRACTED, at);
+                        // No `register`: only `obj#m` reaches a method, never a bare `m`.
+                        push_children(&mut next, node, &owner, &id);
+                    }
+                }
+                (
+                    Role::Member(class),
+                    "instance_variable_definition" | "instance_variable_specification",
+                ) => {
+                    if let Some(name) = child_text(node, "instance_variable_name", src) {
+                        let id = self.b.plain_id(&[&class, &name]);
+                        self.b.add_node(&id, &name, at);
+                        self.edge(&owner, &id, rel("contains"), Confidence::EXTRACTED, at);
+                    }
+                }
+                // Upstream walks no other member (`inherit`, `initializer`).
+                (Role::Member(_), _) => {}
+                // D-1011: a `.mli` spells it `open_module_signature`.
+                (_, "open_module" | "open_module_signature") => {
+                    let path =
+                        child(node, "module_path").or_else(|| child(node, "extended_module_path"));
+                    if let Some(name) = path.and_then(|p| last_name(p, src)) {
+                        let to = self.stub(&name);
+                        self.edge(
+                            &owner,
+                            &to,
+                            Relation::IMPORTS_FROM,
+                            Confidence::INFERRED,
+                            at,
+                        );
+                    }
+                }
+                (_, "module_definition") => {
+                    push_bindings(
+                        &mut next,
+                        node,
+                        "module_binding",
+                        || Role::Module,
+                        &owner,
+                        &scope,
+                    );
+                }
+                (_, "module_type_definition") => {
+                    if let Some(name) = child_text(node, "module_type_name", src) {
+                        let id = self.define(&owner, &[&name], &name, at);
+                        self.register(&name, &id);
+                        self.modules.insert(name.into_owned());
+                        push_children(&mut next, node, &id, &scope);
+                    } else {
+                        push_children(&mut next, node, &owner, &scope);
+                    }
+                }
+                (Role::Any { top }, "value_definition") => {
+                    let role = || Role::Let { top };
+                    push_bindings(&mut next, node, "let_binding", role, &owner, &scope);
+                }
+                (_, "value_specification") => {
+                    if let Some(name) = child_text(node, "value_name", src) {
+                        let id = self.define(&owner, &[&name], &name, at);
+                        self.register(&name, &id);
+                    }
+                }
+                (_, "type_definition") => {
+                    for b in children(node) {
+                        if b.kind() == "type_binding" {
+                            self.type_binding(b, &owner, src);
+                        }
+                    }
+                }
+                (_, "class_definition") => {
+                    push_bindings(
+                        &mut next,
+                        node,
+                        "class_binding",
+                        || Role::Class,
+                        &owner,
+                        &scope,
+                    );
+                }
+                (_, kind) => {
+                    if kind == "application_expression"
+                        && let Some(f) = children(node).into_iter().find(|c| c.is_named())
+                        && f.kind() == "value_path"
+                        && let Some(callee) = last_name(f, src)
+                    {
+                        sites.push(Site {
+                            caller: scope.clone(),
+                            callee,
+                            qualifier: root_module(f, src),
+                            path: node_text(f, src).into_owned(),
+                            loc: at,
+                        });
+                    }
+                    push_children(&mut next, node, &owner, &scope);
+                }
+            }
+            stack.extend(next.into_iter().rev());
+        }
+        sites
+    }
+
+    fn type_binding(&mut self, binding: Node<'_>, owner: &str, src: &[u8]) {
+        let Some(name) = child_text(binding, "type_constructor", src) else {
+            return;
+        };
+        let id = self.define(owner, &[&name], &name, line(binding));
+        self.register(&name, &id);
+        for variants in children(binding) {
+            if variants.kind() != "variant_declaration" {
+                continue;
+            }
+            for c in children(variants) {
+                if c.kind() == "constructor_declaration"
+                    && let Some(case) = child_text(c, "constructor_name", src)
+                {
+                    let cid = self.b.plain_id(&[&name, &case]);
+                    self.b.add_node(&cid, &case, line(c));
+                    self.edge(&id, &cid, rel("contains"), Confidence::EXTRACTED, line(c));
+                }
+            }
+        }
+    }
+
+    /// The call edges, last, so a call may name a later definition.
+    fn calls(&mut self, sites: Vec<Site>) {
+        for s in sites {
+            let local = self.defs.get(&s.callee).cloned();
+            // `M.f` with `M` no module of this file is another library's: not the local `f`.
+            let outside = (s.qualifier.as_ref()).is_some_and(|q| !self.modules.contains(q));
+            let (to, confidence) = match local {
+                Some(id) if !outside => (id, Confidence::EXTRACTED),
+                Some(_) => (self.stub(&s.path), Confidence::INFERRED),
+                None => (self.stub(&s.callee), Confidence::INFERRED),
+            };
+            self.edge(&s.caller, &to, Relation::CALLS, confidence, s.loc);
+        }
+    }
+}
+
+/// `None` when the parse budget stops the parse (see `builder`).
+pub(crate) fn extract_ocaml(rel_path: &str, src: &[u8], interface: bool) -> Option<Result> {
+    let language = if interface {
+        arborist_grammars::ocaml_interface::language()
+    } else {
+        arborist_grammars::ocaml::language()
+    };
+    parse_root(src, language, |root| {
+        let mut o = Ocaml {
+            b: Builder::new(rel_path),
+            defs: HashMap::new(),
+            ambiguous: HashSet::new(),
+            modules: HashSet::new(),
+        };
+        let sites = o.walk(root, src);
+        o.calls(sites);
+        o.b.res
+    })
+}
+
+/// Each stub of an OCaml file binds to the one OCaml definition of the corpus with its name.
+pub(crate) fn bind_stubs(
+    results: &[Cow<'_, Result>],
+    nodes: &mut [Vec<GraphNode>],
+    edges: &mut [Vec<Edge>],
+) {
+    let is_ocaml = |f: &str| matches!(to_lower(langfamily::lang_ext(f)).as_str(), ".ml" | ".mli");
+    let stubs: Vec<(&str, &GraphNode)> = results
+        .iter()
+        .filter(|r| is_ocaml(&r.file))
+        .flat_map(|r| r.nodes.iter().map(|n| (r.file.as_str(), n)))
+        .filter(|(_, n)| n.source_file.is_empty())
+        .collect();
+    if stubs.is_empty() {
+        return;
+    }
+    // Upstream `_node_label_key`.
+    let key = |label: &str| -> String {
+        label
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let mut defined: HashSet<&str> = HashSet::new();
+    let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
+    for n in nodes.iter().flatten().filter(|n| !n.source_file.is_empty()) {
+        defined.insert(n.id.as_str());
+        // A dot is a file node's label.
+        if is_ocaml(&n.source_file) && !n.label.contains('.') {
+            by_name.entry(key(&n.label)).or_default().push(&n.id);
+        }
+    }
+    let remap: HashMap<(&str, &str), String> = stubs
+        .into_iter()
+        .filter(|(_, n)| !defined.contains(n.id.as_str()))
+        .filter_map(|(from, n)| match by_name.get(&key(&n.label))?.as_slice() {
+            [to] => Some(((from, n.id.as_str()), to.to_string())),
+            _ => None,
+        })
+        .collect();
+    if remap.is_empty() {
+        return;
+    }
+    for e in edges.iter_mut().flatten() {
+        let from = e.source_file;
+        if let Some(to) = remap.get(&(from.as_str(), e.target.as_str())) {
+            e.target = to.into();
+        }
+    }
+    let bound: HashSet<&str> = remap.keys().map(|&(_, id)| id).collect();
+    let used: HashSet<&str> = edges
+        .iter()
+        .flatten()
+        .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+        .collect();
+    for part in nodes {
+        part.retain(|n| {
+            !(n.source_file.is_empty()
+                && bound.contains(n.id.as_str())
+                && !used.contains(n.id.as_str()))
+        });
+    }
+}
