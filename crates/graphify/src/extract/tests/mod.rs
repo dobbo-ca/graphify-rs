@@ -18,6 +18,7 @@ mod csharp_fields;
 mod dart;
 mod degenerate;
 mod dispatch;
+mod dm;
 mod elixir;
 mod enum_members;
 mod erlang;

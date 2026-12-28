@@ -829,6 +829,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".sol" => super::solidity::extract_solidity(rel, src),
         ".vb" => super::vbnet::extract_vbnet(rel, src),
         ".lisp" | ".cl" | ".lsp" | ".asd" => super::commonlisp::extract_commonlisp(rel, src),
+        ".dm" | ".dme" => super::dm::extract_dm(rel, src),
+        ".dmi" => Some(super::dm::extract_dmi(rel, raw)),
+        ".dmm" => super::dm::extract_dmm(rel, src).or_else(|| Some(Result::default())),
+        ".dmf" => Some(super::dm::extract_dmf(rel, src)),
         ".swift" => super::swift::extract_swift(rel, src),
         // The file's own bytes, decoded as upstream decodes them (the cp1252 fallback).
         ".dart" => Some(super::dart::extract_dart(rel, raw)),

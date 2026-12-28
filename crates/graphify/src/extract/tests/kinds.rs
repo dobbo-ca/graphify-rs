@@ -33,6 +33,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("objc", include_str!("../objc.rs")),
     ("ocaml", include_str!("../ocaml.rs")),
     ("dispatch", include_str!("../dispatch.rs")),
+    ("dm", include_str!("../dm.rs")),
     ("erlang", include_str!("../erlang.rs")),
     ("vbnet", include_str!("../vbnet.rs")),
     ("extract", include_str!("../extract.rs")),

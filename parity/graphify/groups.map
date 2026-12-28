@@ -112,3 +112,8 @@
 .cl commonlisp
 .lsp commonlisp
 .asd commonlisp
+.dm dm
+.dme dm
+.dmi dm
+.dmm dm
+.dmf dm

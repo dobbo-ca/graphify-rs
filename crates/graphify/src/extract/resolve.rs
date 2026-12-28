@@ -3599,6 +3599,8 @@ fn import_edges<'r>(
                     let known = cs.is_some();
                     let dep = cs.clone().unwrap_or(dep);
                     if bound.contains(&dep)
+                        // The id of a missing `#include` can be the id of another file.
+                        || is_dm(&im.file) && file_ids.contains(&dep)
                         || !up_seen.insert((im.file_id.clone(), dep.clone(), relation))
                     {
                         continue;
@@ -3724,6 +3726,13 @@ fn js_pkg_root(spec: &str) -> String {
     }
 }
 
+/// Whether `file` is DreamMaker source.
+fn is_dm(file: &str) -> bool {
+    [".dm", ".dme"]
+        .iter()
+        .any(|e| equal_fold(lang_ext(file), e))
+}
+
 /// D-181: the (node id, relation) pairs upstream 0.9.126 makes for an import that names no corpus
 /// file. The id is `make_id` of the module name its language's `_import_*` reads; the node is a
 /// leaf stub labelled by its id (`build.py:353-377`). `None`: the language keeps the rule it had.
@@ -3797,7 +3806,9 @@ fn upstream_imports(
         // D-204: `_import_swift` (`extract.py:1920`): the module, whose node the extractor made.
         ".cs" | ".lua" | ".luau" | ".toc" | ".swift" => one(Relation::IMPORTS, &im.spec),
         // #932: a file that imports itself.
-        ".zig" if path::join(&[&path::dir(&im.file), &im.spec]) == im.file => Vec::new(),
+        ".zig" | ".dm" | ".dme" if path::join(&[&path::dir(&im.file), &im.spec]) == im.file => {
+            Vec::new()
+        }
         // `zig.py:62-82`: the file name of the path, up to its first dot.
         ".zig" => one(
             Relation::IMPORTS_FROM,
@@ -3810,6 +3821,7 @@ fn upstream_imports(
                 .unwrap_or_default(),
         ),
         ".py" => py_external(im, corpus),
+        ".dm" | ".dme" => one(Relation::IMPORTS, &im.spec),
         ".ps1" | ".psm1" | ".psd1" => one(Relation::IMPORTS_FROM, &im.spec),
         // A `source()` of no corpus file: upstream's edge dangles and its build drops it.
         ".r" => Vec::new(),
@@ -8708,6 +8720,15 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if component_alias && text(id_file, &tgt).ends_with(".js.liquid") {
                     conf = Confidence::EXTRACTED;
                 }
+                // An `#include` of the file of the proc is import evidence, as upstream has it,
+                // unless it picked the proc among namesakes.
+                if is_dm(&r.file)
+                    && !tgt.is_empty()
+                    && ids(self.global, &c.callee).len() == 1
+                    && imported.has(&r.file, text(id_file, &tgt))
+                {
+                    conf = Confidence::EXTRACTED;
+                }
                 // D-224: a bare JS/TS call to a builtin global (`parseInt()`) names the builtin,
                 // not another file's definition of that name, unless an import binds it.
                 if c.recv.is_empty()
@@ -12145,6 +12166,13 @@ pub(crate) fn import_targets(
         }
         // #932: `@import("x.zig")` is the file beside this one; `@import("std")` is a module.
         ".zig" => {
+            let file = path::join(&[&path::dir(from), &im.spec]);
+            if corpus.contains(&file) {
+                add(&mut out, file);
+            }
+        }
+        // An `#include` is a path from the directory of the file.
+        _ if is_dm(from) => {
             let file = path::join(&[&path::dir(from), &im.spec]);
             if corpus.contains(&file) {
                 add(&mut out, file);
