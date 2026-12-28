@@ -253,6 +253,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".f95",
     ".f03",
     ".f08",
+    ".sol",
     ".md",
     ".mdx",
     ".qmd",

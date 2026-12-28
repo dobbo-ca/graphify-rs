@@ -238,6 +238,7 @@ impl Result {
             (r#","RazorInjects":"#, &self.razor_injects),
             (r#","JlBase":"#, &self.jl_base),
             (r#","ExRefs":"#, &self.ex_refs),
+            (r#","SolRefs":"#, &self.sol_refs),
             (r#","PathRefs":"#, &self.path_refs),
             (r#","JsonRefs":"#, &self.json_refs),
         ] {

@@ -565,6 +565,13 @@ fn rename(r: &mut Result, old: &str, new: &str) {
             *t = parts.join("\t");
         }
     }
+    // Solidity facts hold an id as a whole tab field.
+    for t in &mut r.sol_refs {
+        if t.split('\t').any(|f| f == old) {
+            let field = |f| if f == old { new } else { f };
+            *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");
+        }
+    }
     r.no_recursion
         .iter_mut()
         .for_each(|s| match s.strip_prefix(old) {
