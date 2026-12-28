@@ -1271,6 +1271,30 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         }
     }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
+    // Markdown reads nothing the import edges write: beside them.
+    let (md_edges, (imp_nodes, imp_edges)) = std::thread::scope(|s| {
+        let md = spawn(s, || {
+            resolve_markdown(
+                results,
+                files,
+                &corpus,
+                &quals,
+                [&global, &inner],
+                &value,
+                &owner,
+            )
+        });
+        let i = import_edges(
+            results,
+            &targets,
+            &jvm_hit,
+            &rs_root_names,
+            &corpus,
+            &cs_decls,
+        );
+        (joined(md), i)
+    });
+    drop(targets);
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
     let mut in_body: HashSet<Key2> = HashSet::default();
@@ -2554,19 +2578,6 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         php_traits.entry(from).or_default().push(used);
     }
 
-    let markdown = |quals: &HashMap<Text, QualSet>| {
-        resolve_markdown(
-            results,
-            files,
-            &corpus,
-            quals,
-            [&global, &inner],
-            &value,
-            &owner,
-        )
-    };
-    // It reads `quals` as they are before the trait methods, so it runs now if there are some.
-    let md_early = (!php_traits.is_empty()).then(|| markdown(&quals));
     // D-144: `Child::m()` cites the using type by its label, so a trait method answers to it too.
     // A tie (several ids for one name) gets no label: it binds nothing, as in upstream.
     let labels: HashMap<&str, &str> = results
@@ -2918,26 +2929,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         rs_crates: &rs_crates,
         jm: &jm_lock,
     };
-    // Markdown and the import edges read nothing that the calls write: beside them.
-    let (call_edges, md_edges, (imp_nodes, imp_edges)) = std::thread::scope(|s| {
-        let md = match md_early {
-            Some(edges) => Ok(edges),
-            None => Err(spawn(s, || markdown(&quals))),
-        };
-        let imports = spawn(s, || {
-            import_edges(
-                results,
-                &targets,
-                &jvm_hit,
-                &rs_root_names,
-                &corpus,
-                &cs_decls,
-            )
-        });
-        let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
-        (call_edges, md.unwrap_or_else(joined), joined(imports))
-    });
-    drop(targets);
+    let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
     drop(binder);
     // Only the calls needed these, and the copies of the nodes and edges come next (#764).
     drop((quals, typed_methods, global, global_c, local_c));
