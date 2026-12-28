@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -220,16 +220,37 @@ gostd::json_fields!(decode StoredHyper, "export.storedHyper", {
     graph => "graph",
 });
 
+/// The bytes of graph.json that [`read_hyperedges`] looks at before it reads the whole file.
+const HYPEREDGES_TAIL: u64 = 64 << 10;
+
+/// The last `n` bytes of the file at `path`, all of it if it is shorter.
+fn tail(path: &Path, n: u64) -> io::Result<Vec<u8>> {
+    let mut f = fs::File::open(path)?;
+    let at = f.metadata()?.len().saturating_sub(n);
+    f.seek(SeekFrom::Start(at))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// Upstream `build._load_existing_graph`: the hyperedges of the graph.json at `path`, at the top
 /// level or under `graph`. None for a file that is absent or does not parse.
 pub fn read_hyperedges(path: &Path) -> Vec<Value> {
+    // An empty set, the usual case, needs no parse. The top-level key is near the end.
+    let empty = |data: &[u8]| {
+        [br#""hyperedges":[]"#.as_slice(), br#""hyperedges": []"#]
+            .iter()
+            .any(|w| data.windows(w.len()).rev().any(|x| x == *w))
+    };
+    // A match in the tail is one in the file, which then is not read in full (#764).
+    if tail(path, HYPEREDGES_TAIL).is_ok_and(|t| empty(&t)) {
+        return Vec::new();
+    }
     let Ok(data) = fs::read(path) else {
         return Vec::new();
     };
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    // An empty set, the usual case, needs no parse. The top-level key is near the end.
-    let empty = |w: &[u8]| data.windows(w.len()).rev().any(|x| x == w);
-    if empty(br#""hyperedges":[]"#) || empty(br#""hyperedges": []"#) {
+    if empty(data) {
         return Vec::new();
     }
     let Ok(stored) = unmarshal::<StoredHyper>(data) else {
