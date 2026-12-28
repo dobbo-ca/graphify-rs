@@ -26,49 +26,49 @@ use crate::model::{Edge, Loc, Node, Relation};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
 /// parameter) and the lines it is visible in.
-struct Local {
-    ty: String,
+struct Local<'a> {
+    ty: Cow<'a, str>,
     decl: u32,
     from: u32,
     to: u32,
 }
 
 #[derive(Default)]
-pub(crate) struct CppTypes {
+pub(crate) struct CppTypes<'a> {
     /// (class, field) to a type; "" once two types were declared. A smart pointer is `~T`.
-    fields: HashMap<(String, String), String>,
-    /// (function id, name) to its parameters and locals.
-    locals: HashMap<(String, String), Vec<Local>>,
+    fields: HashMap<(&'a str, &'a str), Cow<'a, str>>,
+    /// (function id, name) to its parameter or local; `None` when there are two or more.
+    locals: HashMap<(&'a str, &'a str), Option<Local<'a>>>,
     /// D-171: alias (`using A = T;`, `typedef T A;`) to its target type; "" once two targets
     /// were declared or the target is not one type.
-    alias: HashMap<String, String>,
+    alias: HashMap<&'a str, Cow<'a, str>>,
     /// Class name to the names of its base classes.
-    bases: HashMap<String, Vec<String>>,
+    bases: HashMap<&'a str, Vec<Cow<'a, str>>>,
     /// The names of all fields, of any class, and of all namespace-scope variables.
-    field_names: HashSet<String>,
-    globals: HashSet<String>,
+    field_names: HashSet<&'a str>,
+    globals: HashSet<&'a str>,
     /// Function id to the class of the method.
-    class_of: HashMap<String, String>,
+    class_of: HashMap<&'a str, &'a str>,
     /// Class name to where it is defined.
-    classes: HashMap<String, HashSet<String>>,
+    classes: HashMap<&'a str, HashSet<&'a str>>,
     /// #932: a class template to its specializations (`Box<int>`), and to the partial ones with
     /// their parameters as `\x01`.
-    specs: HashMap<String, HashSet<String>>,
-    partial: HashMap<String, HashSet<String>>,
+    specs: HashMap<&'a str, HashSet<&'a str>>,
+    partial: HashMap<&'a str, HashSet<&'a str>>,
     /// (function id, line, receiver) of the calls made with `.`.
-    dots: HashSet<(String, u32, String)>,
+    dots: HashSet<(&'a str, u32, &'a str)>,
     /// The calls made with `::` (`util::helper()`), as `dots`.
-    scoped: HashSet<(String, u32, String)>,
+    scoped: HashSet<(&'a str, u32, &'a str)>,
     /// Calls in a local class's member function: `(caller, line, receiver)`, never typed.
-    untyped: HashSet<(String, u32, String)>,
+    untyped: HashSet<(&'a str, u32, &'a str)>,
     /// Function id to the full path of the namespace it lies in (`proj::detail`; an anonymous
     /// namespace is `@anon:file`): its blocks, then the qualifier of an out-of-line definition.
-    paths: HashMap<String, String>,
+    paths: HashMap<&'a str, Cow<'a, str>>,
     /// The full paths of the namespaces declared in the corpus, each prefix included, to the files
     /// that declare them.
     declared: HashMap<String, Files>,
     /// The full paths of the inline namespaces.
-    inline: HashSet<String>,
+    inline: HashSet<Cow<'a, str>>,
     /// `name` to the files that declare a namespace with it among its path.
     ns_decl: HashMap<String, Files>,
     /// Names known to be namespaces: declared, named by a `using` or an alias.
@@ -76,36 +76,36 @@ pub(crate) struct CppTypes {
     /// A file to the `(scope, name as written, kind)` of each `using` in it: scope "" is the file
     /// level, a path is the block of that namespace, `f:id` the body of a function; kind `d` is
     /// `using namespace N;`, `f` is `using N::f;`.
-    usings: HashMap<String, Vec<(String, String, String)>>,
+    usings: HashMap<&'a str, Vec<(Cow<'a, str>, &'a str, &'a str)>>,
     /// Alias to the target as written, of `namespace alias = a::b;`.
-    aliases: HashMap<String, String>,
+    aliases: HashMap<&'a str, &'a str>,
     /// `name` to the paths of the functions declared `static` at namespace scope, each with the
     /// files that declare it.
-    statics: HashMap<String, HashMap<String, Files>>,
+    statics: HashMap<&'a str, HashMap<Cow<'a, str>, Files>>,
     closure: Closure,
     /// `closure` with the includes from the root of the corpus, for `ns_callee`.
     root_closure: Closure,
     /// The files with an include of any form.
-    includes: HashSet<String>,
+    includes: HashSet<&'a str>,
     /// The functions of a namespace by its path, without the anonymous ones in it, and their name.
     ns_fns: HashMap<(String, String), Vec<NsFn>>,
     /// `(class, member)` for each member node a class has: inline, declared or out of line.
-    members: HashSet<(String, String)>,
+    members: HashSet<(&'a str, &'a str)>,
     /// Out-of-line definitions that fold into their in-class declaration, as `(definition id,
     /// declaration id, definition file)`: see `prove_folds`.
-    folds: Vec<(String, String, String)>,
+    folds: Vec<(&'a str, &'a str, &'a str)>,
     /// D-150: the forward declaration id to the definition id of each class forward declaration the
     /// definition's file reaches through unconditional quoted includes: see `prove_forwards`.
-    forwards: HashMap<String, String>,
+    forwards: HashMap<&'a str, &'a str>,
     /// #493: each nested class's owner path (`Left::Builder`) to its node ids.
-    nested: HashMap<String, Vec<String>>,
+    nested: HashMap<String, Vec<&'a str>>,
     /// #493: `(class id, method name)` to the method nodes of a nested class.
-    nested_methods: HashMap<(String, String), Vec<String>>,
+    nested_methods: HashMap<(&'a str, &'a str), Vec<&'a str>>,
     /// D-254: a typedef name to the `(file, tag)` of each typedef of it, the tag "" when it is
     /// not a name for a tagged struct, union or enum.
-    c_typedefs: HashMap<String, Vec<(String, String)>>,
+    c_typedefs: HashMap<&'a str, Vec<(&'a str, &'a str)>>,
     /// D-254: `(file, tag)` of each body only an ERROR of the parse shows.
-    broken_bodies: HashSet<(String, String)>,
+    broken_bodies: HashSet<(&'a str, &'a str)>,
 }
 
 /// D-254: what the C and C++ files include when an angle include and a path from the root count
@@ -250,8 +250,11 @@ fn has_macro_type(sig: &str) -> bool {
 }
 
 /// An anonymous namespace (`@anon`) in a path is that of `file`.
-fn anon(path: &str, file: &str) -> String {
-    path.replace("@anon", &format!("@anon:{file}"))
+fn anon<'a>(path: &'a str, file: &str) -> Cow<'a, str> {
+    if !path.contains("@anon") {
+        return path.into();
+    }
+    path.replace("@anon", &format!("@anon:{file}")).into()
 }
 
 /// A function of a namespace.
@@ -399,7 +402,11 @@ fn include_closure(
 /// into the one definition of that path and name when the definition's file includes the
 /// forward's file (quoted includes, none under a preprocessor conditional). No node folds when
 /// the definition is not alone in the corpus: the declaration then stays a node of its own.
-fn prove_forwards(closure: &Closure, fwds: &[Fact], heads: &[Fact]) -> HashMap<String, String> {
+fn prove_forwards<'a>(
+    closure: &Closure,
+    fwds: &[Fact<'a>],
+    heads: &[Fact<'a>],
+) -> HashMap<&'a str, &'a str> {
     // A class id ignores the namespace: an id seen under two paths is not one class.
     let mut paths: HashMap<&str, &str> = HashMap::default();
     let mut mixed: HashSet<&str> = HashSet::default();
@@ -421,7 +428,7 @@ fn prove_forwards(closure: &Closure, fwds: &[Fact], heads: &[Fact]) -> HashMap<S
             continue;
         }
         if dfile != file && (closure.has(dfile, file) || closure.has(file, dfile)) {
-            out.insert(id.to_string(), did.to_string());
+            out.insert(id, did);
         }
     }
     out
@@ -432,8 +439,8 @@ fn line_of(loc: Loc) -> u32 {
     loc.0 & ((1 << 29) - 1)
 }
 
-impl CppTypes {
-    pub(crate) fn new(results: &[Cow<'_, Result>]) -> CppTypes {
+impl<'a> CppTypes<'a> {
+    pub(crate) fn new(results: &'a [Cow<'_, Result>]) -> CppTypes<'a> {
         let mut x = CppTypes::default();
         let (mut decls, mut defs): (Vec<Fact>, Vec<MemberDef>) = (Vec::new(), Vec::new());
         // D-260: `(file, full path)` of each class definition (`K`).
@@ -445,32 +452,34 @@ impl CppTypes {
         x.closure = include_closure(results, &HashSet::default(), false);
         for e in results.iter().flat_map(|r| &r.cpp_types) {
             if let Some((class, at)) = e.strip_prefix("C\t").and_then(|c| c.split_once('\t')) {
-                let at_of = x.classes.entry(class.to_string()).or_default();
-                at_of.insert(at.to_string());
+                x.classes.entry(class).or_default().insert(at);
                 if class.contains('<') {
-                    let of = x.specs.entry(cpp_base_name(class).to_string());
-                    of.or_default().insert(class.to_string());
+                    let of = x.specs.entry(cpp_base_name(class));
+                    of.or_default().insert(class);
                 }
             } else if let Some(glob) = e.strip_prefix("E\t") {
-                let of = x.partial.entry(cpp_base_name(glob).to_string());
-                of.or_default().insert(glob.to_string());
+                let of = x.partial.entry(cpp_base_name(glob));
+                of.or_default().insert(glob);
             }
         }
-        for (file, e) in results
-            .iter()
-            .flat_map(|r| r.cpp_types.iter().map(move |e| (&r.file, e)))
-        {
-            let p: Vec<&str> = e.split('\t').collect();
+        let mut p: Vec<&str> = Vec::new();
+        // `n` is the file's number in `closure`.
+        for (file, n, e) in results.iter().flat_map(|r| {
+            let (file, n) = (r.file.as_str(), x.closure.number[r.file.as_str()]);
+            r.cpp_types.iter().map(move |e| (file, n, e))
+        }) {
+            p.clear();
+            p.extend(e.split('\t'));
             match p[..] {
                 ["F", class, name, typ] => {
                     let typ = x.spec(typ);
-                    let k = (class.to_string(), name.to_string());
+                    let k = (class, name);
                     let t = match x.fields.get(&k) {
-                        Some(old) if *old != typ => "",
-                        _ => &typ,
+                        Some(old) if *old != typ => "".into(),
+                        _ => typ,
                     };
-                    x.field_names.insert(name.to_string());
-                    x.fields.insert(k, t.to_string());
+                    x.field_names.insert(name);
+                    x.fields.insert(k, t);
                 }
                 ["V", id, name, ty, decl, from, to] => {
                     let (Ok(decl), Ok(from), Ok(to)) = (decl.parse(), from.parse(), to.parse())
@@ -479,53 +488,50 @@ impl CppTypes {
                     };
                     let ty = x.spec(ty);
                     x.locals
-                        .entry((id.to_string(), name.to_string()))
-                        .or_default()
-                        .push(Local { ty, decl, from, to });
+                        .entry((id, name))
+                        .and_modify(|l| *l = None)
+                        .or_insert(Some(Local { ty, decl, from, to }));
                 }
                 ["N", name, target] => {
                     let target = x.spec(target);
                     let t = match x.alias.get(name) {
-                        Some(old) if *old != target => "",
-                        _ => &target,
+                        Some(old) if *old != target => "".into(),
+                        _ => target,
                     };
-                    x.alias.insert(name.to_string(), t.to_string());
+                    x.alias.insert(name, t);
                 }
                 ["K", name, tag] => {
-                    x.c_typedefs
-                        .entry(name.to_string())
-                        .or_default()
-                        .push((file.to_string(), tag.to_string()));
+                    x.c_typedefs.entry(name).or_default().push((file, tag));
                 }
                 ["J", tag] => {
-                    x.broken_bodies.insert((file.to_string(), tag.to_string()));
+                    x.broken_bodies.insert((file, tag));
                 }
                 ["B", class, base] => {
                     let base = x.spec(base);
-                    x.bases.entry(class.to_string()).or_default().push(base);
+                    x.bases.entry(class).or_default().push(base);
                 }
                 ["G", name] => {
-                    x.globals.insert(name.to_string());
+                    x.globals.insert(name);
                 }
                 ["M", id, class] => {
                     let c = match x.class_of.get(id) {
-                        Some(old) if old != class => "",
+                        Some(&old) if old != class => "",
                         _ => class,
                     };
-                    x.class_of.insert(id.to_string(), c.to_string());
+                    x.class_of.insert(id, c);
                 }
                 ["D", id, line, recv] => {
                     if let Ok(line) = line.parse() {
-                        x.dots.insert((id.to_string(), line, recv.to_string()));
+                        x.dots.insert((id, line, recv));
                     }
                 }
                 ["Q", id, line, recv] => {
                     if let Ok(line) = line.parse() {
-                        x.scoped.insert((id.to_string(), line, recv.to_string()));
+                        x.scoped.insert((id, line, recv));
                     }
                 }
                 ["P", id, path] => {
-                    x.paths.insert(id.to_string(), anon(path, file));
+                    x.paths.insert(id, anon(path, file));
                 }
                 ["S", path] => {
                     let full = anon(path, file);
@@ -535,22 +541,14 @@ impl CppTypes {
                             pre.push_str("::");
                         }
                         pre.push_str(part);
-                        let n = x.closure.number[file];
                         x.declared.entry(pre.clone()).or_default().insert(n);
                         x.namespaces.insert(part.to_string());
-                        x.ns_decl
-                            .entry(part.to_string())
-                            .or_default()
-                            .insert(x.closure.number[file]);
+                        x.ns_decl.entry(part.to_string()).or_default().insert(n);
                     }
                 }
                 ["T", path, name] => {
-                    x.statics
-                        .entry(name.to_string())
-                        .or_default()
-                        .entry(anon(path, file))
-                        .or_default()
-                        .insert(x.closure.number[file]);
+                    let of = x.statics.entry(name).or_default();
+                    of.entry(anon(path, file)).or_default().insert(n);
                 }
                 ["I", path] => {
                     x.inline.insert(anon(path, file));
@@ -560,25 +558,17 @@ impl CppTypes {
                         x.namespaces.insert(seg.to_string());
                     }
                     let scope = if scope.starts_with("f:") {
-                        scope.to_string()
+                        scope.into()
                     } else {
                         anon(scope, file)
                     };
-                    x.usings.entry(file.to_string()).or_default().push((
-                        scope,
-                        name.to_string(),
-                        kind.to_string(),
-                    ));
+                    x.usings.entry(file).or_default().push((scope, name, kind));
                 }
                 ["A", alias, target] => {
                     x.namespaces.insert(alias.to_string());
-                    x.aliases
-                        .entry(alias.to_string())
-                        .or_insert_with(|| target.to_string());
+                    x.aliases.entry(alias).or_insert(target);
                 }
-                ["Y", "d", id, class, name, sig] => {
-                    decls.push((file.as_str(), id, class, name, sig))
-                }
+                ["Y", "d", id, class, name, sig] => decls.push((file, id, class, name, sig)),
                 ["Y", "f", id, ns, qual, name, sig] => defs.push(MemberDef {
                     file,
                     id,
@@ -588,14 +578,14 @@ impl CppTypes {
                     sig,
                 }),
                 ["K", path] => bodies.push((file, path)),
-                ["W", path, name, id] => fwds.push((file.as_str(), id, path, name, "")),
-                ["H", path, name, id] => heads.push((file.as_str(), id, path, name, "")),
+                ["W", path, name, id] => fwds.push((file, id, path, name, "")),
+                ["H", path, name, id] => heads.push((file, id, path, name, "")),
                 ["Z", spec] => {
-                    cond.insert((file.as_str(), spec));
+                    cond.insert((file, spec));
                 }
                 ["X", id, line, recv] => {
                     if let Ok(line) = line.parse() {
-                        x.untyped.insert((id.to_string(), line, recv.to_string()));
+                        x.untyped.insert((id, line, recv));
                     }
                 }
                 _ => {}
@@ -603,8 +593,8 @@ impl CppTypes {
         }
         // #932: a member written `Box<int>::f` is of the primary when no `Box<int>` is defined.
         for c in x.class_of.values_mut() {
-            if c.contains('<') && !x.classes.contains_key(c) {
-                c.truncate(cpp_base_name(c).len());
+            if c.contains('<') && !x.classes.contains_key(*c) {
+                *c = cpp_base_name(c);
             }
         }
         for d in &mut defs {
@@ -614,15 +604,15 @@ impl CppTypes {
         }
         if !x.class_of.is_empty() {
             for n in results.iter().flat_map(|r| &r.nodes) {
-                if let Some(c) = x.class_of.get(n.id.as_str())
+                if let Some(&c) = x.class_of.get(n.id.as_str())
                     && let Some(m) = n
                         .label
-                        .strip_prefix(c.as_str())
+                        .strip_prefix(c)
                         .and_then(|l| l.strip_prefix('.'))
                         .and_then(|l| l.strip_suffix("()"))
                     && !c.is_empty()
                 {
-                    x.members.insert((c.clone(), m.to_string()));
+                    x.members.insert((c, m));
                 }
             }
         }
@@ -633,7 +623,7 @@ impl CppTypes {
         }
         if !x.scoped.is_empty() {
             let has = results.iter().filter(|r| !r.imps.is_empty());
-            x.includes = has.map(|r| r.file.clone()).collect();
+            x.includes = has.map(|r| r.file.as_str()).collect();
         }
         if !fwds.is_empty() {
             x.forwards = prove_forwards(&include_closure(results, &cond, false), &fwds, &heads);
@@ -642,7 +632,7 @@ impl CppTypes {
     }
 
     /// #493: the owner paths of the nested classes (a class a class contains) and their methods.
-    fn nested_types(&mut self, results: &[Cow<'_, Result>]) {
+    fn nested_types(&mut self, results: &'a [Cow<'_, Result>]) {
         let mut parent: HashMap<&str, &str> = HashMap::default();
         let mut label: HashMap<&str, &str> = HashMap::default();
         let mut methods: Vec<(&str, &str)> = Vec::new();
@@ -673,9 +663,9 @@ impl CppTypes {
                 continue;
             };
             self.nested_methods
-                .entry((class.to_string(), name.to_string()))
+                .entry((class, name))
                 .or_default()
-                .push(m.to_string());
+                .push(m);
             let mut path = vec![lab];
             let mut cur = class;
             while let Some(p) = parent.get(cur).filter(|_| path.len() < 64) {
@@ -684,15 +674,15 @@ impl CppTypes {
             }
             path.reverse();
             let ids = self.nested.entry(path.join("::")).or_default();
-            if !ids.iter().any(|i| i == class) {
-                ids.push(class.to_string());
+            if !ids.contains(&class) {
+                ids.push(class);
             }
         }
     }
 
     /// #493: the one method `name` of the nested class a qualified receiver type names
     /// (`Left::Builder`, or `ns::Left::Builder` with a namespace no node stands for).
-    pub(crate) fn nested_method(&self, ty: &str, name: &str) -> Option<&str> {
+    pub(crate) fn nested_method<'s>(&'s self, ty: &str, name: &'s str) -> Option<&'s str> {
         // `ty` and what follows each `::` of it.
         let tails = std::iter::once(ty).chain(ty.match_indices("::").map(|(i, _)| &ty[i + 2..]));
         let mut classes = tails.filter_map(|p| self.nested.get(p)).flatten();
@@ -700,10 +690,7 @@ impl CppTypes {
         if classes.next().is_some() {
             return None;
         }
-        match &self
-            .nested_methods
-            .get(&(class.clone(), name.to_string()))?[..]
-        {
+        match &self.nested_methods.get(&(*class, name))?[..] {
             [one] => Some(one),
             _ => None,
         }
@@ -712,9 +699,9 @@ impl CppTypes {
     /// #932: the type `ty` with its template arguments when they name a specialization of the corpus,
     /// else without them. "" when that is not certain: two spellings of an argument that can be two
     /// types, or a partial specialization that can take the arguments.
-    pub(crate) fn spec(&self, ty: &str) -> String {
+    pub(crate) fn spec<'t>(&self, ty: &'t str) -> Cow<'t, str> {
         if !ty.ends_with('>') {
-            return ty.to_string();
+            return ty.into();
         }
         let (smart, rest) = match ty.strip_prefix('~') {
             Some(rest) => ("~", rest),
@@ -723,13 +710,13 @@ impl CppTypes {
         let (qual, name) = cpp_split_qual(rest);
         let name = cpp_fold_spaces(name);
         let base = cpp_base_name(&name);
-        if self.classes.contains_key(&name) {
-            return format!("{smart}{qual}{name}");
+        if self.classes.contains_key(&*name) {
+            return format!("{smart}{qual}{name}").into();
         }
         // `Box<K>` and `Box<n::K>` are one type when the corpus has one `K`.
         let last = |w: &str| w.rsplit("::").next().unwrap_or(w).to_string();
         let bare = |t: &str| cpp_words(t).map(last).collect::<Vec<_>>();
-        let near: Vec<&String> = (self.specs.get(base).into_iter().flatten())
+        let near: Vec<&str> = (self.specs.get(base).into_iter().flatten().copied())
             .filter(|s| bare(s) == bare(&name))
             .collect();
         if let [one] = near[..]
@@ -737,12 +724,12 @@ impl CppTypes {
                 let tail = |a: &str, b: &str| a.strip_suffix(b).is_some_and(|q| q.ends_with("::"));
                 a == b
                     || (tail(a, b) || tail(b, a))
-                        && self.classes.get(&last(a)).is_none_or(|d| d.len() < 2)
+                        && self.classes.get(&*last(a)).is_none_or(|d| d.len() < 2)
             })
         {
-            return format!("{smart}{qual}{one}");
+            return format!("{smart}{qual}{one}").into();
         }
-        let takes = |glob: &String| {
+        let takes = |glob: &&str| {
             let mut parts = glob.split('\x01');
             let mut rest = name.strip_prefix(parts.next().unwrap_or_default());
             let end = parts.next_back().unwrap_or_default();
@@ -752,9 +739,9 @@ impl CppTypes {
             rest.is_some_and(|r| r.ends_with(end))
         };
         if !near.is_empty() || self.partial.get(base).is_some_and(|p| p.iter().any(takes)) {
-            return String::new();
+            return "".into();
         }
-        format!("{smart}{qual}{base}")
+        format!("{smart}{qual}{base}").into()
     }
 
     /// The specialization of the corpus, defined once, that a base written `base` names.
@@ -766,7 +753,7 @@ impl CppTypes {
     }
 
     /// #493: a qualified type is its last segment, unless two classes share that name.
-    fn unqualified<'a>(&self, t: &'a str) -> &'a str {
+    fn unqualified<'t>(&self, t: &'t str) -> &'t str {
         match Some(cpp_split_qual(t)).filter(|(q, _)| !q.is_empty()) {
             Some((_, last)) if !self.classes.get(last).is_some_and(|d| d.len() > 1) => last,
             _ => t,
@@ -799,11 +786,11 @@ impl CppTypes {
     /// is defined once, and no other (#840).
     fn prove_folds(
         &self,
-        decls: &[Fact],
-        defs: &[MemberDef],
-        bodies: &[(&str, &str)],
+        decls: &[Fact<'a>],
+        defs: &[MemberDef<'a>],
+        bodies: &[(&'a str, &'a str)],
         closure: &Closure,
-    ) -> Vec<(String, String, String)> {
+    ) -> Vec<(&'a str, &'a str, &'a str)> {
         // (class path, member) to the `(file, id, sig)` of its declarations or definitions.
         type Members<'a> = BTreeMap<(String, &'a str), Vec<(&'a str, &'a str, &'a str)>>;
         let mut classes: HashMap<String, usize> = HashMap::default();
@@ -819,8 +806,8 @@ impl CppTypes {
         }
         // File to the namespaces its file-level `using namespace` lines name.
         let mut using: HashMap<&str, Vec<&str>> = HashMap::default();
-        for (file, usings) in &self.usings {
-            for (scope, ns, kind) in usings {
+        for (&file, usings) in &self.usings {
+            for &(ref scope, ns, kind) in usings {
                 if scope.is_empty() && kind == "d" {
                     using.entry(file).or_default().push(ns);
                 }
@@ -903,7 +890,7 @@ impl CppTypes {
                 (sigs.len() == g.len() && g.iter().all(|m| !m.2.is_empty())).then_some(sigs)
             };
             if sigs(group).is_some_and(|s| Some(s) == sigs(decl)) {
-                out.push((id.to_string(), did.to_string(), file.to_string()));
+                out.push((id, did, file));
             }
         }
         out
@@ -918,11 +905,8 @@ impl CppTypes {
             return;
         }
         // Definition id to (declaration id, definition file).
-        let to: HashMap<&str, (&str, &str)> = self
-            .folds
-            .iter()
-            .map(|(d, x, f)| (d.as_str(), (x.as_str(), f.as_str())))
-            .collect();
+        let to: HashMap<&str, (&str, &str)> =
+            self.folds.iter().map(|&(d, x, f)| (d, (x, f))).collect();
         let mut at: HashMap<&str, (&str, String)> = HashMap::default();
         for part in nodes.iter_mut() {
             part.retain(|n| {
@@ -961,11 +945,7 @@ impl CppTypes {
         if self.forwards.is_empty() {
             return;
         }
-        let to: HashMap<&str, &str> = self
-            .forwards
-            .iter()
-            .map(|(f, d)| (f.as_str(), d.as_str()))
-            .collect();
+        let to = &self.forwards;
         for part in nodes.iter_mut() {
             part.retain(|n| !to.contains_key(n.id.as_str()));
         }
@@ -1006,9 +986,7 @@ impl CppTypes {
         self.classes.get(name).is_some_and(|at| {
             at.iter()
                 .any(|a| a.rsplit_once(':').is_some_and(|(f, _)| f == file))
-        }) || self
-            .broken_bodies
-            .contains(&(file.to_string(), name.to_string()))
+        }) || self.broken_bodies.contains(&(file, name))
     }
 
     /// D-254: the struct, union or enum the typedef `name` names in the plain C file `file`, ""
@@ -1027,12 +1005,12 @@ impl CppTypes {
         let (mut seen, mut opaque) = (Vec::new(), Vec::new());
         let defs = self.c_typedefs.get(name).into_iter().flatten();
         let defs: Vec<_> = defs
-            .filter_map(|(at, tag)| Some((at, tag, reaches(file, at)?)))
+            .filter_map(|&(at, tag)| Some((at, tag, reaches(file, at)?)))
             .collect();
-        let Some((_, tag, _)) = defs.first() else {
+        let Some(&(_, tag, _)) = defs.first() else {
             return String::new();
         };
-        if tag.is_empty() || defs.iter().any(|(_, t, _)| t != tag) || !defs.iter().any(|d| d.2) {
+        if tag.is_empty() || defs.iter().any(|&(_, t, _)| t != tag) || !defs.iter().any(|d| d.2) {
             return String::new();
         }
         for (id, def) in bodies(tag) {
@@ -1052,8 +1030,8 @@ impl CppTypes {
     }
 
     /// The class of the C++ method `id` ("" when it has none, or two).
-    pub(crate) fn class_of(&self, id: &str) -> &str {
-        self.class_of.get(id).map_or("", String::as_str)
+    pub(crate) fn class_of(&self, id: &str) -> &'a str {
+        self.class_of.get(id).copied().unwrap_or("")
     }
 
     /// The class whose member `name` a bare call in `caller` means: that of `caller`, or (#932) the
@@ -1064,9 +1042,8 @@ impl CppTypes {
         if class.is_empty() {
             return None;
         }
-        let own = (class.to_string(), name.to_string());
-        if self.members.contains(&own) {
-            return Some(own.0);
+        if self.members.contains(&(class, name)) {
+            return Some(class.to_string());
         }
         self.declaring(class, name)
             .filter(|c| c != class && c.contains('<'))
@@ -1096,7 +1073,7 @@ impl CppTypes {
                 FnKind::Method
             };
         };
-        let q = self.class_of.get(id).map_or(outer, String::as_str);
+        let q = self.class_of.get(id).copied().unwrap_or(outer);
         let cls = self.class_in(q, file);
         let ns = (self.ns_decl.get(q)).is_some_and(|fs| self.closure.has_any(file, fs));
         match (cls, ns) {
@@ -1130,11 +1107,11 @@ impl CppTypes {
         if pc.is_empty() {
             return true;
         }
-        let pk = comps(self.paths.get(caller).map_or("", String::as_str));
+        let pk = comps(self.paths.get(caller).map_or("", |p| &**p));
         if pc.len() <= pk.len() && pk[..pc.len()] == pc[..] {
             return true;
         }
-        for (scope, written, kind) in self.usings.get(file).into_iter().flatten() {
+        for &(ref scope, written, kind) in self.usings.get(file).into_iter().flatten() {
             if kind == "f" && written.rsplit("::").next() != Some(callee) {
                 continue;
             }
@@ -1159,8 +1136,9 @@ impl CppTypes {
     fn fn_path(&self, cand: &str, cand_file: &str, callee: &str) -> String {
         // A function declared `static` and defined later without it keeps internal linkage, when
         // the declaration is in the definition's file or a file it includes.
-        let mut raw = self.paths.get(cand).cloned().unwrap_or_default();
-        if (self.statics.get(callee).and_then(|paths| paths.get(&raw)))
+        let mut raw = (self.paths.get(cand)).map_or_else(String::new, |p| p.to_string());
+        if (self.statics.get(callee))
+            .and_then(|paths| paths.get(raw.as_str()))
             .is_some_and(|fs| self.closure.has_any(cand_file, fs))
         {
             if !raw.is_empty() {
@@ -1197,7 +1175,7 @@ impl CppTypes {
         if kind == "f" {
             w.pop();
         }
-        if let Some(t) = w.first().and_then(|a| self.aliases.get(a)) {
+        if let Some(t) = w.first().and_then(|a| self.aliases.get(a.as_str())) {
             let mut r: Vec<String> = t
                 .split("::")
                 .filter(|c| !c.is_empty())
@@ -1263,8 +1241,7 @@ impl CppTypes {
         (caller, recv, callee, loc): (&str, &str, &str, Loc),
         file: &str,
     ) -> Option<&str> {
-        let key = (caller.to_string(), line_of(loc), recv.to_string());
-        if !self.scoped.contains(&key) {
+        if !self.scoped.contains(&(caller, line_of(loc), recv)) {
             return None;
         }
         let name = recv.trim_start_matches("::");
@@ -1281,7 +1258,7 @@ impl CppTypes {
             let at = self.declared.get(p);
             at.is_some_and(|fs| bare || self.root_closure.has_any(file, fs))
         };
-        let pk = ns_comps(self.paths.get(caller).map_or("", String::as_str), file);
+        let pk = ns_comps(self.paths.get(caller).map_or("", |p| &**p), file);
         let under = |ns: &[String]| match ns.join("::") {
             p if p.is_empty() => name.to_string(),
             p => format!("{p}::{name}"),
@@ -1289,7 +1266,7 @@ impl CppTypes {
         let mut paths: Vec<String> = Vec::new();
         if name == recv {
             paths.extend((0..=pk.len()).rev().map(|k| under(&pk[..k])).find(seen));
-            for (scope, written, kind) in self.usings.get(file).into_iter().flatten() {
+            for &(ref scope, written, kind) in self.usings.get(file).into_iter().flatten() {
                 if kind == "d"
                     && let Some(ns) = self.using_ns((scope, written, kind), caller, &pk, file)
                 {
@@ -1325,12 +1302,8 @@ impl CppTypes {
     /// the class does not declare is the one a base, however far up, declares; "" when two paths
     /// reach one, a base is not defined in the corpus, or a method of that name lies in between.
     /// Without `inherit` only the class's own field counts.
-    fn field(&self, class: &str, name: &str, inherit: bool) -> &str {
-        let own = |c: &str| {
-            self.fields
-                .get(&(c.to_string(), name.to_string()))
-                .map(String::as_str)
-        };
+    fn field<'s>(&'s self, class: &'s str, name: &'s str, inherit: bool) -> &'s str {
+        let own = |c: &'s str| self.fields.get(&(c, name)).map(|t| &**t);
         let once = |c: &str| !self.classes.get(c).is_some_and(|d| d.len() > 1);
         if !once(class) {
             return "";
@@ -1353,7 +1326,7 @@ impl CppTypes {
                 found.push(t);
                 continue;
             }
-            if self.members.contains(&(c.to_string(), name.to_string())) {
+            if self.members.contains(&(c, name)) {
                 return "";
             }
             todo.extend(
@@ -1383,7 +1356,7 @@ impl CppTypes {
             if !self.classes.contains_key(c) {
                 return false;
             }
-            todo.extend(self.bases.get(c).into_iter().flatten().map(String::as_str));
+            todo.extend(self.bases.get(c).into_iter().flatten().map(|b| &**b));
         }
         true
     }
@@ -1392,15 +1365,14 @@ impl CppTypes {
     /// there is none, `Some(None)` when it cannot be told (two declarations, another reading of
     /// the name, a call outside the block that declares it or not below the declaration, or an
     /// unknown type).
-    fn local(
-        &self,
-        caller: &str,
-        name: &str,
+    fn local<'s>(
+        &'s self,
+        caller: &'s str,
+        name: &'s str,
         line: u32,
         fields_known: bool,
-    ) -> Option<Option<&str>> {
-        let all = self.locals.get(&(caller.to_string(), name.to_string()))?;
-        let [l] = &all[..] else {
+    ) -> Option<Option<&'s str>> {
+        let Some(l) = self.locals.get(&(caller, name))? else {
             return Some(None);
         };
         // A parameter (declared on 0) is in scope on the whole function; any other local only
@@ -1417,7 +1389,7 @@ impl CppTypes {
         {
             return Some(None);
         }
-        Some((!l.ty.is_empty()).then_some(l.ty.as_str()))
+        Some((!l.ty.is_empty()).then_some(&*l.ty))
     }
 
     /// D-171: `t` with its aliases followed (`~T` through a smart pointer); "" when an alias is
@@ -1446,7 +1418,7 @@ impl CppTypes {
 
     /// D-171: the corpus class a base written `b` names: `b` itself, else its last `::` segment
     /// (`app::Base` is `Base`).
-    fn base_class<'a>(&self, b: &'a str) -> &'a str {
+    fn base_class<'t>(&self, b: &'t str) -> &'t str {
         match Some(cpp_split_qual(b)).filter(|(q, _)| !q.is_empty()) {
             Some((_, last)) if !self.classes.contains_key(b) => last,
             _ => b,
@@ -1457,8 +1429,7 @@ impl CppTypes {
     /// base, however far up, that does. `None` when no base does, two paths reach one, a base
     /// is not defined in the corpus, or a data member of that name hides it.
     fn declaring(&self, class: &str, name: &str) -> Option<String> {
-        if !self.classes.contains_key(class) || self.members.contains(&(class.into(), name.into()))
-        {
+        if !self.classes.contains_key(class) || self.members.contains(&(class, name)) {
             return Some(class.to_string());
         }
         let mut found: Vec<&str> = Vec::new();
@@ -1467,11 +1438,11 @@ impl CppTypes {
             if depth > 64 || !self.classes.contains_key(c) {
                 return None;
             }
-            if depth > 0 && self.members.contains(&(c.into(), name.into())) {
+            if depth > 0 && self.members.contains(&(c, name)) {
                 found.push(c);
                 continue;
             }
-            if self.fields.contains_key(&(c.to_string(), name.to_string())) {
+            if self.fields.contains_key(&(c, name)) {
                 return None;
             }
             todo.extend(
@@ -1496,10 +1467,7 @@ impl CppTypes {
             return None;
         }
         let line = line_of(loc);
-        if self
-            .untyped
-            .contains(&(caller.to_string(), line, recv.to_string()))
-        {
+        if self.untyped.contains(&(caller, line, recv)) {
             return None;
         }
         // The names of the chain, each with the operator that follows it.
@@ -1522,7 +1490,7 @@ impl CppTypes {
             rest = rest.strip_prefix(op)?;
             parts.push((name, op));
         }
-        let class = self.class_of.get(caller).map_or("", String::as_str);
+        let class = self.class_of(caller);
         // A method of a class (or with a base) no file defines: its fields are not known.
         let class_known = class.is_empty() || self.fields_known(class);
         let class = if self.classes.contains_key(class) {
@@ -1562,10 +1530,7 @@ impl CppTypes {
         }
         // The last operator is the call's own, which `recv` does not hold.
         if let Some(inner) = t.strip_prefix('~') {
-            if self
-                .dots
-                .contains(&(caller.to_string(), line, recv.to_string()))
-            {
+            if self.dots.contains(&(caller, line, recv)) {
                 return None;
             }
             t = inner.to_string();

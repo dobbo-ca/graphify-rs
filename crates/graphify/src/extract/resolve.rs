@@ -6186,7 +6186,7 @@ struct Binder<'a, 'j> {
     external: &'a HashMap<Key2, bool>,
     cs: &'a CsIndex<'j>,
     jl_base: &'a HashSet<&'a str>,
-    cpp: &'a CppTypes,
+    cpp: &'a CppTypes<'a>,
     js_alias: &'a HashMap<Key2, String>,
     ws_names: &'a WsNames,
     new_ids: &'a HashMap<Text, Vec<Text>>,
