@@ -7,8 +7,9 @@
 //! different things in a scope types nothing; so does a parameter, a catch or loop variable, and
 //! a name assigned anywhere after its declaration.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 
 use arborist::Node;
 
@@ -676,7 +677,7 @@ impl JsNews {
     /// "type\0o\0key@end" behind [`TS_DESTRUCTURED_RECV`], valid after `end`. A default, a
     /// nested pattern and a string or computed key hold nothing.
     fn destructured(&self, n: Node<'_>, pattern: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let Some(o) = n.child_by_field_name("value").filter(|v| {
             matches!(v.kind(), "identifier" | "this") && pattern.kind() == "object_pattern"
         }) else {
@@ -774,7 +775,7 @@ impl JsNews {
     /// takes a value out of a module.
     // ponytail: a variable that holds another value too counts as well.
     fn given(&self, root: Node<'_>, src: &[u8]) -> HashMap<Span, HashMap<String, Specs>> {
-        let mut out: HashMap<Span, HashMap<String, Specs>> = HashMap::new();
+        let mut out: HashMap<Span, HashMap<String, Specs>> = HashMap::default();
         // The file binds an import, but not in `scopes`: no span is its scope.
         let mut found = Vec::new();
         root.preorder(|n| {
@@ -1082,7 +1083,7 @@ impl JsNews {
     /// Reads every binding and assignment of the file `root`, by name alone: a parameter `x`
     /// anywhere makes every `x` hold anything.
     fn held(&self, root: Node<'_>, src: &[u8]) -> HashMap<String, Held> {
-        let mut out: HashMap<String, Held> = HashMap::new();
+        let mut out: HashMap<String, Held> = HashMap::default();
         root.preorder(|n| {
             let field = |f| n.child_by_field_name(f);
             let mut keys = Vec::new();

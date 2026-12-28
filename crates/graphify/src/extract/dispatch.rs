@@ -3,8 +3,9 @@
 //! [`resolve_c_sharp_dispatch`] is shared API (graphify-rs-ihc.18): its signature is proposed
 //! here, Go-shaped; the resolve owner may change it.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use gostd::path;
 
@@ -46,7 +47,7 @@ pub(crate) fn resolve_c_sharp_dispatch(
         .filter_map(|e| Some(e.strip_prefix("T ")?.split(' ').nth(2)?.into()))
         .collect();
     let of = Members::Explicit(explicit);
-    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::new(), &nested, of)
+    resolve_dispatch(nodes, edges, &[".cs"], &HashSet::default(), &nested, of)
 }
 
 /// [`Members::Explicit`]: the interface is not known.
@@ -81,7 +82,7 @@ pub(crate) fn resolve_jvm_dispatch(
         nodes,
         edges,
         &[".kt", ".kts"],
-        &HashSet::new(),
+        &HashSet::default(),
         nested,
         Members::Kotlin(sigs),
     ));
@@ -91,13 +92,13 @@ pub(crate) fn resolve_jvm_dispatch(
 /// D-204: the same pass for Swift protocols (upstream `swift_dispatch.py`), both ends in a
 /// `.swift` file.
 pub(crate) fn resolve_swift_dispatch(nodes: &[Vec<Node>], edges: &[Vec<Edge>]) -> Vec<Edge> {
-    let none = HashSet::new();
+    let none = HashSet::default();
     resolve_dispatch(
         nodes,
         edges,
         &[".swift"],
         &none,
-        &HashSet::new(),
+        &HashSet::default(),
         Members::One,
     )
 }
@@ -116,7 +117,7 @@ fn resolve_dispatch(
         return Vec::new();
     }
     // The last node of an id, kept only when it is a C# one: every use below asks for that.
-    let mut node: HashMap<&str, &Node> = HashMap::new();
+    let mut node: HashMap<&str, &Node> = HashMap::default();
     for n in nodes.iter().flatten() {
         // D-390, D-391: a field named like a method is no candidate.
         if is_value(&n.attributes) {
@@ -310,7 +311,7 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
     }
 
     // The types that own a method of each name, in the order of `types`.
-    let mut owners: HashMap<&str, Vec<&Key>> = HashMap::new();
+    let mut owners: HashMap<&str, Vec<&Key>> = HashMap::default();
     for (t, ms) in types.iter().filter(|(t, _)| !ifaces.contains_key(*t)) {
         for name in ms.keys() {
             owners.entry(name).or_default().push(t);
@@ -363,7 +364,7 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
         .filter(|n| wanted.contains(n.id.as_str()))
         .map(|n| (n.id.as_str(), n))
         .collect();
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::default();
     let mut made = Vec::new();
     for (src, dst, score) in found {
         let Some(imp) = node.get(dst) else { continue };

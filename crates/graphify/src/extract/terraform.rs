@@ -1,7 +1,8 @@
 //! Port of `terraform.go`. Bead graphify-rs-ihc.31.
 
+use crate::fasthash::HashSet;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
@@ -173,7 +174,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                 }],
                 ..Result::default()
             },
-            seen: HashSet::from([file_id]),
+            seen: HashSet::from_iter([file_id]),
         };
 
         let Some(body) = tf_child_node(root, "body") else {

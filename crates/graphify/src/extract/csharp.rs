@@ -6,7 +6,7 @@
 //! Go keeps `csNested`, `csFields`, `csSupers`, `csOwnNested`, `csGen` and `csDecls` on its
 //! builder; here they sit beside a [`Builder`] in [`Ex`].
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -45,14 +45,14 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
         let mut ex = Ex {
             b: Builder::new(rel),
             src,
-            nested: HashSet::new(),
-            fields: HashMap::new(),
-            supers: HashMap::new(),
-            own_nested: HashSet::new(),
+            nested: HashSet::default(),
+            fields: HashMap::default(),
+            supers: HashMap::default(),
+            own_nested: HashSet::default(),
             gens: Vec::new(),
             decls: Vec::new(),
             cur_key: String::new(),
-            nth: HashMap::new(),
+            nth: HashMap::default(),
             ifs,
             unsure: root.has_error(),
         };
@@ -170,7 +170,7 @@ impl Ex<'_> {
     /// to a label twice in a file.
     fn cs_twins(&mut self) {
         let cs_types = &mut self.b.res.cs_types;
-        let mut by_id: HashMap<String, Vec<CsDecl>> = HashMap::new();
+        let mut by_id: HashMap<String, Vec<CsDecl>> = HashMap::default();
         let mut ids: Vec<String> = Vec::new();
         for d in &self.decls {
             let id = cut_before(&cs_types[d.entry], " ").to_string();
@@ -231,7 +231,7 @@ impl Ex<'_> {
             match c.kind() {
                 k if is_type_decl(k) => {
                     cs_nested_types(c, src, &mut self.nested);
-                    let tps = cs_type_params(c, &HashSet::new(), src);
+                    let tps = cs_type_params(c, &HashSet::default(), src);
                     let name = cs_arity_key(&field_text(c, "name", src), tps.len());
                     let table = self.fields.entry(name.clone()).or_default();
                     for l in kids(c) {
@@ -293,8 +293,8 @@ impl Ex<'_> {
     /// Go `csFieldsUp`: merges the field tables of type `name` and its bases in this file,
     /// nearest first.
     fn cs_fields_up(&self, name: &str) -> HashMap<String, String> {
-        let mut merged: HashMap<String, String> = HashMap::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut merged: HashMap<String, String> = HashMap::default();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut queue: Vec<String> = vec![name.to_string()];
         let mut i = 0;
         while i < queue.len() {
@@ -406,10 +406,10 @@ impl Ex<'_> {
             self.b.id(&[&name])
         };
         self.b.def(&id, &name, &format!("{name}()"), line(n));
-        self.own_nested = HashSet::new();
+        self.own_nested = HashSet::default();
         self.b.nested.scope.clear();
-        let tps = cs_type_params(n, &HashSet::new(), src);
-        self.cs_calls(n, &id, &HashMap::new(), &tps);
+        let tps = cs_type_params(n, &HashSet::default(), src);
+        self.cs_calls(n, &id, &HashMap::default(), &tps);
     }
 
     /// Upstream `_csharp_extra_walk` (`engine.py:7792-7828`): a `csharp_namespace` node for the
@@ -434,16 +434,16 @@ impl Ex<'_> {
         }
         let id = self.b.id(&[&name]);
         self.b.def(&id, &name, &format!("{name}()"), line(n));
-        self.own_nested = HashSet::new();
+        self.own_nested = HashSet::default();
         self.b.nested.scope.clear();
-        let tps = cs_type_params(n, &HashSet::new(), src);
+        let tps = cs_type_params(n, &HashSet::default(), src);
         let from = self.b.res.type_refs.len();
-        cs_signature(&mut self.b, &id, n, &HashSet::new(), src);
+        cs_signature(&mut self.b, &id, n, &HashSet::default(), src);
         for t in &mut self.b.res.type_refs[from..] {
             t.bare = true;
         }
         let from = self.b.res.type_refs.len();
-        self.cs_calls(n, &id, &HashMap::new(), &tps);
+        self.cs_calls(n, &id, &HashMap::default(), &tps);
         // A generic argument in such a body is a shared stub too.
         for t in &mut self.b.res.type_refs[from..] {
             t.bare |= t.arg;
@@ -463,7 +463,7 @@ impl Ex<'_> {
         self.b.res.cs_nested.push(format!("D {id}"));
         // D-393: `H` and `H<T>` are two types. Not the "`" of a class: the index counts those,
         // and `new H(..)` binds the one node of both.
-        let arity = match cs_type_params(n, &HashSet::new(), self.src).len() {
+        let arity = match cs_type_params(n, &HashSet::default(), self.src).len() {
             0 => String::new(),
             n => format!(" <{n}"),
         };
@@ -487,7 +487,7 @@ impl Ex<'_> {
         }
         let type_id = self.b.id(&[&name]);
         self.b.def(&type_id, &name, &name, line(n));
-        let tps = cs_type_params(n, &HashSet::new(), src);
+        let tps = cs_type_params(n, &HashSet::default(), src);
         let key = cs_arity_key(&name, tps.len());
         // #349: a `partial` half, for resolve to merge with the others of its namespace.
         let ns_or = if ns.is_empty() { "-" } else { ns };
@@ -499,13 +499,13 @@ impl Ex<'_> {
         self.cur_key = key.clone();
         self.b.nested.scope = name.clone();
         let fields = self.cs_fields_up(&key);
-        let mut nested = HashSet::new();
+        let mut nested = HashSet::default();
         cs_nested_types(n, src, &mut nested);
         let skip = cs_type_params(n, &nested, src);
         nested.retain(|k| self.nested.contains(k));
         self.own_nested = nested.clone();
         let mut entry = format!("{type_id} {ns}");
-        let empty = HashMap::new();
+        let empty = HashMap::default();
         let own = self.fields.get(&key).unwrap_or(&empty);
         let mut keys: Vec<String> = own
             .iter()
@@ -883,7 +883,7 @@ impl Ex<'_> {
         let src = self.src;
         let mask = *CALL_KINDS.get().expect("kinds::register_kinds not called");
         let nested = &mut self.b.nested;
-        let (fields, tps) = (HashMap::new(), HashSet::new());
+        let (fields, tps) = (HashMap::default(), HashSet::default());
         let locals: std::cell::OnceCell<CsScope> = std::cell::OnceCell::new();
         let mut visit = |c: Node<'_>| {
             let Some(f) = c.child_by_field_name("function") else {
@@ -992,7 +992,7 @@ impl Ex<'_> {
             .res
             .cs_nested
             .push(format!("T {outer_id} {name} {type_id}"));
-        let arity = cs_type_params(n, &HashSet::new(), src).len();
+        let arity = cs_type_params(n, &HashSet::default(), src).len();
         let part = format!("{}.{name}`{arity}", outer_part.0);
         let half = outer_part.1 && cs_modifier(n, src, &["partial"]);
         let tag = if half { 'N' } else { 'A' };
@@ -1012,12 +1012,12 @@ impl Ex<'_> {
         let unseen = cs_unseen_base(n, src, ifaces, &tps)
             || kids(n).any(|k| k.kind() == "parameter_list")
             || cs_modifier(n, src, &["partial"]);
-        let mut values: HashMap<String, String> = HashMap::new();
+        let mut values: HashMap<String, String> = HashMap::default();
         for m in kids(body) {
             cs_field(&mut values, m, &tps, src);
             for v in cs_init_values(m) {
                 self.cs_nested_calls(v, &type_id, &path);
-                self.cs_calls(v, &type_id, &HashMap::new(), &tps);
+                self.cs_calls(v, &type_id, &HashMap::default(), &tps);
             }
             let explicit = cs_explicit(m).map(|e| node_text(e, src));
             let mname = match m.kind() {
@@ -1041,7 +1041,7 @@ impl Ex<'_> {
                         self.b.add_node(&pid, &pname, line(m));
                         self.cs_contains(&type_id, &pid, m, rel("defines"));
                         self.cs_nested_calls(m, &pid, &path);
-                        self.cs_calls(m, &pid, &HashMap::new(), &tps);
+                        self.cs_calls(m, &pid, &HashMap::default(), &tps);
                     }
                     continue;
                 }
@@ -1091,7 +1091,7 @@ impl Ex<'_> {
             }
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
-            self.cs_calls(m, &mid, &HashMap::new(), &tps);
+            self.cs_calls(m, &mid, &HashMap::default(), &tps);
         }
         if unseen {
             self.b.res.cs_nested.push(format!("O {type_id}"));
@@ -1670,10 +1670,10 @@ fn cs_scope_of<'f>(
     src: &[u8],
 ) -> CsScope<'f> {
     let mut s = CsScope {
-        binds: HashMap::new(),
+        binds: HashMap::default(),
         fields,
-        poison: HashSet::new(),
-        locals: HashMap::new(),
+        poison: HashSet::default(),
+        locals: HashMap::default(),
     };
     let value = cs_is_value(fn_node);
     // A property or indexer has no `body` field: its whole node is the scope.
@@ -2267,7 +2267,7 @@ fn cs_loop_elems(
             _ => {}
         }
     }
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (i, sfx) in suffixes.iter().enumerate() {
         if let Some(a) = args[i]
             && cs_name_kind(a.kind())
@@ -2458,7 +2458,7 @@ fn cs_interface_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mask = *INTERFACE_KINDS
         .get()
         .expect("kinds::register_kinds not called before extract_csharp");
-    let mut names = HashSet::new();
+    let mut names = HashSet::default();
     walk_kinds(Some(root), mask, |nv| {
         let name = field_text(nv, "name", src);
         if !name.is_empty() {
@@ -2914,7 +2914,7 @@ fn pp_settle(items: &[PpItem], lines: &[(usize, usize)], masked: &[u8], blank: &
         for b in g {
             pp_settle(&b.items, lines, masked, blank);
         }
-        let mut kept: HashSet<(Vec<u8>, i32)> = HashSet::new();
+        let mut kept: HashSet<(Vec<u8>, i32)> = HashSet::default();
         for (n, b) in g.iter().enumerate() {
             let mut text = Vec::new();
             pp_text(&b.items, lines, masked, blank, &mut text);

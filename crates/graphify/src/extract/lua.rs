@@ -7,7 +7,7 @@
 //! `require "m"` records an import. Calls are recorded by the called name and resolved by
 //! `resolve`.
 
-use std::collections::HashSet;
+use crate::fasthash::HashSet;
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -28,9 +28,9 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
         // engine.py:12705 `label_to_nid`: the labels a `self:m()` call may name, whole file.
         // Upstream emits every `function_declaration` not inside another one (D-183), so the walk
         // recurses through blocks and call arguments but stops at a declaration.
-        let mut labels = HashSet::new();
+        let mut labels = HashSet::default();
         // #926: the names of `local f` declarations, which a later `function f()` fills.
-        let mut locals = HashSet::new();
+        let mut locals = HashSet::default();
         walk(Some(root), |n| {
             if n.kind() == "variable_declaration" {
                 let text = node_text(n, src);
@@ -67,7 +67,7 @@ pub(crate) fn extract_lua(rel: &str, src: &[u8]) -> Option<Result> {
                     n,
                     &file_id,
                     None,
-                    &HashSet::new(),
+                    &HashSet::default(),
                     decls.last_mut(),
                     src,
                 );

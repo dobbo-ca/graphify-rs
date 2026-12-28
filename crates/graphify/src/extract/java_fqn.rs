@@ -2,8 +2,9 @@
 //! file that names a type by an explicit `import p.q.T`, which no corpus definition bears, takes the
 //! edges that reach the stub `T` to a sourceless stub labelled `p.q.T`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use super::extract::Result;
 use crate::idutil::make_id;
@@ -20,12 +21,12 @@ pub(super) fn rewire(
     // Per Java file: simple name -> FQN of its explicit imports.
     // and make_id(simple name) -> simple name, for the `imports` edges.
     type Names = HashMap<String, String>;
-    let mut imports: HashMap<File, (Names, Names)> = HashMap::new();
+    let mut imports: HashMap<File, (Names, Names)> = HashMap::default();
     for r in results
         .iter()
         .filter(|r| crate::langfamily::has_ext(&r.file, ".java"))
     {
-        let (mut m, mut ids) = (HashMap::new(), HashMap::new());
+        let (mut m, mut ids) = (HashMap::default(), HashMap::default());
         for im in &r.imps {
             let (spec, wild) = (&im.spec, format!("w {}", im.spec));
             if !spec.contains('.') || r.java_ovl.contains(&wild) {
@@ -66,7 +67,7 @@ pub(super) fn rewire(
         .filter_map(|e| stub.get(e.target.as_str()).copied())
         .collect();
     let mut made: BTreeMap<String, String> = BTreeMap::new();
-    let mut from: HashSet<String> = HashSet::new();
+    let mut from: HashSet<String> = HashSet::default();
     for e in edges.iter_mut().flatten() {
         let Some((m, ids)) = imports.get(&e.source_file) else {
             continue;

@@ -6,8 +6,9 @@
 //! `jsNested`, `jsParent`, `jsLinked` and `jsOwned` on its one `builder`; here they are the
 //! fields of [`Js`], beside a `Builder`. Go's `jsChild` is `lua::child_by_kind`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::{Language, Node};
@@ -271,7 +272,7 @@ fn blank_tag_types<'s>(src: &'s [u8], lang: &'static Language) -> Cow<'s, [u8]> 
                 *c = b' ';
             }
         }
-        let mut found: HashSet<(usize, usize)> = HashSet::new();
+        let mut found: HashSet<(usize, usize)> = HashSet::default();
         let _ = parse_root(&out, lang, |root| {
             walk_kinds(Some(root), js_masks(lang)[0], |c| {
                 if let (Some(f), Some(a)) = (
@@ -371,29 +372,29 @@ fn extract_js_typed(
     parse_root(src, lang, |root| {
         let mut js = Js {
             b: Builder::new(rel),
-            js_exp: HashSet::new(),
-            js_bare: HashSet::new(),
+            js_exp: HashSet::default(),
+            js_bare: HashSet::default(),
             js_exp_objs: None,
             js_proto: Vec::new(),
             js_owners: Vec::new(),
             js_field_methods: Vec::new(),
             js_values: Vec::new(),
-            js_body_seen: HashSet::new(),
+            js_body_seen: HashSet::default(),
             js_bodies: Vec::new(),
-            js_nested: HashMap::new(),
-            js_parent: HashMap::new(),
-            js_linked: HashSet::new(),
+            js_nested: HashMap::default(),
+            js_parent: HashMap::default(),
+            js_linked: HashSet::default(),
             js_owned: None,
             js_enum_pending: Vec::new(),
             js_prop_pending: Vec::new(),
             js_field_pending: Vec::new(),
             js_plain: plain,
             js_news: JsNews::build(root, src),
-            js_iface_ids: HashSet::new(),
+            js_iface_ids: HashSet::default(),
             js_iface_pending: Vec::new(),
-            ts_fields: HashMap::new(),
-            ts_class_of: HashMap::new(),
-            js_type_imports: HashSet::new(),
+            ts_fields: HashMap::default(),
+            ts_class_of: HashMap::default(),
+            js_type_imports: HashSet::default(),
         };
         let [call, new, method, export, jsx] = js_masks(lang);
 
@@ -644,7 +645,7 @@ impl Js {
     // ponytail: a function a module hangs on `window` or `globalThis` counts as not exported.
     fn js_private(&mut self, root: Node<'_>, src: &[u8]) {
         let mut module = false;
-        let mut names: HashSet<String> = HashSet::from([self.b.res.default.clone()]);
+        let mut names: HashSet<String> = HashSet::from_iter([self.b.res.default.clone()]);
         for st in (0..root.named_child_count()).filter_map(|i| root.named_child(i)) {
             module |= matches!(st.kind(), "import_statement" | "export_statement");
             if st.kind() != "export_statement" {
@@ -1638,7 +1639,7 @@ impl Js {
     /// a later declaration needs, but steps aside to `<id>_field`. The same name twice in one
     /// class (a field and a parameter property) is one node. No Def: no call binds to a field.
     fn flush_field_nodes(&mut self) {
-        let mut done: HashSet<(String, String)> = HashSet::new();
+        let mut done: HashSet<(String, String)> = HashSet::default();
         for (class_id, class, fname, fid, loc) in std::mem::take(&mut self.js_field_pending) {
             if !done.insert((class_id.clone(), fname.clone())) {
                 continue;
@@ -1870,7 +1871,7 @@ impl Js {
     /// of the file so it never takes an id a declaration needs: a taken id steps aside to
     /// `<id>_field`. A property a merged interface repeats is one node. No Def.
     fn flush_props(&mut self) {
-        let mut made: HashSet<String> = HashSet::new();
+        let mut made: HashSet<String> = HashSet::default();
         for (type_id, type_name, pname, loc) in std::mem::take(&mut self.js_prop_pending) {
             let mut pid = self.b.plain_id(&[&type_name, &pname]);
             if made.contains(&pid) {
@@ -1925,7 +1926,7 @@ impl Js {
     /// id another declaration took (`enum Color { Green }` and `class Color_Green {}`) steps
     /// aside to `<id>_case` once every member has its own id, and only if that is free too.
     fn flush_enum_members(&mut self) {
-        let mut members: HashSet<String> = HashSet::new();
+        let mut members: HashSet<String> = HashSet::default();
         let mut aside: Vec<(String, String, String, Loc)> = Vec::new();
         for (enum_id, name, loc) in std::mem::take(&mut self.js_enum_pending) {
             let mid = make_id(&[&enum_id, &name]);
@@ -1995,7 +1996,7 @@ impl Js {
     /// a node of the same label (a merged class method, an earlier overload) is shared; any
     /// other holder makes the signature step aside to `<id>_sig`.
     fn flush_iface_methods(&mut self) {
-        let mut fin: HashMap<String, Option<String>> = HashMap::new();
+        let mut fin: HashMap<String, Option<String>> = HashMap::default();
         for p in std::mem::take(&mut self.js_iface_pending) {
             let same = |b: &Builder, id: &str| {
                 b.res.nodes.iter().any(|n| n.id == id && n.label == p.label)
@@ -2402,7 +2403,7 @@ impl Js {
         if let Some(objs) = &self.js_exp_objs {
             return objs.contains(name);
         }
-        let mut objs: HashSet<String> = HashSet::new();
+        let mut objs: HashSet<String> = HashSet::default();
         fn add(objs: &mut HashSet<String>, n: Option<Node<'_>>, src: &[u8]) {
             if let Some(n) = n
                 && n.kind() == "identifier"
@@ -2541,7 +2542,7 @@ impl Js {
         let Some(body) = body else {
             return;
         };
-        let mut objs: HashMap<String, Node<'_>> = HashMap::new();
+        let mut objs: HashMap<String, Node<'_>> = HashMap::default();
         for i in 0..body.named_child_count() {
             let Some(st) = body.named_child(i) else {
                 continue;
@@ -3072,7 +3073,7 @@ impl Js {
                 .filter(|e| e.source == self.b.file_id && e.relation == Relation::CONTAINS)
                 .map(|e| e.target.as_str())
                 .collect();
-            let mut owned = HashSet::new();
+            let mut owned = HashSet::default();
             for ds in [&self.b.res.defs, &self.b.js_ns_defs] {
                 for d in ds {
                     if own.contains(d.id.as_str()) {
@@ -3176,7 +3177,7 @@ fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
 /// class has as a method or accessor, or gives a function value anywhere, is left out.
 fn js_ctor_fields<'t>(body: Node<'t>, src: &[u8]) -> Vec<Node<'t>> {
     let mut found: Vec<Node<'t>> = Vec::new();
-    let mut funcs: HashSet<String> = HashSet::new();
+    let mut funcs: HashSet<String> = HashSet::default();
     for i in 0..body.named_child_count() {
         let Some(m) = body.named_child(i) else {
             continue;
@@ -3254,7 +3255,7 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
                 let ctor = mname == "constructor";
                 let (tier, st) = (if ctor { 2 } else { 3 }, is_static(m));
                 // Typed parameters: a property in a constructor, and what `this.x = p` assigns.
-                let mut typed: HashMap<String, String> = HashMap::new();
+                let mut typed: HashMap<String, String> = HashMap::default();
                 let mut first_ty = None;
                 if let Some(ps) = m.child_by_field_name("parameters") {
                     for j in 0..ps.named_child_count() {
@@ -3950,7 +3951,7 @@ pub(super) fn register_kinds() {
 /// passes its own set. Shared with python.go.
 pub(crate) fn js_nested_call(
     b: &mut super::builder::Builder,
-    linked: &mut std::collections::HashSet<(String, String)>,
+    linked: &mut crate::fasthash::HashSet<(String, String)>,
     caller_id: &str,
     id: &str,
     loc: crate::model::Loc,

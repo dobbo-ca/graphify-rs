@@ -5,8 +5,8 @@
 //! Go keeps `pyMods`, `pyTypeVars`, `pyOwn`, `pyBodies` and `jsLinked` on its one `builder`;
 //! here they are the fields of [`Py`], beside a `Builder`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{LazyLock, OnceLock};
 
@@ -40,16 +40,16 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_rebound: py_rebound_classes(root, src, &bindings),
             py_renamed: py_renamed(root, src),
             py_type_vars: py_type_var_names(root, src),
-            py_own: HashSet::new(),
-            py_defs: HashSet::new(),
+            py_own: HashSet::default(),
+            py_defs: HashSet::default(),
             py_bodies: Vec::new(),
             py_tops: Vec::new(),
             py_classes: Vec::new(),
             py_singletons,
             py_objects,
-            py_fields: HashMap::new(),
-            js_linked: HashSet::new(),
-            py_stubs: HashMap::new(),
+            py_fields: HashMap::default(),
+            js_linked: HashSet::default(),
+            py_stubs: HashMap::default(),
             in_err: false,
             py_scope: Vec::new(),
             py_scoped: PyScoped::default(),
@@ -424,7 +424,7 @@ impl<'t> Py<'t> {
         self.py_classes.push((n, class_id.clone(), name.clone()));
         if let Some(body) = n.child_by_field_name("body") {
             py_fixture_shadows(body, &class_id, src, &mut self.b.res.py_fixtures);
-            self.py_scope.push(HashMap::new());
+            self.py_scope.push(HashMap::default());
             self.py_members(body, &class_id, &name, owner.is_some(), src);
             self.py_scope.pop();
         }
@@ -706,7 +706,7 @@ impl<'t> Py<'t> {
             return;
         }
         let rebound = py_module_rebound(root, src);
-        let mut module: HashMap<String, Vec<String>> = HashMap::new();
+        let mut module: HashMap<String, Vec<String>> = HashMap::default();
         for a in &self.b.res.import_aliases {
             if !a.in_func && !rebound.contains(&a.local) {
                 let from = module.entry(a.local.clone()).or_default();
@@ -714,8 +714,8 @@ impl<'t> Py<'t> {
             }
         }
         for (top, id) in std::mem::take(&mut self.py_tops) {
-            let mut bound = HashSet::new();
-            let mut local: HashMap<String, Vec<String>> = HashMap::new();
+            let mut bound = HashSet::default();
+            let mut local: HashMap<String, Vec<String>> = HashMap::default();
             let mut mentions: Vec<Node<'_>> = Vec::new();
             super::builder::walk(Some(top), |c| {
                 match c.kind() {
@@ -807,7 +807,7 @@ impl<'t> Py<'t> {
         // D-236: a fixture of any module is recorded, for a star import; only the parameters
         // in a test module are typed.
         let fixture = py_fixture_name(func, src);
-        let mut fix_params: HashSet<String> = HashSet::new();
+        let mut fix_params: HashSet<String> = HashSet::default();
         if py_is_test_module(&self.b.file)
             && (fixture.is_some() || field_text(func, "name", src).starts_with("test"))
         {
@@ -830,27 +830,27 @@ impl<'t> Py<'t> {
         fn within(c: Node<'_>, of: Option<Node<'_>>) -> bool {
             of.is_some_and(|of| c.start_byte() >= of.start_byte() && c.end_byte() <= of.end_byte())
         }
-        let mut types: HashMap<String, String> = HashMap::new();
+        let mut types: HashMap<String, String> = HashMap::default();
         // D-137: the typed fields of the class around, and the call of a def that returns a class.
         let fields = self.py_class_fields(func, src);
         let ret = |f: Node<'_>| py_call_ret(func, f, src, &self.py_scoped);
         // name -> the byte ranges of the def or lambda that bind it
-        let mut bound: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
+        let mut bound: HashMap<String, Vec<(u32, u32)>> = HashMap::default();
         // the defs and lambdas around the node walked, innermost last
         let mut bscopes: Vec<(u32, u32)> = vec![(func.start_byte(), func.end_byte())];
         // function, name -> what an import inside it binds
-        let mut mods: HashMap<(String, String), String> = HashMap::new();
+        let mut mods: HashMap<(String, String), String> = HashMap::default();
         // D-364: the `import a.b` paths of each function inside fn.
-        let mut paths: HashMap<String, PyPaths> = HashMap::new();
+        let mut paths: HashMap<String, PyPaths> = HashMap::default();
         // #679: (function, local) -> the function whose imports its class name is read with: a
         // parameter's annotation is read around the def, a return annotation in the module.
-        let mut typed_in: HashMap<(String, String), Vec<String>> = HashMap::new();
+        let mut typed_in: HashMap<(String, String), Vec<String>> = HashMap::default();
         // ids of the defs inside fn
-        let mut made: HashSet<String> = HashSet::new();
+        let mut made: HashSet<String> = HashSet::default();
         // The defs inside fn by function and name, and the function around each. They are of
         // this walk alone: a later function can have the id of fn.
-        let mut nested: HashMap<(String, String), String> = HashMap::new();
-        let mut parent: HashMap<String, String> = HashMap::new();
+        let mut nested: HashMap<(String, String), String> = HashMap::default();
+        let mut parent: HashMap<String, String> = HashMap::default();
         // Types and bound names cover the whole function, so a receiver is resolved only after
         // the walk.
         struct Site {
@@ -919,7 +919,7 @@ impl<'t> Py<'t> {
                 bscopes.pop();
             }
             if within(c, Some(body)) || within(c, params) {
-                let mut names: HashSet<String> = HashSet::new();
+                let mut names: HashSet<String> = HashSet::default();
                 py_bind(c, src, true, &mut names);
                 let top = bscopes[bscopes.len() - 1];
                 for n in names {
@@ -1104,7 +1104,7 @@ impl<'t> Py<'t> {
                 .unwrap_or_default();
             (val, false)
         };
-        let mut reads: HashSet<(String, String, String)> = HashSet::new();
+        let mut reads: HashSet<(String, String, String)> = HashSet::default();
         let shadows = py_shadows(func, src, false);
         let recv_shadows = py_shadows(func, src, true);
         // A call of a function comes before its use as an argument.
@@ -1870,7 +1870,7 @@ fn py_call_ret(func: Node<'_>, f: Node<'_>, src: &[u8], scoped: &PyScoped) -> St
 /// The defs right in `scope`, a module or a class body, by name: the start and the return
 /// annotation of each.
 fn py_defs(scope: Node<'_>, src: &[u8]) -> PyDefs {
-    let mut out = PyDefs::new();
+    let mut out = PyDefs::default();
     let mut kids = Vec::new();
     scope.named_children(&mut kids);
     for mut d in kids {
@@ -1999,7 +1999,7 @@ fn py_reassigned(func: Node<'_>, name: &str, src: &[u8]) -> bool {
 /// D-248: the names a module-level statement assigns. An assignment in a `try` that imports the
 /// name is its fallback, not a rebind.
 fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     super::builder::walk(Some(root), |c| {
         match c.kind() {
             "lambda" => return false,
@@ -2012,7 +2012,7 @@ fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
                 if c.kind() == "assignment" && c.child_by_field_name("right").is_none() {
                     return true;
                 }
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 let def = matches!(c.kind(), "function_definition" | "class_definition");
                 let target = c.child_by_field_name(if def { "name" } else { "left" });
                 py_plain_targets(target, src, &mut names);
@@ -2102,10 +2102,10 @@ fn py_is_type_form(r: Node<'_>, name: &str, src: &[u8]) -> bool {
 /// be the body of a function.
 fn py_scope_values(block: Node<'_>, src: &[u8]) -> Vec<PyValue> {
     let mut out: Vec<PyValue> = Vec::new();
-    let mut seen = HashSet::new();
-    let mut other = HashSet::new();
+    let mut seen = HashSet::default();
+    let mut other = HashSet::default();
     // names that some assignment gives a value
-    let mut values = HashSet::new();
+    let mut values = HashSet::default();
     super::builder::walk(Some(block), |c| {
         match c.kind() {
             "function_definition" | "class_definition" => {
@@ -2237,7 +2237,7 @@ type PyShadows = HashMap<String, Vec<(usize, usize, bool)>>;
 /// `match` capture too. Without `recv`, the key `=name` holds the scopes that bind a def or an import
 /// of the name and assign it something else too (#929).
 fn py_shadows(func: Node<'_>, src: &[u8], recv: bool) -> PyShadows {
-    let mut out = PyShadows::new();
+    let mut out = PyShadows::default();
     super::builder::walk(Some(func), |c| {
         match c.kind() {
             "function_definition" | "lambda" => py_scope_shadows(c, src, recv, &mut out),
@@ -2245,7 +2245,7 @@ fn py_shadows(func: Node<'_>, src: &[u8], recv: bool) -> PyShadows {
             | "set_comprehension"
             | "dictionary_comprehension"
             | "generator_expression" => {
-                let mut targets = HashSet::new();
+                let mut targets = HashSet::default();
                 let mut first = None;
                 for i in 0..c.named_child_count() {
                     let Some(f) = c.named_child(i) else { continue };
@@ -2277,8 +2277,9 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], recv: bool, out: &mut PyShadows
     let Some(body) = scope.child_by_field_name("body") else {
         return;
     };
-    let (mut rebound, mut hidden, mut same) = (HashSet::new(), HashSet::new(), HashSet::new());
-    let mut global = HashSet::new();
+    let (mut rebound, mut hidden, mut same) =
+        (HashSet::default(), HashSet::default(), HashSet::default());
+    let mut global = HashSet::default();
     if let Some(p) = scope.child_by_field_name("parameters") {
         py_bind(p, src, true, &mut hidden);
     }
@@ -2324,7 +2325,7 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], recv: bool, out: &mut PyShadows
         if target.is_none() {
             return true;
         }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         py_plain_targets(target, src, &mut names);
         if let Some(value) = c
             .child_by_field_name("right")
@@ -2374,7 +2375,7 @@ fn py_shadowed(shadows: &PyShadows, name: &str, at: usize) -> bool {
 
 /// D-236: the names the body of `func` binds anew in its own scope. Imports are not among them.
 fn py_rebound(func: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     super::builder::walk(func.child_by_field_name("body"), |c| {
         match c.kind() {
             "lambda" => return false,
@@ -2478,7 +2479,7 @@ fn py_fixture_params(
     }
     marks.extend(held);
     let mut patched = 0;
-    let mut given: HashSet<String> = HashSet::new();
+    let mut given: HashSet<String> = HashSet::default();
     let mut unread = false;
     for m in marks {
         super::builder::walk(Some(m), |c| {
@@ -2515,7 +2516,7 @@ fn py_fixture_params(
         });
     }
     if unread {
-        return HashSet::new();
+        return HashSet::default();
     }
     let rebound = py_rebound(func, src);
     (py_plain_params(func, src).into_iter())
@@ -2562,7 +2563,7 @@ fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
     }
     // The locals of the fixture's own scope, as py_local_typer types them; a parameter without
     // an annotation and a `+=` leave none.
-    let mut types: HashMap<String, String> = HashMap::new();
+    let mut types: HashMap<String, String> = HashMap::default();
     for p in py_plain_params(func, src) {
         bind_type(&mut types, &p, "");
     }
@@ -2590,7 +2591,7 @@ fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
     }
     let mut own = py_rebound(func, src);
     own.extend(py_plain_params(func, src));
-    let mut found: HashSet<String> = HashSet::new();
+    let mut found: HashSet<String> = HashSet::default();
     for v in returned {
         let t = match v.kind() {
             "call" => Some(field_text(v, "function", src)).filter(|t| !own.contains(&first(t))),
@@ -2700,12 +2701,12 @@ fn py_is_call_or_store(a: Node<'_>) -> bool {
 /// module singleton): name -> `Ctor`.
 /// The second set is the names bound once, to an object (`py_is_object`).
 fn py_singletons(root: Node<'_>, src: &[u8]) -> (HashMap<String, String>, HashSet<String>) {
-    let mut count: HashMap<String, u32> = HashMap::new();
-    let mut typ: HashMap<String, String> = HashMap::new();
-    let mut objects: HashSet<String> = HashSet::new();
+    let mut count: HashMap<String, u32> = HashMap::default();
+    let mut typ: HashMap<String, String> = HashMap::default();
+    let mut objects: HashSet<String> = HashSet::default();
     for i in 0..root.child_count() {
         let Some(st) = root.child(i) else { continue };
-        let mut names: HashSet<String> = HashSet::new();
+        let mut names: HashSet<String> = HashSet::default();
         py_binds(st, src, false, &mut names);
         for n in names {
             *count.entry(n).or_default() += 1;
@@ -2816,9 +2817,9 @@ impl Py<'_> {
         if let Some(f) = self.py_fields.get(&class.start_byte()) {
             return Rc::clone(f);
         }
-        let mut fields: HashMap<String, String> = HashMap::new();
+        let mut fields: HashMap<String, String> = HashMap::default();
         // #741: field -> what its class name is read as
-        let mut froms: HashMap<String, PyRead> = HashMap::new();
+        let mut froms: HashMap<String, PyRead> = HashMap::default();
         // what the class name is read as outside the methods: the import of the module
         let outer = |name: &str| PyRead {
             val: (self.py_mods.as_ref().and_then(|m| m.get(name)))
@@ -2841,7 +2842,7 @@ impl Py<'_> {
                 continue;
             }
             // The method's locals as py_local_typer types them: a name bound twice is "".
-            let mut params: HashMap<String, String> = HashMap::new();
+            let mut params: HashMap<String, String> = HashMap::default();
             let ret = |f: Node<'_>| py_call_ret(m, f, src, &self.py_scoped);
             let mods = py_body_imports(m, src);
             let read = |name: &str| match mods.get(name).filter(|v| v.contains(':')) {
@@ -2852,7 +2853,7 @@ impl Py<'_> {
                 None => outer(name),
             };
             // local -> what its class name is read as
-            let mut locals: HashMap<String, PyRead> = HashMap::new();
+            let mut locals: HashMap<String, PyRead> = HashMap::default();
             for part in ["parameters", "body"] {
                 super::builder::walk(m.child_by_field_name(part), |c| {
                     if matches!(
@@ -2972,10 +2973,10 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
 /// thing, and that nothing else binds there, to what it names (`py_import_names`); true when that
 /// is one import outside any block (D-367). `None` is Go's nil map.
 fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>> {
-    let mut mods: HashMap<String, PyImported> = HashMap::new();
+    let mut mods: HashMap<String, PyImported> = HashMap::default();
     // #742: the names an `except` clause sets to None.
-    let mut fallback: HashSet<String> = HashSet::new();
-    let mut bound: HashSet<String> = HashSet::new();
+    let mut fallback: HashSet<String> = HashSet::default();
+    let mut bound: HashSet<String> = HashSet::default();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
         // `parent()` walks down from the root: ask it of imports alone, or it is quadratic.
@@ -3039,8 +3040,8 @@ fn py_add_paths(st: Node<'_>, src: &[u8], out: &mut PyPaths) {
 
 /// The [`PyPaths`] of the module.
 fn py_module_paths(root: Node<'_>, src: &[u8]) -> PyPaths {
-    let mut out = PyPaths::new();
-    let mut bound: HashSet<String> = HashSet::new();
+    let mut out = PyPaths::default();
+    let mut bound: HashSet<String> = HashSet::default();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
         if matches!(c.kind(), "import_statement" | "import_from_statement") {
@@ -3095,10 +3096,10 @@ struct PyBinding {
 /// D-366 (upstream `_python_module_bindings`): the statements that bind each name of the module,
 /// those in blocks included. A def, class and lambda are scopes of their own.
 fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBinding>> {
-    let mut out: HashMap<String, Vec<PyBinding>> = HashMap::new();
+    let mut out: HashMap<String, Vec<PyBinding>> = HashMap::default();
     let mut stack = vec![(root, Rc::new(PyPlace::default()))];
     while let Some((n, place)) = stack.pop() {
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         let (mut import, mut enter) = (false, true);
         match n.kind() {
             "function_definition" | "class_definition" => {
@@ -3202,7 +3203,7 @@ impl PyCount {
 /// D-366 (upstream `_python_import_stays_bound`): each import of the module that is not what
 /// leaves its name bound, as `ImportAlias::lost`.
 fn py_lost_imports(bindings: &HashMap<String, Vec<PyBinding>>) -> HashMap<(u32, String), u32> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for (name, all) in bindings {
         let mut all: Vec<&PyBinding> = all.iter().collect();
         if !all.iter().any(|b| b.import) {
@@ -3216,8 +3217,8 @@ fn py_lost_imports(bindings: &HashMap<String, Vec<PyBinding>>) -> HashMap<(u32, 
         // The bindings after the one in work that run: all, those in each part of a statement,
         // those in all its branches or `except` clauses.
         let mut later = 0;
-        let mut in_part: HashMap<(u32, PyPart), PyCount> = HashMap::new();
-        let mut in_all: HashMap<u32, PyCount> = HashMap::new();
+        let mut in_part: HashMap<(u32, PyPart), PyCount> = HashMap::default();
+        let mut in_all: HashMap<u32, PyCount> = HashMap::default();
         all.sort_by_key(|b| std::cmp::Reverse(b.at));
         for b in &all {
             let parts = &b.place.parts;
@@ -3273,7 +3274,7 @@ fn py_rebound_classes(
     src: &[u8],
     bindings: &HashMap<String, Vec<PyBinding>>,
 ) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
         let def = matches!(c.kind(), "function_definition" | "class_definition");
@@ -3297,8 +3298,8 @@ fn py_rebound_classes(
 /// D-366 (upstream `_python_annotation_bindings`): each name of a top-level import that the last
 /// top-level statement binding it sets to a name or a dotted name.
 fn py_renamed(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut imported = HashSet::new();
-    let mut out: HashMap<String, String> = HashMap::new();
+    let mut imported = HashSet::default();
+    let mut out: HashMap<String, String> = HashMap::default();
     for i in 0..root.named_child_count() {
         let Some(st) = root.named_child(i) else {
             continue;
@@ -3309,7 +3310,7 @@ fn py_renamed(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
         }) {
             continue;
         }
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         py_binds(st, src, false, &mut names);
         let to = st
             .named_child(0)
@@ -3447,7 +3448,7 @@ fn py_read_merge(reads: &mut HashMap<String, PyRead>, key: &str, read: PyRead) -
 /// What the imports inside the body of func, not in a def or class of it, bind each name to; ""
 /// for two things.
 fn py_body_imports(func: Node<'_>, src: &[u8]) -> HashMap<String, String> {
-    let mut mods: HashMap<String, String> = HashMap::new();
+    let mut mods: HashMap<String, String> = HashMap::default();
     super::builder::walk(func.child_by_field_name("body"), |c| {
         if matches!(c.kind(), "function_definition" | "class_definition") {
             return false;
@@ -3530,7 +3531,7 @@ fn py_global_binds(scope: Node<'_>, src: &[u8], bound: &mut HashSet<String>) {
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     let mut scopes = vec![scope];
     while let Some(scope) = scopes.pop() {
-        let (mut own, mut global) = (HashSet::new(), HashSet::new());
+        let (mut own, mut global) = (HashSet::default(), HashSet::default());
         let body = scope.child_by_field_name("body");
         walk_kinds(body, mask, |n| match n.kind() {
             "function_definition" | "class_definition" => {
@@ -3866,7 +3867,7 @@ pub(crate) fn set(names: &[&'static str]) -> HashSet<&'static str> {
 /// Go `pyTypeVarNames`: the module-level names bound by `T = TypeVar(...)`, ParamSpec or
 /// TypeVarTuple.
 fn py_type_var_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     for i in 0..root.named_child_count() {
         let Some(a) = root.named_child(i) else {
             continue;

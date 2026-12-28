@@ -4,8 +4,9 @@
 //! D-482: `part of` and a relative URI name a file by path alone ([`bind_files`] settles both
 //! against the corpus). The bare-name stubs are rewired by `razor::rewire_injects`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use gostd::strings::trim_space;
@@ -591,7 +592,7 @@ impl Dart<'_> {
             let (start, end) = m[0].unwrap_or_default();
             let after = head(&self.text[end..], 500).to_string();
             let mut rest = after.as_str();
-            let mut params = HashSet::new();
+            let mut params = HashSet::default();
             if rest
                 .trim_start_matches(gostd::unicode::is_space)
                 .starts_with('<')
@@ -1059,8 +1060,8 @@ pub(crate) fn extract_dart(rel: &str, src: &[u8]) -> Result {
             file: rel.to_string(),
             ..Result::default()
         },
-        seen: HashSet::new(),
-        type_spans: HashMap::new(),
+        seen: HashSet::default(),
+        type_spans: HashMap::default(),
         scanned: 0,
         budget: 0,
     };

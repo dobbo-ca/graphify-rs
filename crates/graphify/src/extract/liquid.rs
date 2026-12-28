@@ -4,8 +4,9 @@
 //! `layout/theme.liquid` at most three levels up, inside the run) a file gives its file node
 //! alone. A scanner, no grammar. `shopify_json.rs` shares the collector [`Out`].
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
@@ -260,7 +261,7 @@ impl Json {
             }
             b'{' if depth < 128 => {
                 let mut o: Vec<(String, Json)> = Vec::new();
-                let mut at: HashMap<String, usize> = HashMap::new();
+                let mut at: HashMap<String, usize> = HashMap::default();
                 d.read_object(|d, k| {
                     let v = Json::read(d, depth + 1)?;
                     // A repeated name keeps its first place and takes the last value.
@@ -423,7 +424,7 @@ pub(super) fn theme_digest(scan: &Scan, rel: &str) -> Option<String> {
 
 pub(super) fn theme_digests(root: &Path, files: &[String]) -> BTreeSet<(String, String)> {
     let scan = Scan::new(root, &[]);
-    let mut dirs = HashSet::new();
+    let mut dirs = HashSet::default();
     files
         .iter()
         .filter(|f| {
@@ -528,7 +529,7 @@ impl Theme {
     pub(super) fn settings(&self) -> Option<&Settings> {
         let read = || {
             let (text, data) = self.read_json(&self.join("config/settings_schema.json"))?;
-            let mut found: HashSet<&str> = HashSet::new();
+            let mut found: HashSet<&str> = HashSet::default();
             let mut stack = vec![&data];
             while let Some(node) = stack.pop() {
                 if let Some(id) = node.get("id").and_then(Json::str)
@@ -596,7 +597,7 @@ impl Theme {
                     (key, 1 + newline.before(at))
                 })
                 .collect();
-            let mut defs = Metafields::new();
+            let mut defs = Metafields::default();
             let mut index = 0;
             for (owner, entries) in &owners {
                 for entry in entries.arr().unwrap_or_default() {
@@ -646,7 +647,7 @@ impl Theme {
     /// first in file order wins.
     fn defines(&self) -> &HashMap<String, (String, i64)> {
         self.defines.get_or_init(|| {
-            let mut found = HashMap::new();
+            let mut found = HashMap::default();
             for (f, asset) in self.sources([".js", ".js.liquid"]) {
                 let Some(text) = self.read(&f).filter(|t| t.contains("customElements")) else {
                     continue;
@@ -679,9 +680,9 @@ impl Theme {
     /// Class name -> (selector node id, file, line) of every `.name` selector the theme defines.
     fn css_classes(&self) -> &Classes {
         self.css.get_or_init(|| {
-            let mut index = Classes::new();
+            let mut index = Classes::default();
             let mut add = |f: &str, css: &str, offset: i64| {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 for (selector, line) in selectors(css) {
                     if let Some(name) = selector.strip_prefix('.')
                         && seen.insert(name.to_string())
@@ -806,7 +807,7 @@ fn find_quoted(body: &str, from: usize, name: &str) -> Option<usize> {
 
 /// Each text between two `"` of `body` from `from` -> the offset of its first opening quote.
 fn quoted(body: &str, from: usize) -> HashMap<&str, usize> {
-    let mut found = HashMap::new();
+    let mut found = HashMap::default();
     let mut quotes = body[from..].match_indices('"').map(|(i, _)| from + i);
     let Some(mut open) = quotes.next() else {
         return found;
@@ -820,7 +821,7 @@ fn quoted(body: &str, from: usize) -> HashMap<&str, usize> {
 
 /// Each `name` of a `"type": "name"` in `body` from `from` -> the offset of the first.
 fn typed(body: &str, from: usize) -> HashMap<&str, usize> {
-    let mut found = HashMap::new();
+    let mut found = HashMap::default();
     for (i, m) in body[from..].match_indices("\"type\"") {
         let rest = body[from + i + m.len()..].trim_start_matches(gostd::unicode::is_space);
         let value = rest.strip_prefix(':').and_then(|r| {
@@ -1023,7 +1024,7 @@ fn strip_liquid(src: &str, zero: bool, drop_schema: bool) -> String {
     let mut depth = 0i64;
     let mut tokens = Tokens::new(src);
     // As in `Out::scan`: search once for an end tag that is missing.
-    let mut unclosed: HashSet<&str> = HashSet::new();
+    let mut unclosed: HashSet<&str> = HashSet::default();
     let emit = |out: &mut String, pos: &mut usize, upto: usize, keep: bool| {
         let chunk = &src[*pos..upto];
         if keep {
@@ -1094,13 +1095,13 @@ impl Out {
         Out {
             b: Builder::new(rel),
             theme,
-            seen: HashSet::new(),
+            seen: HashSet::default(),
             linked: Vec::new(),
             pending: Vec::new(),
-            own_settings: HashMap::new(),
+            own_settings: HashMap::default(),
             block_settings: Vec::new(),
-            static_blocks: HashSet::new(),
-            definitions: HashMap::new(),
+            static_blocks: HashSet::default(),
+            definitions: HashMap::default(),
             blocks_line: None,
             accepts_theme: false,
             want_html: true,
@@ -1282,7 +1283,7 @@ impl Out {
         keys.dedup();
         // Every `"t:` literal of the text with its lines, in one pass.
         let lines = Lines::new(text);
-        let mut literals: HashMap<&str, Vec<i64>> = HashMap::new();
+        let mut literals: HashMap<&str, Vec<i64>> = HashMap::default();
         let mut done = 0;
         for (at, _) in text.match_indices("\"t:") {
             if at < done {
@@ -1345,7 +1346,7 @@ impl Out {
         let own_settings = std::mem::take(&mut self.own_settings);
         let block_settings = std::mem::take(&mut self.block_settings);
         // Block setting id -> the entries of `blocks[]` that declare it.
-        let mut in_blocks: HashMap<&str, Vec<(usize, i64)>> = HashMap::new();
+        let mut in_blocks: HashMap<&str, Vec<(usize, i64)>> = HashMap::default();
         for (i, d) in block_settings.iter().enumerate() {
             for (id, &at) in d {
                 in_blocks.entry(id).or_default().push((i, at));
@@ -1388,8 +1389,8 @@ impl Out {
             }
             (hits, inferred)
         };
-        let mut done = HashSet::new();
-        let mut resolved = HashMap::new();
+        let mut done = HashSet::default();
+        let mut resolved = HashMap::default();
         for (scope, sid, line) in std::mem::take(&mut self.pending) {
             let (hits, inferred) = resolved
                 .entry((scope, sid.clone()))
@@ -1759,7 +1760,7 @@ impl Out {
         };
         let start = find_quoted(body, 0, "presets").unwrap_or(0);
         let (types, lines) = (typed(body, start), Lines::new(body));
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut stack: Vec<(&Json, usize)> = presets.iter().rev().map(|p| (p, 0)).collect();
         while let Some((node, depth)) = stack.pop() {
             if depth > MAX_DEPTH || !matches!(node, Json::Obj(..)) {
@@ -1803,10 +1804,10 @@ impl Out {
         }
         let mut ids = SchemaIds {
             matches: Vec::new(),
-            first_of: HashMap::new(),
+            first_of: HashMap::default(),
             first_line: line,
             counter: 0,
-            own: HashMap::new(),
+            own: HashMap::default(),
             per_block: Vec::new(),
         };
         let (mut at, mut pos) = (line, 0);
@@ -1820,7 +1821,7 @@ impl Out {
         }
         let blocks = data.get("blocks").and_then(Json::arr);
         ids.per_block
-            .resize_with(blocks.map_or(0, <[Json]>::len), HashMap::new);
+            .resize_with(blocks.map_or(0, <[Json]>::len), HashMap::default);
         ids.walk(&data, &mut Vec::new(), 0);
         self.own_settings = ids.own;
         self.block_settings = ids.per_block;
@@ -1886,7 +1887,7 @@ impl Out {
         let mut comment = 0;
         let mut skip_until: Option<&str> = None;
         // A tag with no end after one opener has none after a later one: search once.
-        let mut unclosed: HashSet<&str> = HashSet::new();
+        let mut unclosed: HashSet<&str> = HashSet::default();
         // The start of the HTML not yet handed to `html`.
         let mut seg = 0;
         while let Some((start, close, is_tag)) = tokens.next() {
@@ -2026,7 +2027,7 @@ fn parents_of_block<'a>(index: &'a Index, name: &str) -> Vec<&'a FileInfo> {
 /// The files that render `snippets/<stem>.liquid`, directly or through other snippets.
 fn snippet_callers<'a>(index: &'a Index, stem: &str) -> Vec<&'a FileInfo> {
     let mut callers: Vec<&str> = Vec::new();
-    let mut seen: HashSet<&str> = HashSet::new();
+    let mut seen: HashSet<&str> = HashSet::default();
     let start = format!("snippets/{stem}.liquid");
     let mut todo = vec![start.as_str()];
     while let Some(at) = todo.pop() {
@@ -2056,7 +2057,7 @@ fn snippet_hits(
     let index = theme.index();
     let mut hits = Vec::new();
     let mut sections: Vec<&FileInfo> = Vec::new();
-    let mut placed: HashSet<&str> = HashSet::new();
+    let mut placed: HashSet<&str> = HashSet::default();
     for &i in callers {
         let rel = i.rel.as_str();
         if rel.starts_with("sections/") {

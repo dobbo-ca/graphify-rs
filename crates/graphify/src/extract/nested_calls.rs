@@ -8,7 +8,7 @@
 //! any member does; a call bound here is taken back from the resolver, so a sibling still wins
 //! over a namesake of another file.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 
 use super::builder::Builder;
 use crate::model::{Confidence, Edge, Loc, Relation};
@@ -127,8 +127,8 @@ impl Builder {
     /// Binds the pending calls of the file to the nested methods it declares.
     pub(crate) fn flush_nested_calls(&mut self) {
         let pending = std::mem::take(&mut self.nested.pending);
-        let mut seen: HashSet<(String, String)> = HashSet::new();
-        let mut bound: HashSet<(String, String, Loc)> = HashSet::new();
+        let mut seen: HashSet<(String, String)> = HashSet::default();
+        let mut bound: HashSet<(String, String, Loc)> = HashSet::default();
         for p in pending {
             let Some(tgt) = self
                 .nested

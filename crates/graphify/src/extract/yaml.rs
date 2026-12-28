@@ -9,8 +9,8 @@
 //! read as bash (upstream #5565): the workflow file gets the edges to the scripts they run or
 //! `source`. Nothing is read from disk, so a target that is not in the corpus gives no edge.
 
+use crate::fasthash::{HashMap, HashSet};
 use gostd::strings::{fields, trim_space};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use yaml_rs::{Node, Value};
@@ -97,7 +97,7 @@ fn mapping_pairs(node: &Node) -> Vec<KeyPair> {
         return Vec::new();
     };
     let mut pairs: Vec<KeyPair> = Vec::new();
-    let mut at: HashMap<String, usize> = HashMap::new();
+    let mut at: HashMap<String, usize> = HashMap::default();
     for (k, v) in flat {
         let Some(text) = k.as_scalar().map(str::to_string) else {
             continue;
@@ -310,8 +310,8 @@ pub(crate) fn extract_yaml(rel: &str, src: &[u8]) -> Option<Result> {
         rel: rel.to_string(),
         stem,
         res: Result::default(),
-        seen_node: HashSet::new(),
-        seen_edge: HashSet::new(),
+        seen_node: HashSet::default(),
+        seen_edge: HashSet::default(),
         pair_count: 0,
     };
     out.add_node(&file_id, &gostd::filepath::base(rel), line(1));
@@ -525,7 +525,7 @@ impl Out {
                 // The step as a script in its working directory, so its paths resolve there.
                 let virtual_rel = gostd::path::join(&[&repo, wd, "__step__.sh"]);
                 let up = wd.split('/').filter(|s| !s.is_empty()).map(|_| "..");
-                let vars = HashMap::from([(
+                let vars = HashMap::from_iter([(
                     "GITHUB_WORKSPACE".to_string(),
                     up.collect::<Vec<_>>().join("/"),
                 )]);

@@ -1,6 +1,6 @@
 //! Port of `golang.go`. Filled by graphify-rs-ihc.24.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
@@ -86,7 +86,7 @@ pub(crate) fn extract_go(rel: &str, src: &[u8]) -> Option<Result> {
             return Some(res);
         }
     }
-    go_file(rel, src, src, &HashMap::new(), &HashSet::new())
+    go_file(rel, src, src, &HashMap::default(), &HashSet::default())
 }
 
 /// The end of the comment or literal that starts at the byte i, else i + 1.
@@ -224,8 +224,8 @@ fn go_file(
         let mut b = Builder::new(rel);
         b.go_method_tparams.clone_from(tparams);
 
-        let mut rets: HashMap<String, String> = HashMap::new();
-        let mut local_types: HashSet<String> = HashSet::new();
+        let mut rets: HashMap<String, String> = HashMap::default();
+        let mut local_types: HashSet<String> = HashSet::default();
         // Go `b.goPkgs`: per-file state, kept here rather than on `Builder`.
         let pkgs = go_pkg_paths(&kids, src);
         // D-263: first what the file has with nothing blanked, then what comes back, which so takes
@@ -524,7 +524,7 @@ impl Builder {
         pkgs: &HashMap<String, String>,
         types: &HashSet<String>,
     ) {
-        let no_skip = HashSet::new();
+        let no_skip = HashSet::default();
         // The type of a const block's running `iota` sequence; a spec with no type and no
         // value repeats the one before it. An enum member is a const of such a type. Only a
         // type named by a bare identifier starts a sequence: `time.Duration` is not a type
@@ -612,7 +612,7 @@ impl Builder {
         let file_id = self.file_id.clone();
         self.go_calls(n, &file_id, "", src, rets);
         let before = self.res.type_refs.len();
-        let no_skip = HashSet::new();
+        let no_skip = HashSet::default();
         walk(Some(n), |c| {
             match c.kind() {
                 "func_literal" => return false,
@@ -987,9 +987,9 @@ impl Builder {
             at: u32,
         }
         let mut sites: Vec<Site<'_>> = Vec::new();
-        let mut types: HashMap<String, String> = HashMap::new();
+        let mut types: HashMap<String, String> = HashMap::default();
         // Type names and variables that the function declares in a way `types` does not follow.
-        let mut unsure: HashSet<String> = HashSet::new();
+        let mut unsure: HashSet<String> = HashSet::default();
         // The receiver's name is declared again outside the receiver list.
         let mut rebound = false;
         let recv_span = func
@@ -1001,7 +1001,7 @@ impl Builder {
             decls.add(p, None);
         }
         // D-263: a value of one of these types has a method of no type of the corpus.
-        let mut no_types: HashSet<String> = HashSet::new();
+        let mut no_types: HashSet<String> = HashSet::default();
         if let Some(names) = self.go_method_tparams.get(&func.start_byte()) {
             for p in names {
                 decls.add(p.clone(), None);
@@ -1516,7 +1516,7 @@ fn go_spec_types<'t>(
 
 /// The type parameters the receiver of the method n names (`T` of `func (g *Gen[T]) M()`).
 fn go_receiver_type_params(n: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     walk(n.child_by_field_name("receiver"), |c| {
         if c.kind() == "type_arguments" {
             out = go_type_params(Some(c), "type_identifier", src);
@@ -1546,7 +1546,7 @@ fn go_receiver_type(n: Node<'_>, src: &[u8]) -> String {
 /// Go `goTypeParams` returns the names of kind under a type parameter list or a
 /// receiver's type arguments.
 fn go_type_params(n: Option<Node<'_>>, kind: &str, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     walk(n, |cv| {
         if cv.kind() == kind {
             out.insert(node_text(cv, src).into_owned());
@@ -1558,7 +1558,7 @@ fn go_type_params(n: Option<Node<'_>>, kind: &str, src: &[u8]) -> HashSet<String
 
 /// Go `goPkgPaths` maps the name each import binds in the file to its import path.
 fn go_pkg_paths(kids: &[Node<'_>], src: &[u8]) -> HashMap<String, String> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     for &d in kids {
         if d.kind() != "import_declaration" {
             continue;

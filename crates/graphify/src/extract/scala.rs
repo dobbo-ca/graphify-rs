@@ -4,7 +4,7 @@
 //! `scalaBounds` and `scalaTypeRefs`; each is ported with an explicit stack in the same visit
 //! order (plan hazard "Stack depth").
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -37,7 +37,7 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
 
 /// The names of the types this file gives a node: top-level ones and those in braced packages.
 fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut stack: Vec<Node<'_>> = (0..root.child_count())
         .filter_map(|i| root.child(i))
         .collect();
@@ -63,7 +63,7 @@ type Span = (u32, u32);
 /// #931: the bytes in which each name bound in the function with the body `body` is a parameter, a
 /// local or a member of a local type, and the bytes of the local types that can inherit others.
 fn scala_locals(body: Option<Node<'_>>, src: &[u8]) -> (HashMap<String, Vec<Span>>, Vec<Span>) {
-    let mut out: HashMap<String, Vec<Span>> = HashMap::new();
+    let mut out: HashMap<String, Vec<Span>> = HashMap::default();
     let mut open = Vec::new();
     let Some(top) = body.and_then(|b| b.parent()) else {
         return (out, open);
@@ -143,7 +143,7 @@ fn scala_extension_receiver(n: Node<'_>, src: &[u8]) -> Option<String> {
         return None;
     }
     let name = node_text(t, src).into_owned();
-    (!scala_type_params(n, &HashSet::new(), src).contains(&name)).then_some(name)
+    (!scala_type_params(n, &HashSet::default(), src).contains(&name)).then_some(name)
 }
 
 impl Builder {
@@ -153,10 +153,10 @@ impl Builder {
         let mut stack = vec![n];
         while let Some(n) = stack.pop() {
             match n.kind() {
-                "function_definition" => self.scala_func(n, &HashSet::new(), src),
+                "function_definition" => self.scala_func(n, &HashSet::default(), src),
                 "extension_definition" => {
                     self.nested.scope.clear();
-                    self.scala_extension(n, local, &HashSet::new(), src)
+                    self.scala_extension(n, local, &HashSet::default(), src)
                 }
                 "class_definition" | "object_definition" | "trait_definition"
                 | "enum_definition" | "package_object" | "given_definition" => {
@@ -167,7 +167,7 @@ impl Builder {
                 // from the file (`extractors/engine.py:11374`).
                 "val_definition" | "var_definition" | "type_definition" => {
                     let id = self.file_id.clone();
-                    let skip = scala_type_params(n, &HashSet::new(), src);
+                    let skip = scala_type_params(n, &HashSet::default(), src);
                     self.scala_type_refs(&id, n.child_by_field_name("type"), &skip, src);
                 }
                 "package_clause" => {
@@ -831,8 +831,8 @@ fn scala_receiver_table(
     body: Option<Node<'_>>,
     src: &[u8],
 ) -> HashMap<String, Vec<String>> {
-    let mut table: HashMap<String, Vec<String>> = HashMap::new();
-    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut table: HashMap<String, Vec<String>> = HashMap::default();
+    let mut ambiguous: HashSet<String> = HashSet::default();
     let mut bind = |name: String, t: Option<Vec<String>>| {
         let Some(t) = t else { return };
         if name.is_empty() || ambiguous.contains(&name) {
@@ -864,7 +864,7 @@ fn scala_receiver_table(
             let t = scala_type_segs(n.child_by_field_name("type"), src).or_else(|| {
                 n.child_by_field_name("value")
                     .filter(|v| v.kind() == "instance_expression")
-                    .and_then(|v| scala_recv(Some(v), &HashMap::new(), src, 0))
+                    .and_then(|v| scala_recv(Some(v), &HashMap::default(), src, 0))
                     .map(|r| r.0)
             });
             bind(node_text(pat, src).into_owned(), t);
@@ -877,7 +877,7 @@ fn scala_receiver_table(
 /// Go `scalaNested` returns the names of the types nested in the template body. They have no
 /// node, so a ref to one must not bind to a namesake.
 fn scala_nested(body: Option<Node<'_>>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut stack: Vec<Node<'_>> = body.into_iter().collect();
     while let Some(body) = stack.pop() {
         for i in 0..body.named_child_count() {

@@ -6,8 +6,8 @@
 //! grammar's error recovery makes of a malformed or script-style file (a top-level `def`, `void`
 //! after a `def`, a closure read as a call) is not reproduced.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -509,7 +509,7 @@ impl G<'_> {
                 (l.to_string(), n.id.to_string())
             })
             .collect();
-        let mut pairs = HashSet::new();
+        let mut pairs = HashSet::default();
         for (caller, callee, loc) in self.calls.take() {
             match by_label.get(&callee) {
                 Some(t) => {
@@ -588,7 +588,7 @@ impl G<'_> {
             }
         };
         // A type argument naming the type itself is a self reference, which draws no edge.
-        let mut skip = HashSet::from([name.clone()]);
+        let mut skip = HashSet::from_iter([name.clone()]);
         let mut h = self.ws(ne);
         if self.m.get(h) == Some(&b'<') {
             let e = self.close(h);
@@ -600,7 +600,7 @@ impl G<'_> {
             h = e;
         }
         self.supertypes(b, &id, h, bs, loc, &skip);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (a, l) in anns {
             if seen.insert(a.clone()) {
                 stub(b, &id, a, "references", "attribute", line(*l));

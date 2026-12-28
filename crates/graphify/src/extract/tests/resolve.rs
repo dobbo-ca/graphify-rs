@@ -1,6 +1,7 @@
 //! graphify-go `internal/extract/resolve_test.go`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -230,7 +231,7 @@ fn test_resolve_receiver_calls() {
         "rust foreign type",
         &[(
             "a.rs",
-            "struct Config;\nimpl Config { fn new() -> Config { Config } }\nfn a() { let _m = HashMap::new(); }\nfn b() { let _c = Config::new(); }\n",
+            "struct Config;\nimpl Config { fn new() -> Config { Config } }\nfn a() { let _m = HashMap::default(); }\nfn b() { let _c = Config::new(); }\n",
         )],
         &[c("b()", "Config.new()")],
         &[c("a()", "Config.new()")],
@@ -539,7 +540,7 @@ fn test_resolve_receiver_calls() {
 #[test]
 fn test_self_target_cyclic_inherits() {
     let ids = ["a", "b", "c", "d", "e", "f"];
-    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut supers: HashMap<String, Vec<String>> = HashMap::default();
     for c in ids {
         for o in ids {
             if o != c {
@@ -553,10 +554,10 @@ fn test_self_target_cyclic_inherits() {
             "a",
             "missing",
             false,
-            &HashMap::new(),
+            &HashMap::default(),
             &supers,
-            &HashSet::new(),
-            [&HashSet::new(); 2],
+            &HashSet::default(),
+            [&HashSet::default(); 2],
         );
         let _ = tx.send(got);
     });
@@ -953,13 +954,13 @@ fn holds_path_matches_whole_parts() {
         "src/b.rs",
         "",
     ] {
-        let paths = HashSet::from([p.to_string(), "other.rs".to_string()]);
+        let paths = HashSet::from_iter([p.to_string(), "other.rs".to_string()]);
         for file in ["src/a/b.rs", "b.rs", "/src/a/b.rs", "src/axb.rs"] {
             let scan = (paths.iter()).any(|p| format!("/{file}/").contains(&format!("/{p}/")));
             assert_eq!(holds_path(&paths, file), scan, "{p} in {file}");
         }
     }
-    assert!(!holds_path(&HashSet::new(), "src/a/b.rs"));
+    assert!(!holds_path(&HashSet::default(), "src/a/b.rs"));
 }
 
 /// #763: what type references of several files share (the pair of a mixin, the stub of a bare

@@ -5,8 +5,8 @@
 //!
 //! Go keeps `rubyMethods` on its one `builder`; here it is a field of [`Rb`], beside a `Builder`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -59,9 +59,9 @@ fn ruby_requires(name: &str) -> bool {
 /// Go `extractRuby`: `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, ruby::language(), |root| {
-        let mut ruby_methods = HashSet::new();
-        let mut own = HashSet::new();
-        let mut members = HashSet::new();
+        let mut ruby_methods = HashSet::default();
+        let mut own = HashSet::default();
+        let mut members = HashSet::default();
         walk_kinds(Some(root), mask(&RUBY_METHOD_KINDS), |nv| {
             let name = field_text(nv, "name", src);
             if let Some(t) = enclosing_type(nv) {
@@ -79,7 +79,7 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
             ns: Vec::new(),
             singleton: false,
             module_fn: false,
-            types: HashMap::new(),
+            types: HashMap::default(),
         };
         rb.walk(root, None, false, src);
         rb.late_nodes(root, src);
@@ -494,7 +494,7 @@ impl Rb {
             return;
         };
         // Parameters and assigned locals shadow same-named methods.
-        let mut locals: HashSet<String> = HashSet::new();
+        let mut locals: HashSet<String> = HashSet::default();
         if let Some(m) = body.parent() {
             add_idents(m.child_by_field_name("parameters"), src, &mut locals);
         }
@@ -747,7 +747,7 @@ impl RbConsts {
 pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
     let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
     // last segment -> (path, id) of each class
-    let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
     for r in ruby() {
         let mut consts: HashSet<&str> = r.rust_only.iter().map(String::as_str).collect();
         for id in &r.rb_classes {
@@ -763,7 +763,7 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
         }
     }
     // (class or module, name) -> the method it is called on for
-    let mut methods: HashMap<(&str, &str), &str> = HashMap::new();
+    let mut methods: HashMap<(&str, &str), &str> = HashMap::default();
     for r in ruby() {
         let fns: HashMap<&str, &str> = (r.defs.iter().filter(|d| d.is_static))
             .map(|d| (d.id.as_str(), d.name.as_str()))
@@ -782,7 +782,7 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             .map(|n| (n.id.as_str(), n.label.as_str()))
             .collect();
         // class or module, method -> the one around it; "" when bodies of it are in two.
-        let mut outer: HashMap<&str, &str> = HashMap::new();
+        let mut outer: HashMap<&str, &str> = HashMap::default();
         for e in
             (r.edges.iter()).filter(|e| matches!(e.relation, Relation::CONTAINS | Relation::METHOD))
         {

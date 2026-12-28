@@ -4,7 +4,7 @@
 //! handlers, and the `*ViewModel` class a view names or implies (with its CommunityToolkit
 //! generated members), come from the C# files of the project.
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
@@ -512,7 +512,7 @@ struct CodeBehind {
 fn code_behind(scan: Option<&Scan>, rel: &str, class_name: Option<&str>) -> CodeBehind {
     let mut cb = CodeBehind {
         class: None,
-        methods: HashMap::new(),
+        methods: HashMap::default(),
         method_edges: Vec::new(),
     };
     let Some((cs, src)) = scan.and_then(|s| codebehind(s, rel)) else {
@@ -553,7 +553,7 @@ fn code_behind(scan: Option<&Scan>, rel: &str, class_name: Option<&str>) -> Code
             .collect::<Vec<_>>();
         at > 0 && EVENT_SIGNATURE.match_string(&snippet.join(" "))
     };
-    let mut methods = HashMap::new();
+    let mut methods = HashMap::default();
     for n in &res.nodes {
         if method_ids
             .as_ref()
@@ -592,8 +592,8 @@ pub(crate) fn extract_xaml_in(scan: Option<&Scan>, rel: &str, src: &[u8]) -> Opt
             file: rel.to_string(),
             ..Result::default()
         },
-        seen_nodes: HashSet::new(),
-        seen_edges: HashSet::new(),
+        seen_nodes: HashSet::default(),
+        seen_edges: HashSet::default(),
     };
     let file_id = make_id(&[rel]);
     let root_id = make_id(&[stem, &tree.local]);
@@ -664,7 +664,7 @@ pub(crate) fn extract_xaml_in(scan: Option<&Scan>, rel: &str, src: &[u8]) -> Opt
         vm_names = inferred_view_models(view.as_deref());
         vm_confidence = Confidence::INFERRED;
     }
-    let mut members: HashMap<String, Node> = HashMap::new();
+    let mut members: HashMap<String, Node> = HashMap::default();
     if let (false, Some(scan)) = (vm_names.is_empty(), scan) {
         let mut by_id: Vec<Node> = Vec::new();
         for n in view_model_nodes(scan, rel, &vm_names) {

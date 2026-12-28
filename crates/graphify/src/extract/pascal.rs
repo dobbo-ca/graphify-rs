@@ -8,8 +8,8 @@
 //! `u\tmodule id\tline\tunit`, `b\tclass id\tline\tbase` and `c\tcaller id\tline\tcallee`.
 //! Tests: `src/extract/tests/pascal.rs`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use gostd::strings::{to_lower as lower, trim_space};
@@ -336,11 +336,11 @@ struct Callees {
 impl Callees {
     fn new(recs: &[Rec], edges: &[Edge], module_id: &str) -> Callees {
         let mut c = Callees {
-            bases: HashMap::new(),
-            class_procs: HashMap::new(),
-            module_procs: HashMap::new(),
-            global_procs: HashMap::new(),
-            owner: HashMap::new(),
+            bases: HashMap::default(),
+            class_procs: HashMap::default(),
+            module_procs: HashMap::default(),
+            global_procs: HashMap::default(),
+            owner: HashMap::default(),
         };
         for e in edges.iter().filter(|e| e.relation == Relation::INHERITS) {
             c.bases
@@ -382,7 +382,7 @@ impl Callees {
             if let Some(r) = Self::one(self.class_procs.get(owner).and_then(|m| m.get(name))) {
                 return r;
             }
-            let mut seen: HashSet<&str> = HashSet::new();
+            let mut seen: HashSet<&str> = HashSet::default();
             let mut queue: std::collections::VecDeque<&String> = self
                 .bases
                 .get(owner)
@@ -456,7 +456,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
         ..Result::default()
     };
     let seen: RefCell<HashSet<String>> = RefCell::default();
-    let mut seen_edges: HashSet<(String, String, Relation)> = HashSet::new();
+    let mut seen_edges: HashSet<(String, String, Relation)> = HashSet::default();
     let add_node = |res: &mut Result, id: &str, label: &str, n: i64| {
         if seen.borrow_mut().insert(id.to_string()) {
             res.nodes.push(Node {
@@ -620,7 +620,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
 
     // Calls inside the file; a name it cannot place goes to `pascal_resolve` (`raw_calls`).
     let callees = Callees::new(&recs, &res.edges, &module_id);
-    let mut seen_calls: HashSet<(String, String)> = HashSet::new();
+    let mut seen_calls: HashSet<(String, String)> = HashSet::default();
     for r in &recs {
         for m in CALL.find_all_submatch_index(&r.body, -1) {
             let s = m[0].unwrap().0;

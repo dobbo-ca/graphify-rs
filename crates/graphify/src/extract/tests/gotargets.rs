@@ -1,7 +1,8 @@
 //! graphify-go `internal/extract/gotargets_test.go`. It tests `importTargets`, `goModDir`,
 //! `keep` and `contains` (`resolve.go`), so it is ported here and not with the Go extractor.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::fasthash::HashMap;
+use std::collections::BTreeMap;
 
 use crate::extract::Imp;
 use crate::extract::resolve::{Corpus, contains, go_mod_dir, import_targets, keep};
@@ -20,7 +21,7 @@ fn test_go_import_targets_match_per_import_filter() {
             go_mods.insert(dir.to_string(), ["m", "m", "n"][rng.intn(3)].to_string());
         }
         let mut files: Vec<String> = Vec::new();
-        let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::new();
+        let mut go_pkgs: HashMap<String, Vec<String>> = HashMap::default();
         let mut i = 0;
         while i < 1 + rng.intn(30) {
             let dir = [".", "a", "b", "a/vendor/x", "c"][rng.intn(5)];
@@ -36,7 +37,7 @@ fn test_go_import_targets_match_per_import_filter() {
             }
             i += 1;
         }
-        let mut shared: HashMap<[String; 2], Vec<String>> = HashMap::new();
+        let mut shared: HashMap<[String; 2], Vec<String>> = HashMap::default();
         for _ in 0..60 {
             let im = Imp {
                 file: files[rng.intn(files.len())].clone(),

@@ -4,7 +4,7 @@
 //!
 //! PowerShell ignores case, so ids are plain (`Get-Data` and `get-data` are one function).
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 use std::rc::Rc;
 
 use arborist::Node;
@@ -130,7 +130,7 @@ pub(crate) fn extract_powershell(rel: &str, src: &[u8]) -> Option<Result> {
                 (to_lower(name), n.id.to_string())
             })
             .collect();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let file_id = b.file_id.clone();
         for (caller, body, class) in &d.bodies {
             calls(

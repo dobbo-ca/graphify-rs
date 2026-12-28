@@ -7,8 +7,8 @@
 //! closure `of` that memo's `of` method is (a path to its `File`), so this file does not
 //! depend on a type `resolve.rs` has not got yet.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use super::extract::{Imp, Result, TypeRef};
 use super::idsalt::FileIds;
@@ -78,15 +78,15 @@ impl<'a> JsMods<'a> {
             corpus,
             local,
             id_file,
-            defaults: HashMap::new(),
-            default_objs: HashMap::new(),
-            reex: HashMap::new(),
-            renamed: HashMap::new(),
-            spaces: HashMap::new(),
+            defaults: HashMap::default(),
+            default_objs: HashMap::default(),
+            reex: HashMap::default(),
+            renamed: HashMap::default(),
+            spaces: HashMap::default(),
             by_file: None,
-            exp: HashMap::new(),
-            values: HashSet::new(),
-            memo: HashMap::new(),
+            exp: HashMap::default(),
+            values: HashSet::default(),
+            memo: HashMap::default(),
         };
         for r in results {
             if !js_like(&r.file) {
@@ -225,7 +225,7 @@ impl<'a> JsMods<'a> {
         if let Some(id) = self.memo.get(&key) {
             return id.clone();
         }
-        let id = self.find(file, name, ws, &mut HashSet::new());
+        let id = self.find(file, name, ws, &mut HashSet::default());
         self.memo.insert(key, id.clone());
         id
     }
@@ -396,7 +396,7 @@ impl<'a> JsMods<'a> {
     /// graphify-rs-0gc.41: maps each local name a default import of `r` binds to the methods of
     /// the anonymous default object literal it imports.
     pub(crate) fn default_objs(&mut self, r: &Result) -> HashMap<String, HashMap<String, String>> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         for im in r.imps.iter().filter(|im| !im.export) {
             let Some(local) = im.names.iter().find_map(|n| n.strip_prefix("default as ")) else {
                 continue;
@@ -413,7 +413,7 @@ impl<'a> JsMods<'a> {
     /// `const m = require('./m')`) to the file it names. #863: also `import { ns }` of an
     /// `export * as ns from './m'`.
     pub(crate) fn modules(&mut self, r: &Result, ws: bool) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         for im in r.imps.iter().filter(|im| !im.export) {
             if self.spaces.is_empty() && !im.names.iter().any(|n| n.starts_with("* as ")) {
                 continue;
@@ -441,7 +441,7 @@ impl<'a> JsMods<'a> {
     /// #863: the names `r` binds by an import that leads to no file of the corpus, at once or by
     /// a barrel's explicit re-export.
     pub(crate) fn outside(&mut self, r: &Result) -> HashSet<String> {
-        let mut out = HashSet::new();
+        let mut out = HashSet::default();
         for im in r.imps.iter().filter(|im| !im.export) {
             let target = self.target(im).map(|(t, _)| t);
             for n in &im.names {
@@ -490,7 +490,7 @@ impl<'a> JsMods<'a> {
 
     /// Go `bound`: maps the local names `r`'s named imports bind to their definitions.
     pub(crate) fn bound(&mut self, r: &Result) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         self.each(r, false, &mut |im, local, id, _| {
             if !im.export && !id.is_empty() {
                 out.insert(local.to_string(), id.to_string());
@@ -502,7 +502,7 @@ impl<'a> JsMods<'a> {
     /// Go `aliases`: maps (file, local name) to the definition of every name a file imports: a
     /// barrel can export it under a name no definition has.
     pub(crate) fn aliases(&mut self) -> HashMap<[String; 2], String> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let results = self.results;
         for r in results {
             if js_like(&r.file) {
@@ -518,7 +518,7 @@ impl<'a> JsMods<'a> {
 
     /// D-240: what only a workspace package binds, beside `aliases`, which stays as it is.
     pub(crate) fn workspace_names(&mut self, aliases: &HashMap<[String; 2], String>) -> WsNames {
-        let mut out = WsNames::new();
+        let mut out = WsNames::default();
         let results = self.results;
         for r in results {
             if !js_like(&r.file) {

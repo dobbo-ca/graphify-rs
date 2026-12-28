@@ -1,7 +1,8 @@
 //! Port of `cargo.go`: the Cargo workspace pass (`--cargo`). Filled by
 //! graphify-rs-ihc.17.
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fasthash::HashSet;
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::Path;
@@ -220,7 +221,7 @@ fn load_toml(path: &str) -> std::result::Result<Table, Error> {
 /// `Cargo.toml` under an expanded `[workspace].members` glob, as paths joined on `root`.
 fn member_manifest_paths(root: &str, root_data: &Table) -> std::result::Result<Vec<String>, Error> {
     let mut paths = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut add = |p: String| {
         if seen.insert(p.clone()) {
             paths.push(p);

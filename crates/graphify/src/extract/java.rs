@@ -3,9 +3,10 @@
 //! under its enclosing type. Methods are registered under their bare name so `x.method()` call
 //! sites resolve.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -36,7 +37,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
         let mut b = Builder::new(rel);
         b.java_names = Rc::new(JavaNames::new(root, src));
         // Go `javaRets` (a map on the builder): method id -> declared return type.
-        let mut rets: HashMap<String, String> = HashMap::new();
+        let mut rets: HashMap<String, String> = HashMap::default();
 
         java_walk(&mut b, &mut rets, root, src);
         b.flush_fields();
@@ -48,7 +49,7 @@ pub(crate) fn extract_java(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
         // Upstream's nested types that have no node shadow namesakes.
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mask = *JAVA_SHADOW_KINDS.get().expect("register_kinds");
         walk_kinds(Some(root), mask, |n| {
             if n.parent().is_some_and(|p| p.kind() != "program") && !java_has_node(n) {
@@ -93,7 +94,7 @@ fn java_function(b: &mut Builder, rets: &mut HashMap<String, String>, m: Node<'_
     }
     let id = b.id(&[&name]);
     b.def(&id, &name, &format!("{name}()"), line(m));
-    let skip = java_type_params(m, src, &HashSet::new());
+    let skip = java_type_params(m, src, &HashSet::default());
     let anon = java_anon_classes(m.child_by_field_name("body"));
     java_calls(b, m.child_by_field_name("body"), &id, &anon, src);
     java_anon(b, rets, &id, &anon, &skip, src);
@@ -196,7 +197,7 @@ fn java_type(
     if outer.is_some() {
         b.java_nested.insert(name.clone());
     }
-    let skip = java_type_params(n, src, outer.map_or(&HashSet::new(), |o| o.2));
+    let skip = java_type_params(n, src, outer.map_or(&HashSet::default(), |o| o.2));
     java_supertypes(b, &type_id, n, &skip, src);
     java_annotations(b, &type_id, n, &skip, src);
     if n.kind() == "record_declaration" {
@@ -741,7 +742,7 @@ fn java_enum_constant(
     if let Some(args) = n.child_by_field_name("arguments") {
         java_code_calls(b, type_id, n.parent(), args, src);
     }
-    let none = HashSet::new();
+    let none = HashSet::default();
     for i in 0..n.child_count() {
         let Some(body) = n.child(i) else { continue };
         if body.kind() != "class_body" {
@@ -1140,7 +1141,7 @@ impl JavaScope<'_> {
 pub(crate) type Overloads = HashMap<String, Vec<(String, usize, bool)>>;
 
 pub(crate) fn java_overloads(results: &[Cow<'_, Result>]) -> Overloads {
-    let mut out = Overloads::new();
+    let mut out = Overloads::default();
     for r in results {
         for s in &r.java_ovl {
             let mut p = s.split(' ');
@@ -1162,7 +1163,7 @@ pub(crate) fn java_overloads(results: &[Cow<'_, Result>]) -> Overloads {
 /// D-242: method id (the first of an overload group) -> the parameter count and varargs of each of
 /// its overloads.
 pub(crate) fn java_arities(results: &[Cow<'_, Result>]) -> HashMap<String, Vec<(usize, bool)>> {
-    let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::new();
+    let mut out: HashMap<String, Vec<(usize, bool)>> = HashMap::default();
     for s in results.iter().flat_map(|r| &r.java_ovl) {
         let p: Vec<&str> = s.split(' ').collect();
         if let ["a", id, a] | ["m", id, _, a] = p[..] {
@@ -1376,8 +1377,8 @@ fn java_own_receivers(
     src: &[u8],
 ) -> HashMap<String, Option<String>> {
     let field = |name: &str| fields.and_then(|all| all.get(name));
-    let mut own: HashMap<String, String> = HashMap::new();
-    let mut ambiguous: HashSet<String> = HashSet::new();
+    let mut own: HashMap<String, String> = HashMap::default();
+    let mut ambiguous: HashSet<String> = HashSet::default();
     fn bind(own: &mut HashMap<String, String>, amb: &mut HashSet<String>, name: String, t: String) {
         if t.is_empty() || amb.contains(&name) {
             return;
@@ -1562,7 +1563,7 @@ fn java_type_variable(n: Node<'_>, name: &str, src: &[u8]) -> bool {
                 | "record_declaration"
                 | "method_declaration"
                 | "constructor_declaration"
-        ) && java_type_params(x, src, &HashSet::new()).contains(name)
+        ) && java_type_params(x, src, &HashSet::default()).contains(name)
         {
             return true;
         }
@@ -2022,7 +2023,7 @@ const JAVA_LANG_ANNOTATIONS: [&str; 5] = [
 /// Go `javaAnnotations`: records the annotations in the modifiers of declaration `n`, and the
 /// class literals in their arguments, once per name. A qualified annotation keeps its whole name.
 fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<String> = HashSet::default();
     let before = b.res.type_refs.len();
     for i in 0..n.named_child_count() {
         let Some(mods) = n.named_child(i) else {
@@ -2118,7 +2119,7 @@ pub(crate) fn resolve_java_chains(
             continue;
         }
         let argc = if ovl.is_empty() {
-            HashMap::new()
+            HashMap::default()
         } else {
             java_argc(r)
         };
@@ -2141,8 +2142,8 @@ pub(crate) fn resolve_java_chains(
         return Vec::new();
     }
 
-    let mut rets: HashMap<String, String> = HashMap::new(); // method id -> declared return type
-    let mut types: HashMap<String, Vec<String>> = HashMap::new(); // type name -> its definitions
+    let mut rets: HashMap<String, String> = HashMap::default(); // method id -> declared return type
+    let mut types: HashMap<String, Vec<String>> = HashMap::default(); // type name -> its definitions
     for r in results {
         for s in &r.java_rets {
             let (id, t) = s.split_once(' ').unwrap_or((s, ""));
@@ -2167,8 +2168,8 @@ pub(crate) fn resolve_java_chains(
             types.extend(owners.map(|t| (t.to_string(), Vec::new())));
         }
     }
-    let mut parent: HashMap<&str, &str> = HashMap::new(); // nested type node -> its owner
-    let mut node_label: HashMap<&str, &str> = HashMap::new();
+    let mut parent: HashMap<&str, &str> = HashMap::default(); // nested type node -> its owner
+    let mut node_label: HashMap<&str, &str> = HashMap::default();
     for r in results {
         for n in &r.nodes {
             node_label.insert(&n.id, &n.label);
@@ -2181,8 +2182,8 @@ pub(crate) fn resolve_java_chains(
             }
         }
     }
-    let mut node_file: HashMap<String, String> = HashMap::new(); // candidate type node -> its file
-    let mut label: HashMap<String, String> = HashMap::new();
+    let mut node_file: HashMap<String, String> = HashMap::default(); // candidate type node -> its file
+    let mut label: HashMap<String, String> = HashMap::default();
     // A Rust const is not a type; a nested Python or Kotlin class (D-235, D-394) is no rival
     // of a Java one; nor is an anonymous class (D-242), labelled with its base.
     let anon = results
@@ -2211,7 +2212,7 @@ pub(crate) fn resolve_java_chains(
         }
     }
     // The types that each type extends or implements.
-    let mut heritage: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut heritage: HashMap<&str, Vec<&str>> = HashMap::default();
     for p in edges {
         for e in p {
             if matches!(e.relation, Relation::INHERITS | Relation::IMPLEMENTS) {
@@ -2268,7 +2269,7 @@ pub(crate) fn resolve_java_chains(
         out
     };
     // The definitions of a type name in one file: a name such as `Builder` has many.
-    let mut in_file: HashMap<(&str, &str), Vec<&String>> = HashMap::new();
+    let mut in_file: HashMap<(&str, &str), Vec<&String>> = HashMap::default();
     for (name, defs) in types.iter().filter(|(_, defs)| defs.len() > 1) {
         for id in defs {
             let file = node_file.get(id).map_or("", String::as_str);
@@ -2277,7 +2278,7 @@ pub(crate) fn resolve_java_chains(
     }
     // #931: the types of a name and the package or type that declares them, for the names of more
     // than one definition.
-    let mut declared: HashMap<(&str, String), Vec<&String>> = HashMap::new();
+    let mut declared: HashMap<(&str, String), Vec<&String>> = HashMap::default();
     for (name, defs) in types.iter().filter(|(_, defs)| defs.len() > 1) {
         for id in defs.iter().filter(|id| !id.starts_with('#')) {
             let file = node_file.get(id).map_or("", String::as_str);
@@ -2410,7 +2411,7 @@ pub(crate) fn resolve_java_chains(
         }
         class.to_string()
     };
-    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::default();
     for (id, p) in &parent {
         children.entry(p).or_default().push(id);
     }
@@ -2425,7 +2426,7 @@ pub(crate) fn resolve_java_chains(
         let mut class = class_of(near);
         // Bounded so ids that own each other can't hang.
         for _ in 0..64 {
-            let (mut level, mut seen) = (vec![class.as_str()], HashSet::new());
+            let (mut level, mut seen) = (vec![class.as_str()], HashSet::default());
             while !level.is_empty() {
                 let mut hits: Vec<&str> = (level.iter())
                     .filter_map(|t| children.get(t))
@@ -2483,7 +2484,7 @@ pub(crate) fn resolve_java_chains(
     // is none.
     let method_of = |t: &str, name: &str| -> Option<String> {
         let mut hits: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut frontier: Vec<String> = vec![t.to_string()];
         while let Some(nid) = frontier.pop() {
             if !seen.insert(nid.clone()) {
@@ -2514,7 +2515,7 @@ pub(crate) fn resolve_java_chains(
     // D-566: the declared type of the field `name` of the class `t`, or of its nearest base with
     // one, and the class that declares it. An enum constant has the type "=".
     let field_on = |t: &str, name: &str| -> Option<(String, String)> {
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         let mut level = vec![t.to_string()];
         while !level.is_empty() {
             let mut next = Vec::new();
@@ -2616,7 +2617,7 @@ pub(crate) fn resolve_java_chains(
     };
 
     let mut hits: Vec<(usize, String)> = Vec::new(); // chain index, target
-    let mut pairs: HashMap<(String, String), bool> = HashMap::new(); // caller, target -> already linked
+    let mut pairs: HashMap<(String, String), bool> = HashMap::default(); // caller, target -> already linked
     for (i, ch) in chains.iter().enumerate() {
         let mut m = if ch.c.recv.is_empty() {
             bare(&ch.c)

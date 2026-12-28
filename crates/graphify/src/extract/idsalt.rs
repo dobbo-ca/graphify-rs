@@ -2,8 +2,8 @@
 //! salted id, so `a.js`'s class `Js` and the file `a_js.js` (both `a_js_js`) stay two nodes.
 //! Tests: `src/extract/tests/idsalt.rs`.
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use gostd::strings::to_lower;
 use gostd::unicode::{is_letter, is_number};
@@ -19,7 +19,7 @@ use crate::model::{Edge, Node, Relation, Text};
 pub(crate) fn salt_file_collisions<'a>(
     results: &[Cow<'a, Result>],
 ) -> Option<Vec<Cow<'a, Result>>> {
-    let mut owner: HashMap<&str, usize> = HashMap::new();
+    let mut owner: HashMap<&str, usize> = HashMap::default();
     for (i, r) in results.iter().enumerate() {
         // The first node is the file's own; a hand-made result with no file has none.
         if let Some(n) = r.nodes.first().filter(|_| !r.file.is_empty()) {
@@ -44,7 +44,7 @@ pub(crate) fn salt_file_collisions<'a>(
     // node of another file holds (`X` of `a-b.rb` and `class X` of `a_b.rb`; the XAML property of
     // an `[ObservableProperty]` field), or the stub another file's type reference may make: it
     // never takes the place of that node.
-    let mut late: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut late: HashMap<&str, Vec<usize>> = HashMap::default();
     for (i, r) in results.iter().enumerate() {
         if matches!(langfamily::of(&r.file), "ruby" | "jvm" | "dotnet") {
             for id in &r.rust_only {
@@ -53,7 +53,7 @@ pub(crate) fn salt_file_collisions<'a>(
         }
     }
     if !late.is_empty() {
-        let mut taken: HashSet<(usize, &str)> = HashSet::new();
+        let mut taken: HashSet<(usize, &str)> = HashSet::default();
         for (j, r) in results.iter().enumerate() {
             let nodes = r.nodes.iter().map(|n| Cow::from(n.id.as_str()));
             let stubs = r.type_refs.iter().filter(|t| t.stub);
@@ -108,7 +108,7 @@ pub(crate) fn salt_file_collisions<'a>(
         .filter(|n| n.file_type == "concept")
         .map(|n| n.id.as_str())
         .collect();
-    let mut md_owner: HashMap<&str, usize> = HashMap::new();
+    let mut md_owner: HashMap<&str, usize> = HashMap::default();
     for (i, r) in results.iter().enumerate() {
         for n in r.nodes.iter().filter(markdown) {
             let id = n.id.as_str();
@@ -124,7 +124,7 @@ pub(crate) fn salt_file_collisions<'a>(
     // #535, #707: files whose paths fold to one id (`grpc/grpc.h` and `grpc++/grpc++.h`,
     // `pkg/__main__.py` and `pkg/main.py`) each take a salted file id, as upstream; resolve
     // reads it back through [`FileIds`].
-    let mut files: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut files: HashMap<&str, Vec<usize>> = HashMap::default();
     for (i, r) in results.iter().enumerate() {
         if let Some(n) = r.nodes.first()
             && n.id == make_id(&[path_of(r)])
@@ -133,8 +133,8 @@ pub(crate) fn salt_file_collisions<'a>(
         }
     }
     // The path of each file that moves, to its new id; and each (path, old id) that does.
-    let mut moved: HashMap<&str, String> = HashMap::new();
-    let mut gone: HashMap<(&str, &str), String> = HashMap::new();
+    let mut moved: HashMap<&str, String> = HashMap::default();
+    let mut gone: HashMap<(&str, &str), String> = HashMap::default();
     let file = |i: usize| path_of(&results[i]);
     for (id, same) in files {
         if same.iter().any(|&i| file(i) != file(same[0])) {
@@ -152,7 +152,7 @@ pub(crate) fn salt_file_collisions<'a>(
                 continue;
             }
             let prefix = format!("{id}_");
-            let mut holders: HashMap<&str, Vec<usize>> = HashMap::new();
+            let mut holders: HashMap<&str, Vec<usize>> = HashMap::default();
             for &i in &same {
                 for n in &results[i].nodes {
                     if n.id.starts_with(&prefix) && *n.source_file == *file(i) {
@@ -180,7 +180,7 @@ pub(crate) fn salt_file_collisions<'a>(
         matches!(ext.as_str(), ".robot" | ".resource")
     };
     // id -> the first result that holds it, and whether another file does
-    let mut bare: HashMap<&str, (usize, bool)> = HashMap::new();
+    let mut bare: HashMap<&str, (usize, bool)> = HashMap::default();
     for (i, r) in results.iter().enumerate().filter(|(_, r)| robot(r)) {
         for n in r.nodes.iter().skip(1) {
             let held = bare.entry(&n.id).or_insert((i, false));
@@ -315,7 +315,7 @@ pub(crate) fn merge_cs_partials<'a>(results: &[Cow<'a, Result>]) -> Option<Vec<C
     // (file, location, id, result index) of a half
     type Half<'a> = (&'a str, &'a str, &'a str, usize);
     // (namespace, name`arity) -> its halves
-    let mut groups: HashMap<(&str, &str), Vec<Half<'_>>> = HashMap::new();
+    let mut groups: HashMap<(&str, &str), Vec<Half<'_>>> = HashMap::default();
     for (i, r) in results.iter().enumerate() {
         for p in &r.cs_nested {
             let ["P", id, ns, path] = p.splitn(4, ' ').collect::<Vec<_>>()[..] else {
@@ -405,7 +405,7 @@ pub(crate) fn cs_nested_halves(
     files: &[String],
 ) -> HashMap<String, String> {
     // id -> its namespace and path, `None` when it is no half
-    let mut types: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut types: HashMap<&str, Option<&str>> = HashMap::default();
     for e in results.iter().flat_map(|r| &r.cs_nested) {
         if let ["N", id, path] = e.splitn(3, ' ').collect::<Vec<_>>()[..] {
             let at = types.entry(id).or_insert(Some(path));
@@ -415,11 +415,11 @@ pub(crate) fn cs_nested_halves(
         }
     }
     if types.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
     for r in results {
         // id -> how many nested types of the file have it, less those that are halves
-        let mut others: HashMap<&str, i32> = HashMap::new();
+        let mut others: HashMap<&str, i32> = HashMap::default();
         for e in &r.cs_nested {
             match e.splitn(4, ' ').collect::<Vec<_>>()[..] {
                 ["T", _, _, id] => *others.entry(id).or_default() += 1,
@@ -437,7 +437,7 @@ pub(crate) fn cs_nested_halves(
     }
     let projects = cs_projects(files);
     // project, namespace and path -> (file, location, id) of each half
-    let mut groups: HashMap<(&str, &str), Vec<[&str; 3]>> = HashMap::new();
+    let mut groups: HashMap<(&str, &str), Vec<[&str; 3]>> = HashMap::default();
     for n in results.iter().flat_map(|r| &r.nodes) {
         if let Some(&Some(path)) = types.get(n.id.as_str()) {
             let half = [&*n.source_file, &*n.source_location, &*n.id];
@@ -445,7 +445,7 @@ pub(crate) fn cs_nested_halves(
             groups.entry(key).or_default().push(half);
         }
     }
-    let mut to = HashMap::new();
+    let mut to = HashMap::default();
     for halves in groups.values_mut().filter(|h| h.len() > 1) {
         halves.sort();
         for h in halves.iter() {
@@ -624,7 +624,7 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         .unwrap_or_default();
     let go = langfamily::has_ext(rel, ".go");
     // Python, Kotlin: the spellings of the nested classes, and of the conditional methods.
-    let (mut nested, mut cond) = (HashSet::new(), HashSet::new());
+    let (mut nested, mut cond) = (HashSet::default(), HashSet::default());
     if let Some(r) = (first.as_ref()).filter(|_| langfamily::has_ext(rel, ".py") || is_kotlin(rel))
     {
         let ids = |nested: bool| -> HashSet<&str> {
@@ -649,7 +649,7 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
         let mut ends = raw.match_indices('\0').map(|(i, _)| i).chain([raw.len()]);
         !nested.is_empty() && ends.any(|i| nested.contains(&raw[..i]))
     };
-    let mut spellings: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut spellings: HashMap<&str, Vec<&str>> = HashMap::default();
     for (plain, raw, _) in &recorded {
         let v = spellings.entry(plain).or_default();
         if !v.contains(&raw.as_str()) {

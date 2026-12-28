@@ -1,7 +1,7 @@
 //! Port of upstream 0.9.126 `extractors/apex.py` (D-194): the regexp-based Apex extractor for
 //! `.cls` and `.trigger`. A `.cls` is Apex whatever it holds (upstream has no VB or TeX check).
 
-use std::collections::HashSet;
+use crate::fasthash::HashSet;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -152,7 +152,7 @@ pub(crate) fn extract_apex(rel: &str, src: &[u8]) -> Result {
             file: rel.to_string(),
             ..Result::default()
         },
-        seen: HashSet::new(),
+        seen: HashSet::default(),
     };
     a.node(&file_id, &gostd::filepath::base(rel), 1);
 

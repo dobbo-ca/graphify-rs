@@ -4,9 +4,9 @@
 //!
 //! Go keeps `rsLocal` and `rsTParams` on its builder; here they sit beside a [`Builder`].
 
+use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -72,39 +72,39 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         let mut ex = Ex {
             b: Builder::new(rel),
             src,
-            local: HashSet::new(),
-            stub_ids: HashSet::new(),
-            tparams: HashSet::new(),
-            used: HashMap::new(),
-            roots: HashMap::new(),
+            local: HashSet::default(),
+            stub_ids: HashSet::default(),
+            tparams: HashSet::default(),
+            used: HashMap::default(),
+            roots: HashMap::default(),
             mods: Vec::new(),
-            field_types: HashMap::new(),
-            no_cfg_items: HashSet::new(),
-            type_decls: HashMap::new(),
-            top_decls: HashSet::new(),
+            field_types: HashMap::default(),
+            no_cfg_items: HashSet::default(),
+            type_decls: HashMap::default(),
+            top_decls: HashSet::default(),
             impl_scope: None,
-            layered: HashMap::new(),
-            near_uses: HashMap::new(),
+            layered: HashMap::default(),
+            near_uses: HashMap::default(),
             uses_in: RefCell::default(),
             block_names: RefCell::default(),
             bound_in: RefCell::default(),
-            generic_fields: HashMap::new(),
-            declared: HashMap::new(),
+            generic_fields: HashMap::default(),
+            declared: HashMap::default(),
             impl_args: Vec::new(),
             impl_owner: None,
-            scopes: HashMap::new(),
+            scopes: HashMap::default(),
             mod_depth: 0,
         };
-        let mut mods_at = HashMap::new();
+        let mut mods_at = HashMap::default();
         walk(Some(root), |cv| {
             // A `use` of a module or a function body binds in that scope only: ignored here.
             if cv.kind() == "use_declaration"
                 && cv.parent().is_some_and(|p| p.kind() == "source_file")
             {
                 let arg = cv.child_by_field_name("argument");
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 use_names(arg, src, &mut names);
-                let mut rooted = HashMap::new();
+                let mut rooted = HashMap::default();
                 if let Some(a) = arg {
                     crate_imports(a, None, src, &mut rooted);
                 }
@@ -156,7 +156,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
             }
             true
         });
-        let mut associated = HashMap::new();
+        let mut associated = HashMap::default();
         count_type_decls(root, src, &mut ex.type_decls, &mut associated);
         for (name, n) in associated {
             ex.type_decls.entry(name).or_insert(n);
@@ -411,7 +411,7 @@ fn crate_imports(
     n: Node<'_>,
     prefix: Option<&str>,
     src: &[u8],
-    out: &mut std::collections::HashMap<String, String>,
+    out: &mut crate::fasthash::HashMap<String, String>,
 ) {
     let joined = |p: Node<'_>| match prefix {
         Some(pre) => format!("{pre}::{}", node_text(p, src)),
@@ -542,7 +542,7 @@ fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
 /// Each name that a `use` of the scope `n` binds, with its path in this crate: `db` to `crate::db`
 /// for `use crate::db;`. Empty for a path out of this crate, a `use` under `cfg`, or two paths.
 fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<String, String> {
-    let mut out: HashMap<String, String> = HashMap::new();
+    let mut out: HashMap<String, String> = HashMap::default();
     let mut cfg = false;
     for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
         match c.kind() {
@@ -837,7 +837,7 @@ fn use_in_scope(ups: &[Node<'_>], name: &str, src: &[u8], seen: &UsesIn) -> bool
             return false;
         }
         let (glob, names) = seen.entry(a.start_byte()).or_insert_with(|| {
-            let (mut glob, mut names) = (false, HashSet::new());
+            let (mut glob, mut names) = (false, HashSet::default());
             let depth = mods_in(&ups[at..]);
             let mut items = Vec::new();
             a.children(&mut items);
@@ -910,7 +910,7 @@ fn rs_block_hides(
     src: &[u8],
     seen: &RefCell<HashMap<u32, HashSet<String>>>,
 ) -> bool {
-    let mut names = HashSet::new();
+    let mut names = HashSet::default();
     walk(Some(t), |x| {
         if matches!(x.kind(), "identifier" | "type_identifier") {
             names.insert(node_text(x, src).into_owned());
@@ -928,7 +928,7 @@ fn rs_block_hides(
 
 /// The names for [`rs_block_hides`] of the block `a`.
 fn rs_block_names(a: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut items = Vec::new();
     a.children(&mut items);
     for s in items {
@@ -1354,7 +1354,7 @@ fn rust_bound(
 
 /// Each name that a `let`, a constant, a nested `fn` or one of an `extern` block of the block `a` binds, to the byte it is bound from.
 fn rust_block_binds(a: Node<'_>, src: &[u8]) -> HashMap<String, u32> {
-    let mut out = HashMap::new();
+    let mut out = HashMap::default();
     let mut items = Vec::new();
     a.children(&mut items);
     for s in items {
@@ -1626,12 +1626,12 @@ fn rs_own_path(path: &str, file: &str, depth: usize) -> bool {
 fn rs_no_cfg_items(root: Node<'_>, src: &[u8]) -> HashSet<u32> {
     let mut items = Vec::new();
     root.children(&mut items);
-    let mut out = HashSet::new();
+    let mut out = HashSet::default();
     let mut cfg = false;
     for c in items {
         match c.kind() {
             "attribute_item" => cfg |= rs_names_cfg(c, src),
-            "inner_attribute_item" if rs_names_cfg(c, src) => return HashSet::new(),
+            "inner_attribute_item" if rs_names_cfg(c, src) => return HashSet::default(),
             "line_comment" | "block_comment" => {}
             _ => {
                 if !std::mem::take(&mut cfg) {
@@ -1728,7 +1728,7 @@ fn rs_opens(layers: &str, ops: &[String]) -> bool {
 /// Each type parameter that the items declare to its bounds, `<R: Repo>` and `where R: Repo`. A
 /// `where` clause of any other type (`where Pg: Other`) renames nothing.
 fn rs_bounds<'t>(items: &[Option<Node<'t>>], src: &[u8]) -> HashMap<String, Vec<Node<'t>>> {
-    let mut bounds: HashMap<String, Vec<Node<'t>>> = HashMap::new();
+    let mut bounds: HashMap<String, Vec<Node<'t>>> = HashMap::default();
     for kind in ["type_parameters", "where_clause"] {
         for g in items.iter().flatten() {
             for l in (0..g.named_child_count()).filter_map(|i| g.named_child(i)) {
@@ -1963,7 +1963,7 @@ impl<'s> Known<'s> {
     fn new(scope: &'s Scope) -> Self {
         Known {
             scope,
-            more: HashSet::new(),
+            more: HashSet::default(),
         }
     }
 }
@@ -2384,8 +2384,8 @@ impl Ex<'_> {
     /// declaration_list), then of the nested modules. A `use crate::` counts for the structs of
     /// its own scope only.
     fn rust_field_pass(&mut self, n: Node<'_>) {
-        let mut imports = HashMap::new();
-        let mut bound = HashSet::new();
+        let mut imports = HashMap::default();
+        let mut bound = HashSet::default();
         let mut twice = Vec::new();
         let (mut cfg, mut glob, mut chosen) = (false, false, Vec::new());
         let mods = rs_child_mods(n, self.src);
@@ -2407,7 +2407,7 @@ impl Ex<'_> {
                         glob |= node_text(c, self.src).contains('*');
                         unsure |= cfg && node_text(c, self.src).contains('*');
                         if std::mem::take(&mut cfg) {
-                            let mut names = HashSet::new();
+                            let mut names = HashSet::default();
                             use_names(c.child_by_field_name("argument"), self.src, &mut names);
                             chosen.extend(names);
                         }
@@ -2450,14 +2450,14 @@ impl Ex<'_> {
                         imports.insert(name, format!("{path}\x01{orig}"));
                     }
                 }
-                let mut names = HashSet::new();
+                let mut names = HashSet::default();
                 use_names(Some(arg), self.src, &mut names);
                 twice.extend(names.into_iter().filter_map(|name| bound.replace(name)));
             }
         }
 
         // The types this scope declares: a declaration of another scope never counts.
-        let mut decls: HashSet<String> = HashSet::new();
+        let mut decls: HashSet<String> = HashSet::default();
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i)
                 && matches!(
@@ -2644,7 +2644,7 @@ impl Ex<'_> {
         corpus: &Known<'_>,
         depth: usize,
     ) -> String {
-        let none = HashSet::new();
+        let none = HashSet::default();
         let mut hits = Vec::new();
         for b in bounds {
             if matches!(
@@ -2706,7 +2706,7 @@ impl Ex<'_> {
             return Vec::new();
         };
         let bounds = rs_bounds(&[Some(n)], self.src);
-        let none = HashSet::new();
+        let none = HashSet::default();
         let mut corpus = Known::new(scope);
         for b in bounds.values().flatten() {
             self.glob_known(*b, scope, &mut corpus.more);
@@ -2809,7 +2809,7 @@ impl Ex<'_> {
     /// call there makes ([`RS_MADE`]); `->` the type that `f` returns.
     fn local_types<'t>(&self, f: Node<'t>) -> HashMap<String, String> {
         let src = self.src;
-        let mut out = HashMap::new();
+        let mut out = HashMap::default();
         let item = f
             .parent()
             .and_then(|p| p.parent())
@@ -2819,7 +2819,7 @@ impl Ex<'_> {
         };
         let decls = &scope.decls;
         let bounds = rs_bounds(&[item, Some(f)], src);
-        let none = HashSet::new();
+        let none = HashSet::default();
         let mut corpus = Known::new(scope);
         for b in bounds.values().flatten() {
             self.glob_known(*b, scope, &mut corpus.more);
@@ -2953,7 +2953,7 @@ impl Ex<'_> {
                 .then(|| format!("{RS_MADE}{name}{RS_MADE}{key}"))
         };
         let mut rest = Vec::new();
-        let mut hidden = HashSet::new();
+        let mut hidden = HashSet::default();
         let mut made = Vec::new();
         // The node in work and those around it, down from `f`.
         let mut path: Vec<Node<'t>> = Vec::new();
@@ -3029,7 +3029,7 @@ impl Ex<'_> {
             }
             true
         });
-        let mut again = HashSet::new();
+        let mut again = HashSet::default();
         for p in rest {
             rust_pat_any(Some(p), src, &mut |b| {
                 again.insert(b.to_string());
@@ -3095,7 +3095,7 @@ impl Ex<'_> {
         }
         let own = rust_t_params(
             n.child_by_field_name("type_parameters"),
-            &HashSet::new(),
+            &HashSet::default(),
             self.src,
         );
         let mut known = Known::new(names);

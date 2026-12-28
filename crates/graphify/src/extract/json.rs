@@ -3,7 +3,7 @@
 //! JSON (fixtures, datasets, GeoJSON, API dumps) is skipped: recognition is by file name or a
 //! top-level key probe; a malformed, oversized or non-config file gives an empty result.
 
-use std::collections::HashSet;
+use crate::fasthash::HashSet;
 
 use arborist::Node;
 use arborist_grammars::json::language;
@@ -261,8 +261,8 @@ pub(crate) fn extract_json(rel: &str, src: &[u8]) -> Option<Result> {
         let mut out = Out {
             rel: rel.to_string(),
             res: Result::default(),
-            seen_node: HashSet::from([file_id.clone()]),
-            seen_edge: HashSet::new(),
+            seen_node: HashSet::from_iter([file_id.clone()]),
+            seen_edge: HashSet::default(),
             pair_count: 0,
         };
         out.res.nodes.push(crate::model::Node {
@@ -338,7 +338,7 @@ fn is_config_json(rel: &str, obj: Node<'_>, src: &[u8]) -> bool {
     {
         return true;
     }
-    let mut root_keys = HashSet::new();
+    let mut root_keys = HashSet::default();
     for i in 0..obj.child_count() {
         if let Some(child) = obj.child(i).filter(|c| c.kind() == "pair") {
             root_keys.insert(json_key_text(child, src));

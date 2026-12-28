@@ -3,7 +3,7 @@
 //! same line format (space, tab or pipe separated cells, `...` continuations) by hand.
 //! ponytail: English section and setting names only (no `Language:` files).
 
-use std::collections::{HashMap, HashSet};
+use crate::fasthash::{HashMap, HashSet};
 
 use gostd::strings::{fields, to_lower, trim_space};
 use gostd::unicode::is_space;
@@ -286,7 +286,7 @@ impl Out {
                 }),
                 None => suite_template,
             };
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: HashSet<String> = HashSet::default();
         for s in &block.body {
             if let Some(name) = setting_of(s) {
                 let known = match name.as_str() {
@@ -345,14 +345,14 @@ pub(crate) fn extract_robot(rel: &str, src: &[u8]) -> Option<Result> {
     let resource = crate::langfamily::lang_ext(rel).eq_ignore_ascii_case(".resource");
     let mut o = Out {
         b: Builder::new(rel),
-        seen: HashSet::new(),
+        seen: HashSet::default(),
     };
     let file_id = o.b.file_id.clone();
     let mut section = Section::Other;
     let mut blocks: Vec<Block> = Vec::new();
     let mut open = false;
     let mut suite_template = false;
-    let mut once: HashSet<String> = HashSet::new();
+    let mut once: HashSet<String> = HashSet::default();
     for mut s in statements(text) {
         if s[0].0.starts_with('*') {
             let header = setting(s[0].0.trim_matches(['*', ' ']));
@@ -440,7 +440,7 @@ pub(crate) fn extract_robot(rel: &str, src: &[u8]) -> Option<Result> {
         }
     }
     // Two tests of one name are two nodes, each with its line in the id.
-    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut names: HashMap<&str, usize> = HashMap::default();
     for block in blocks.iter().filter(|b| b.test) {
         *names.entry(block.name).or_default() += 1;
     }
