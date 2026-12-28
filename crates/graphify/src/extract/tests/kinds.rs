@@ -66,6 +66,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("robot", include_str!("../robot.rs")),
     ("resolve", include_str!("../resolve.rs")),
     ("resultjson", include_str!("../resultjson.rs")),
+    ("r", include_str!("../r.rs")),
     ("ruby", include_str!("../ruby.rs")),
     ("rust", include_str!("../rust.rs")),
     ("scala", include_str!("../scala.rs")),

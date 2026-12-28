@@ -808,6 +808,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".ex" | ".exs" => super::elixir::extract_elixir(rel, src),
         ".ml" => super::ocaml::extract_ocaml(rel, src, false),
         ".mli" => super::ocaml::extract_ocaml(rel, src, true),
+        ".r" => super::r::extract_r(rel, src),
         ".ps1" | ".psm1" => super::powershell::extract_powershell(rel, src),
         ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".erl" | ".hrl" | ".escript" => super::erlang::extract_erlang(rel, src),

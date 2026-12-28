@@ -55,6 +55,7 @@ mod pascal_resolve;
 mod php;
 mod powershell;
 mod python;
+mod r;
 mod razor;
 mod resolve;
 mod resultjson;

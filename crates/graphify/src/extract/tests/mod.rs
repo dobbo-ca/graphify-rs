@@ -79,6 +79,7 @@ mod python_shadow;
 mod python_typed_local;
 mod python_uses;
 mod python_values;
+mod r;
 mod rationale_label;
 mod rationale_scan;
 mod razor_apex;

@@ -247,6 +247,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".mm",
     ".ml",
     ".mli",
+    ".r",
     ".md",
     ".mdx",
     ".qmd",
@@ -869,6 +870,7 @@ const SHEBANG_EXTRACTOR_EXT: &[(&str, &str)] = &[
     ("lua", ".lua"),
     ("php", ".php"),
     ("julia", ".jl"),
+    ("Rscript", ".r"),
 ];
 
 /// Upstream `_shebang_interpreter` (D-330): the interpreter basename on a leading `#!` line
