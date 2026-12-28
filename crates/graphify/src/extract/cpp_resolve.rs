@@ -769,7 +769,7 @@ impl<'a> CppTypes<'a> {
                 pre.push_str("::");
             }
             pre.push_str(seg);
-            if !self.inline.contains(&pre) {
+            if !self.inline.contains(pre.as_str()) {
                 out.push(seg);
             }
         }
@@ -1123,7 +1123,7 @@ impl<'a> CppTypes<'a> {
                 if c == named {
                     return true;
                 }
-                if !self.inline.contains(&c.join("::")) {
+                if !self.inline.contains(c.join("::").as_str()) {
                     break;
                 }
                 c.pop();
@@ -1203,9 +1203,9 @@ impl<'a> CppTypes<'a> {
     }
 
     /// Indexes the functions `defs` (name, id, owner, file) for [`CppTypes::ns_callee`].
-    pub(crate) fn index_ns_fns<'a>(
+    pub(crate) fn index_ns_fns<'d>(
         &mut self,
-        defs: impl Iterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+        defs: impl Iterator<Item = (&'d str, &'d str, &'d str, &'d str)>,
     ) {
         if self.scoped.is_empty() {
             return;

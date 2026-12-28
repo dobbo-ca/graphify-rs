@@ -8331,7 +8331,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         let spec = if fam == "native" && c.recv.ends_with('>') {
                             self.cpp.spec(&c.recv)
                         } else {
-                            String::new()
+                            "".into()
                         };
                         let q = match super::cpp::cpp_split_qual(&spec).1 {
                             q if q.contains('<') => q,
