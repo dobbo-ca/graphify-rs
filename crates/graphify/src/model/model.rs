@@ -160,6 +160,7 @@ pub fn context_of(s: &str) -> &'static str {
         "generic_interface",
         "go_to",
         "macro_argument_call",
+        "map",
         "package",
         "parameter_type",
         "partial_type_call",

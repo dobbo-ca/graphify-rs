@@ -20,6 +20,7 @@ mod csharp_resolve;
 mod css;
 mod dart;
 mod dispatch;
+mod dm;
 mod elixir;
 mod erlang;
 #[allow(clippy::module_inception)]
