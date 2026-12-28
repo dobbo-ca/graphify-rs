@@ -5,16 +5,17 @@ use crate::extract::file_from_bytes;
 use crate::extract::tests::util::extract_bytes;
 use crate::ts::with_budget;
 
-/// Go `stallJulia`: makes the julia parser retry one byte without end.
-const STALL_JULIA: &str = "@testset \"t0\" begin\n    @testset \"t1\" begin\n        l2";
+/// Makes the tsx parser retry without end, also in tree-sitter 0.25.10 (arborist-rs
+/// `parse_stops_loop`). Go's julia stall input parses since 0.25.10.
+const STALL: &str = "<>{1=<a:e:a]b 0}y`:{{w(n:nosx.tpe{{}}2:){x:u;`";
 
 #[test]
 fn test_over_budget_keeps_file_node() {
-    let r = extract_bytes("a.jl", STALL_JULIA.as_bytes());
+    let r = extract_bytes("a.tsx", STALL.as_bytes());
     assert!(
         r.over_budget
             && r.nodes.len() == 1
-            && r.nodes[0].source_file == "a.jl"
+            && r.nodes[0].source_file == "a.tsx"
             && r.edges.is_empty(),
         "over_budget {}, nodes {:?}, edges {}; want a stopped parse with the file node only",
         r.over_budget,
@@ -68,8 +69,8 @@ fn test_budget_scales_with_size() {
         "12000 bytes of kotlin \"<\" at a quarter of the limit: parsed, want a stop"
     );
     // A file of 64 KB or more gets the plain limit.
-    let big = format!("{}{STALL_JULIA}", "x = 1\n".repeat(1 << 16));
-    let r = with_budget(65536, || file_from_bytes("a.jl", big.as_bytes()));
+    let big = format!("{}{STALL}", "x = 1;\n".repeat(1 << 16));
+    let r = with_budget(65536, || file_from_bytes("a.tsx", big.as_bytes()));
     assert!(
         r.over_budget && r.nodes.len() == 1,
         "stall after 384 KB: over_budget {}, {} nodes, want a stopped parse",

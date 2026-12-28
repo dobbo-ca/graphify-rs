@@ -10,8 +10,9 @@ use super::core_util::{copy_tree, write_tree};
 use crate::cli::maintenance::maint_util::args;
 use crate::testutil::{TempDir, testdata};
 
-/// Go `stallJulia`: makes the julia parser retry one byte without end.
-const STALL_JULIA: &str = "@testset \"t0\" begin\n    @testset \"t1\" begin\n        l2";
+/// Makes the tsx parser retry without end, also in tree-sitter 0.25.10 (arborist-rs
+/// `parse_stops_loop`). Go's julia stall input parses since 0.25.10.
+const STALL: &str = "<>{1=<a:e:a]b 0}y`:{{w(n:nosx.tpe{{}}2:){x:u;`";
 
 /// `build <root>` with `workers` workers: (stderr, graph.json, GRAPH_REPORT.md).
 fn build(root: &Path, workers: usize) -> (String, String, String) {
@@ -32,28 +33,27 @@ fn build(root: &Path, workers: usize) -> (String, String, String) {
 
 // Go runs the build at GOMAXPROCS 1 and 8; the worker count is a parameter here (plan R5). The
 // budget is Go's default, 65536, which `ts::budget` gives when GRAPHIFY_PARSE_BUDGET is unset.
-// Also needs julia (graphify-rs-ihc.38) for the stall.
 #[test]
 // cli test (ihc.20): needs resolve
 fn test_parse_budget_same_at_any_gomaxprocs() {
     let mut want: Option<(String, String)> = None;
     for procs in [1, 8] {
         let root = TempDir::new();
-        let t_jl = format!("{STALL_JULIA}\n");
+        let t_tsx = format!("{STALL}\n");
         write_tree(
             root.path(),
             &[
-                ("s.jl", STALL_JULIA),
-                ("t.jl", &t_jl),
+                ("s.tsx", STALL),
+                ("t.tsx", &t_tsx),
                 ("a.go", "package p\n\nfunc A() { B() }\n"),
                 ("b.go", "package p\n\nfunc B() {}\n"),
             ],
         );
         let (stderr, graph, report) = build(root.path(), procs);
-        let (s, t) = (stderr.find("s.jl"), stderr.find("t.jl"));
+        let (s, t) = (stderr.find("s.tsx"), stderr.find("t.tsx"));
         assert!(
             stderr.matches("warning: skipped").count() == 2 && s.is_some() && t.is_some() && s < t,
-            "GOMAXPROCS {procs}: stderr = {stderr:?}, want s.jl then t.jl"
+            "GOMAXPROCS {procs}: stderr = {stderr:?}, want s.tsx then t.tsx"
         );
         let r = root.path().to_str().expect("UTF-8 temp path");
         // the report's header names the root's basename (D-631), which differs for each run

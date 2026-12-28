@@ -6,10 +6,11 @@ mod common;
 
 use common::{TempDir, ok_in, read, s};
 
-/// Go `stallJulia`: makes the julia parser retry one byte without end.
-const STALL_JULIA: &str = "@testset \"t0\" begin\n    @testset \"t1\" begin\n        l2";
+/// Makes the tsx parser retry without end, also in tree-sitter 0.25.10 (arborist-rs
+/// `parse_stops_loop`). Go's julia stall input parses since 0.25.10.
+const STALL: &str = "<>{1=<a:e:a]b 0}y`:{{w(n:nosx.tpe{{}}2:){x:u;`";
 
-const BUDGET_WARNING: &str = "  warning: skipped s.jl (parser made no progress, GRAPHIFY_PARSE_BUDGET=65536; 0 turns the limit off)\n";
+const BUDGET_WARNING: &str = "  warning: skipped s.tsx (parser made no progress, GRAPHIFY_PARSE_BUDGET=65536; 0 turns the limit off)\n";
 const BUDGET_LINE: &str = "- 1 file(s) skipped: parser made no progress (GRAPHIFY_PARSE_BUDGET)\n";
 
 /// Go `runOut`: `graphify <cmd> <root>` with the budget; (stdout, stderr, graph.json, report).
@@ -27,12 +28,11 @@ fn run_out(root: &TempDir, cmd: &str, budget: &str) -> (String, String, String, 
     )
 }
 
-// Also needs julia (graphify-rs-ihc.38) for the stall.
 #[test]
 // cli test (ihc.20): needs resolve
 fn test_parse_budget_end_to_end() {
     let root = TempDir::new();
-    root.write("s.jl", STALL_JULIA);
+    root.write("s.tsx", STALL);
     root.write("a.go", "package p\n\nfunc A() { B() }\n\nfunc B() {}\n");
 
     let (_, stderr, graph, report) = run_out(&root, "build", "65536");
@@ -41,7 +41,7 @@ fn test_parse_budget_end_to_end() {
         report.contains(&format!("AMBIGUOUS\n{BUDGET_LINE}")),
         "build: report lacks {BUDGET_LINE:?}:\n{report}"
     );
-    for want in [r#""label":"A()""#, r#""label":"B()""#, r#""label":"s.jl""#] {
+    for want in [r#""label":"A()""#, r#""label":"B()""#, r#""label":"s.tsx""#] {
         assert!(graph.contains(want), "build: graph.json lacks {want}");
     }
 
@@ -67,7 +67,7 @@ fn test_parse_budget_end_to_end() {
     run_out(&root, "update", "65536");
 
     // A fixed file is parsed and no longer reported.
-    root.write("s.jl", "function f()\nend\n");
+    root.write("s.tsx", "function f() {}\n");
     let (stdout, stderr, graph2, report2) = run_out(&root, "update", "65536");
     assert!(
         stdout.contains("(1 reparsed, 1 reused") && stderr.is_empty(),
@@ -79,7 +79,7 @@ fn test_parse_budget_end_to_end() {
     );
 
     // A good file that turns into a stopped one loses nodes without --force.
-    root.write("s.jl", STALL_JULIA);
+    root.write("s.tsx", STALL);
     let (stdout, stderr, graph2, report2) = run_out(&root, "update", "65536");
     assert!(
         stdout.contains("(1 reparsed, 1 reused") && stderr == BUDGET_WARNING,
