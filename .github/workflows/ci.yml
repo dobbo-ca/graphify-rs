@@ -221,7 +221,21 @@ jobs:
           buildkitd-config-inline: |
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
+      # The diff first: this one build runs the Go side and the Rust compile at the same time (one
+      # after the other, the job came near 5 minutes). The export below is then from the builder.
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: ci/Dockerfile
+          target: graphify-parity
+          push: false
+          outputs: type=cacheonly
+          cache-from: |
+            type=gha,scope=graphify-rs-graphify-parity
+            type=gha,scope=graphify-rs-gate-go
+          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphify-parity' || '' }}
+      - if: ${{ !cancelled() }}
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
           file: ci/Dockerfile
@@ -231,17 +245,9 @@ jobs:
           cache-from: type=gha,scope=graphify-rs-gate-go
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
       - id: gate-go
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with: { name: graphify-gate-go, path: gate-go-out, if-no-files-found: error }
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: ci/Dockerfile
-          target: graphify-parity
-          push: false
-          outputs: type=cacheonly
-          cache-from: type=gha,scope=graphify-rs-graphify-parity
-          cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-graphify-parity' || '' }}
       # graphdiff: node and edge sets, Go against Rust, with parity/graphdiff/allow.toml (empty
       # today, so it passes exactly when the byte diff above does). It runs even when the byte diff
       # fails, so the log shows whether each difference is a recorded one. Read the step
