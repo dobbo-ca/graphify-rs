@@ -63,6 +63,8 @@ pub(super) struct JsNews {
     hides: HashMap<Span, HashMap<String, bool>>,
     /// #862: per scope other than the file, the classes declared in it.
     classes: HashMap<Span, HashSet<String>>,
+    /// The start byte of every declarator of a `var`.
+    vars: HashSet<u32>,
     /// Names that hold a module: `import * as ns`, and what is read from a module.
     modules: HashSet<String>,
     /// What each variable and property (`.x`) of the file holds, made by [`JsNews::held`].
@@ -123,19 +125,23 @@ fn annotated_class(n: Node<'_>, field: &str, src: &[u8]) -> Option<String> {
 /// The specifier of `require('./m')`, the value `v` of the declarator `d`, when `d` is not at
 /// module level: there the `require` is an import with names of its own (D-091).
 fn local_require(d: Node<'_>, v: Node<'_>, src: &[u8]) -> Option<String> {
-    let mut p = d.parent()?.parent()?;
-    if p.kind() == "export_statement" {
-        p = p.parent()?;
+    // The value first: nearly every one is no `require`, and `Node::parent` is slow.
+    if v.kind() != "call_expression"
+        || node_text(v.child_by_field_name("function")?, src) != "require"
+    {
+        return None;
     }
     let args = v.child_by_field_name("arguments")?;
     let arg = args.named_child(0).filter(|a| a.kind() == "string")?;
     let spec = unquote(&node_text(arg, src));
-    (p.kind() != "program"
-        && v.kind() == "call_expression"
-        && args.named_child_count() == 1
-        && node_text(v.child_by_field_name("function")?, src) == "require"
-        && spec.starts_with('.'))
-    .then_some(spec)
+    if args.named_child_count() != 1 || !spec.starts_with('.') {
+        return None;
+    }
+    let mut p = d.parent()?.parent()?;
+    if p.kind() == "export_statement" {
+        p = p.parent()?;
+    }
+    (p.kind() != "program").then_some(spec)
 }
 
 /// Every name a binding or assignment pattern holds. A property or element target
@@ -380,7 +386,7 @@ impl JsNews {
 
     /// Records what the declarator `n` in `at` hides.
     fn hide_declarator(&mut self, n: Node<'_>, at: Span, src: &[u8]) {
-        let Some((nm, decl)) = n.child_by_field_name("name").zip(n.parent()) else {
+        let Some(nm) = n.child_by_field_name("name") else {
             return;
         };
         let value = n.child_by_field_name("value");
@@ -393,6 +399,7 @@ impl JsNews {
         if !names.iter().any(|x| is_class_name(x)) {
             return;
         }
+        let Some(decl) = n.parent() else { return };
         // A class of a namespace, and a class value of the file, is still the class.
         let holder = holder(decl);
         if matches!(holder, Some("internal_module" | "module"))
@@ -484,11 +491,18 @@ impl JsNews {
                     self.modules.insert(node_text(nm, src).into_owned());
                 }
             }
+            "variable_declaration" => {
+                for i in 0..n.named_child_count() {
+                    if let Some(c) = n.named_child(i)
+                        && c.kind() == "variable_declarator"
+                    {
+                        self.vars.insert(c.start_byte());
+                    }
+                }
+            }
             "variable_declarator" => {
                 // `var` hoists to the function; `let` and `const` stay in their block.
-                let is_var = n
-                    .parent()
-                    .is_some_and(|p| p.kind() == "variable_declaration");
+                let is_var = self.vars.contains(&n.start_byte());
                 let at = if is_var { func } else { scope };
                 self.declarator(n, at, src);
                 self.hide_declarator(n, at, src);
