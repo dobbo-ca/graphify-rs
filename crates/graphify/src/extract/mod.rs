@@ -65,6 +65,7 @@ mod ruby;
 mod rust;
 mod scala;
 mod shopify_json;
+mod solidity;
 mod sql;
 pub(crate) use sql::is_schema_id;
 mod swift;

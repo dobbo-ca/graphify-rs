@@ -574,6 +574,9 @@ pub struct Result {
     /// `u line caller callee n..` a bare one that sees the scopes `n`, and before it `s n name..`
     /// for each: the modules that scope imports.
     pub ex_refs: Vec<String>,
+    /// What [`super::solidity::bind`] reads of a Solidity file, split by tabs: `n` the facts of a
+    /// node, `u` a `using` directive, `t` an edge to a type by name and `c` a call.
+    pub sol_refs: Vec<String>,
     /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
     pub path_refs: Vec<String>,
     /// #924: what a JSON config names by path, split by tabs: `e node loc path` for a relative
@@ -633,6 +636,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     razor_injects => "RazorInjects" omitempty,
     jl_base => "JlBase" omitempty,
     ex_refs => "ExRefs" omitempty,
+    sol_refs => "SolRefs" omitempty,
     path_refs => "PathRefs" omitempty,
     json_refs => "JsonRefs" omitempty,
 });
@@ -816,6 +820,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".erl" | ".hrl" | ".escript" => super::erlang::extract_erlang(rel, src),
         ".f" | ".f90" | ".f95" | ".f03" | ".f08" => super::fortran::extract_fortran(rel, src),
+        ".sol" => super::solidity::extract_solidity(rel, src),
         ".swift" => super::swift::extract_swift(rel, src),
         // The file's own bytes, decoded as upstream decodes them (the cp1252 fallback).
         ".dart" => Some(super::dart::extract_dart(rel, raw)),

@@ -106,3 +106,4 @@
 .f95 fortran
 .f03 fortran
 .f08 fortran
+.sol solidity

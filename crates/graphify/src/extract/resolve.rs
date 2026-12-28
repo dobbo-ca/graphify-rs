@@ -801,13 +801,14 @@ fn resolve_all(
                     }
                     continue;
                 }
-                // One definition in both branches of an #ifdef is one candidate.
+                // One definition in both branches of an #ifdef is one candidate. Only an id seen
+                // before is looked for: a file can have 100,000 definitions of one name.
+                let seen = id_file.insert(d.id, d.file).is_some();
                 let l = (local.entry(d.file).or_default().entry(d.name)).or_default();
-                if !contains(l, &d.id) {
+                if !seen || !contains(l, &d.id) {
                     l.push(d.id);
                     global.entry(d.name).or_default().push(d.id);
                 }
-                id_file.insert(d.id, d.file);
                 if d.is_abstract && !d.owner.is_empty() && has_ext(&d.file, ".go") {
                     abs_go.insert(d.id, d.owner);
                 }
@@ -3259,6 +3260,7 @@ fn resolve_all(
     super::ocaml::bind_stubs(results, &mut nodes, &mut edges);
     super::r::bind(results, &mut nodes, &mut edges);
     super::fortran::bind(results, &mut nodes, &mut edges);
+    super::solidity::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);

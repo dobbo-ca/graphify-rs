@@ -92,6 +92,7 @@ mod resultjson;
 mod robot;
 mod rust_made_recv;
 mod self_recursion;
+mod solidity;
 mod sourceless_stubs;
 mod sql;
 mod swift;
