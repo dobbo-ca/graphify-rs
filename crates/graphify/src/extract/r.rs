@@ -15,7 +15,6 @@ use super::builder::{Builder, line, node_text, parse_root, walk};
 use super::extract::{Def, Imp, Result};
 use super::idsalt::FileIds;
 use crate::idutil::make_id;
-use crate::langfamily;
 use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation, Text};
 
 const CLASS_CONSTRUCTORS: [&str; 3] = ["R6Class", "setRefClass", "ggproto"];
@@ -327,7 +326,7 @@ impl<'t> R<'t, '_> {
                         loc: line(call),
                         rel: true,
                         from_import: true,
-                        up: vec![String::new()],
+                        up: vec![SOURCE.into()],
                         ..Imp::default()
                     });
                 }
@@ -479,9 +478,13 @@ impl<'t> R<'t, '_> {
     }
 }
 
+/// The `up` of a `source()` import. No shell import has it: an Rscript and a shell script can both
+/// have no extension.
+const SOURCE: &str = "source()";
+
 /// Whether `im` is a `source()`: an extensionless script (a shebang) can be of any language.
 pub(crate) fn is_source(im: &Imp) -> bool {
-    langfamily::of(&im.file) == "r" || im.from_import && im.up == [""]
+    im.from_import && im.up == [SOURCE]
 }
 
 /// `src` for the grammar, whose scanner reads each `r"(` without its `)"` to the end of the file.
