@@ -1046,6 +1046,25 @@ fn read_hyperedges_skips_a_bom() {
     assert_eq!(crate::export::read_hyperedges(&path).len(), 1);
 }
 
+// #764: the tail alone answers for an empty set, and a longer file is still read for one that is not.
+#[test]
+fn read_hyperedges_of_a_file_longer_than_the_tail() {
+    let dir = crate::testutil::TempDir::new();
+    let path = dir.path().join("graph.json");
+    let long = " ".repeat(128 << 10);
+    for (doc, want) in [
+        (
+            format!("{{\"hyperedges\":[{{\"id\":\"h\"}}],{long}\"x\":1}}"),
+            1,
+        ),
+        (format!("{{{long}\"hyperedges\":[{{\"id\":\"h\"}}]}}"), 1),
+        (format!("{{{long}\"hyperedges\":[]}}"), 0),
+    ] {
+        std::fs::write(&path, doc).expect("write");
+        assert_eq!(crate::export::read_hyperedges(&path).len(), want);
+    }
+}
+
 // #872: a Markdown reference writes its predicates as upstream's `declared_predicates`.
 #[test]
 fn test_link_declared_predicates() {

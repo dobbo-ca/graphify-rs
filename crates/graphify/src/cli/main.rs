@@ -1093,6 +1093,8 @@ pub(crate) fn write_outputs(
         }
         communities
     };
+    // As after resolve: the threads of build and cluster keep their free pages (#764).
+    trim_heap();
     let commit = git_head(Path::new(root));
 
     // Anti-shrink guard first, before any output is written: on a refused shrink every output
