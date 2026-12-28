@@ -13,7 +13,8 @@ use std::borrow::Cow;
 use super::extract::{Imp, Result, TypeRef};
 use super::idsalt::FileIds;
 use super::resolve::{
-    Corpus, NamesIn, ids2, import_targets, js_imports, text, type_defs, workspace_target,
+    Corpus, NamesIn, ids2, import_targets, js_imports, runs, side_by_side, text, type_defs,
+    workspace_target,
 };
 use crate::model::{Confidence, Edge, File, Relation, Text};
 
@@ -62,8 +63,11 @@ pub(crate) struct JsMods<'a> {
     exp: HashMap<String, Vec<Imp>>,
     /// Ids of the value defs (consts) of the JS/TS files: no call target.
     values: HashSet<String>,
-    memo: HashMap<([String; 2], bool), Option<String>>,
+    memo: Memo,
 }
+
+/// ((file, name), ws) -> what [`JsMods::find`] gives.
+type Memo = HashMap<([String; 2], bool), Option<String>>;
 
 impl<'a> JsMods<'a> {
     /// Go `newJSMods`.
@@ -221,12 +225,19 @@ impl<'a> JsMods<'a> {
 
     /// [`find`](Self::find) with the memo.
     fn look(&mut self, file: &str, name: &str, ws: bool) -> Option<String> {
+        let mut memo = std::mem::take(&mut self.memo);
+        let id = self.look_in(&mut memo, file, name, ws);
+        self.memo = memo;
+        id
+    }
+
+    fn look_in(&self, memo: &mut Memo, file: &str, name: &str, ws: bool) -> Option<String> {
         let key = ([file.to_string(), name.to_string()], ws);
-        if let Some(id) = self.memo.get(&key) {
+        if let Some(id) = memo.get(&key) {
             return id.clone();
         }
         let id = self.find(file, name, ws, &mut HashSet::default());
-        self.memo.insert(key, id.clone());
+        memo.insert(key, id.clone());
         id
     }
 
@@ -299,6 +310,18 @@ impl<'a> JsMods<'a> {
         ws: bool,
         f: &mut impl FnMut(&Imp, &str, &str, &str),
     ) {
+        let mut memo = std::mem::take(&mut self.memo);
+        self.each_in(&mut memo, r, ws, f);
+        self.memo = memo;
+    }
+
+    fn each_in(
+        &self,
+        memo: &mut Memo,
+        r: &Result,
+        ws: bool,
+        f: &mut impl FnMut(&Imp, &str, &str, &str),
+    ) {
         for im in &r.imps {
             if !im.export && im.names.is_empty() {
                 continue;
@@ -318,7 +341,10 @@ impl<'a> JsMods<'a> {
                 if name == "*" || (im.export && name == "default") {
                     continue;
                 }
-                let id = self.def(&t, name, ws);
+                let id = self
+                    .look_in(memo, &t, name, ws)
+                    .filter(|id| !id.starts_with('*'))
+                    .unwrap_or_default();
                 if !id.is_empty() {
                     f(im, local, &id, &t);
                 }
@@ -500,39 +526,40 @@ impl<'a> JsMods<'a> {
     }
 
     /// Go `aliases`: maps (file, local name) to the definition of every name a file imports: a
-    /// barrel can export it under a name no definition has.
-    pub(crate) fn aliases(&mut self) -> HashMap<[String; 2], String> {
-        let mut out = HashMap::default();
-        let results = self.results;
-        for r in results {
-            if js_like(&r.file) {
-                self.each(r, false, &mut |im, local, id, _| {
+    /// barrel can export it under a name no definition has. And D-240: what only a workspace
+    /// package binds, beside it. The files are read side by side.
+    pub(crate) fn names(&mut self, workers: usize) -> (HashMap<[String; 2], String>, WsNames) {
+        let m = &*self;
+        let runs = runs(m.results, workers, |r| r.imps.len());
+        let parts = side_by_side(&runs, |run| {
+            let mut memo = Memo::default();
+            let mut aliases: HashMap<[String; 2], String> = HashMap::default();
+            let mut names = WsNames::default();
+            for r in run.iter().filter(|r| js_like(&r.file)) {
+                m.each_in(&mut memo, r, false, &mut |im, local, id, _| {
                     if !im.export && !id.is_empty() {
-                        out.insert([r.file.clone(), local.to_string()], id.to_string());
+                        aliases.insert([r.file.clone(), local.to_string()], id.to_string());
+                    }
+                });
+                m.each_in(&mut memo, r, true, &mut |im, local, id, _| {
+                    let had = aliases.get(&[r.file.clone(), local.to_string()]);
+                    if !im.export && !id.is_empty() && had.is_none_or(|h| h != id) {
+                        let of_file = names.entry(r.file.clone()).or_default();
+                        of_file.insert(local.to_string(), (id.to_string(), im.type_only));
                     }
                 });
             }
-        }
-        out
-    }
-
-    /// D-240: what only a workspace package binds, beside `aliases`, which stays as it is.
-    pub(crate) fn workspace_names(&mut self, aliases: &HashMap<[String; 2], String>) -> WsNames {
-        let mut out = WsNames::default();
-        let results = self.results;
-        for r in results {
-            if !js_like(&r.file) {
-                continue;
+            (aliases, names, memo)
+        });
+        let (mut aliases, mut names) = (HashMap::default(), WsNames::default());
+        for (a, n, memo) in parts {
+            aliases.extend(a);
+            for (file, of_file) in n {
+                names.entry(file).or_default().extend(of_file);
             }
-            self.each(r, true, &mut |im, local, id, _| {
-                let had = aliases.get(&[r.file.clone(), local.to_string()]);
-                if !im.export && !id.is_empty() && had.is_none_or(|h| h != id) {
-                    let of_file = out.entry(r.file.clone()).or_default();
-                    of_file.insert(local.to_string(), (id.to_string(), im.type_only));
-                }
-            });
+            self.memo.extend(memo);
         }
-        out
+        (aliases, names)
     }
 
     /// Go `supertype`: the id a heritage clause in `r` names. Upstream binds a name declared in

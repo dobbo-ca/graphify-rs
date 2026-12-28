@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError};
+use std::thread::{Scope, ScopedJoinHandle};
 
 use gostd::path;
 use gostd::regexp::Regexp;
@@ -569,7 +570,7 @@ impl TypeRefs {
 }
 
 /// `items` in at most `workers` runs of about the same total `weight`, in order.
-fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T]> {
+pub(super) fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T]> {
     let per_run = items.iter().map(&weight).sum::<usize>() / workers.max(1) + 1;
     let mut runs = Vec::new();
     let (mut lo, mut n) = (0, 0);
@@ -584,28 +585,54 @@ fn runs<T>(items: &[T], workers: usize, weight: impl Fn(&T) -> usize) -> Vec<&[T
 }
 
 /// `f` of each run on a thread of its own, the answers in the order of the runs.
-fn side_by_side<T: Sync, R: Send>(runs: &[&[T]], f: impl Fn(&[T]) -> R + Sync) -> Vec<R> {
+pub(super) fn side_by_side<T: Sync, R: Send>(
+    runs: &[&[T]],
+    f: impl Fn(&[T]) -> R + Sync,
+) -> Vec<R> {
     let f = &f;
     std::thread::scope(|s| {
-        let handles: Vec<_> = runs
-            .iter()
-            .map(|&run| {
-                std::thread::Builder::new()
-                    .stack_size(crate::STACK_BYTES)
-                    .spawn_scoped(s, move || f(run))
-                    .expect("spawn a resolve thread")
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
+        let handles: Vec<_> = runs.iter().map(|&run| spawn(s, move || f(run))).collect();
+        handles.into_iter().map(join).collect()
     })
+}
+
+/// `f` on a resolve thread.
+pub(super) fn spawn<'scope, T: Send + 'scope>(
+    s: &'scope Scope<'scope, '_>,
+    f: impl FnOnce() -> T + Send + 'scope,
+) -> ScopedJoinHandle<'scope, T> {
+    std::thread::Builder::new()
+        .stack_size(crate::STACK_BYTES)
+        .spawn_scoped(s, f)
+        .expect("spawn a resolve thread")
+}
+
+/// The answer of a resolve thread; its panic goes on here.
+pub(super) fn join<T>(h: ScopedJoinHandle<'_, T>) -> T {
+    h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+}
+
+/// owner, name -> the ids of the method defs.
+fn def_methods(results: &[Cow<'_, Result>], owner: &HashMap<Text, Text>) -> NamesIn {
+    let mut methods = NamesIn::default();
+    for r in results {
+        for d in &r.defs {
+            let o = text(owner, &d.id);
+            if o.is_empty() {
+                continue;
+            }
+            let ms = (methods.entry(o.into()).or_default().entry(d.name)).or_default();
+            if !contains(ms, &d.id) {
+                ms.push(d.id);
+            }
+        }
+    }
+    methods
 }
 
 /// [`resolve_parts`] with every fact of `results`.
 fn resolve_all(
-    results: Vec<Cow<'_, Result>>,
+    mut results: Vec<Cow<'_, Result>>,
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
@@ -621,15 +648,34 @@ fn resolve_all(
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(&results);
     let jlater = java_later(&jovl);
+    // These two only remove defs, which no pass above reads: no new start.
     if let Some(fixed) = java_without_later(&results, &jlater) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+        results = fixed;
     }
-    if let Some(fixed) = php_without_stubs(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+    while let Some(fixed) = php_without_stubs(&results) {
+        results = fixed;
     }
     let results = &results[..];
+    std::thread::scope(|s| resolve_scoped(s, results, files, workers, jovl, jlater))
+}
+
+/// [`resolve_all`] once no pass rewrites `results`; `s` is for the threads it does not wait for
+/// at once.
+fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
+    s: &'scope Scope<'scope, 'env>,
+    results: &'env [Cow<'a, Result>],
+    files: &'env [String],
+    workers: usize,
+    jovl: HashMap<String, Vec<JavaSig>>,
+    jlater: HashSet<String>,
+) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
+    // These read `results` alone: beside the indexes below.
+    let cpp = spawn(s, || CppTypes::new(results));
+    let owned = spawn(s, || {
+        let owner = def_owners(results);
+        let methods = def_methods(results, &owner);
+        (owner, methods)
+    });
     // D-480: a `.css` file that gave no node is no import target.
     let is_css = |f: &str| lang_ext(f).eq_ignore_ascii_case(".css");
     let css: HashSet<&str> = results
@@ -649,20 +695,7 @@ fn resolve_all(
     let fids = FileIds::new(results);
 
     let mut quals = def_qualifiers(results);
-    let owner = def_owners(results);
-    let mut methods = NamesIn::default(); // owner, name -> method ids
-    for r in results {
-        for d in &r.defs {
-            let o = text(&owner, &d.id);
-            if o.is_empty() {
-                continue;
-            }
-            let ms = (methods.entry(o.into()).or_default().entry(d.name)).or_default();
-            if !contains(ms, &d.id) {
-                ms.push(d.id);
-            }
-        }
-    }
+    let (owner, mut methods) = join(owned);
 
     // The methods of an interface have a node and a `contains` edge but no def, so no call binds
     // to them by name; a receiver of a known type finds them here.
@@ -1238,26 +1271,6 @@ fn resolve_all(
         }
     }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
-    let (imp_nodes, imp_edges) = import_edges(
-        results,
-        &targets,
-        &jvm_hit,
-        &rs_root_names,
-        &corpus,
-        &cs_decls,
-    );
-    drop(targets);
-
-    let md_edges = resolve_markdown(
-        results,
-        files,
-        &corpus,
-        &quals,
-        [&global, &inner],
-        &value,
-        &owner,
-    );
-
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
     let mut in_body: HashSet<Key2> = HashSet::default();
@@ -1386,8 +1399,7 @@ fn resolve_all(
 
     // Inheritance: a declared supertype name binds the way a call does.
     let mut jm = JsMods::new(results, &corpus, &local, &id_file);
-    let js_alias = jm.aliases();
-    let ws_names = jm.workspace_names(&js_alias);
+    let (js_alias, ws_names) = jm.names(workers);
     // Every node id, true for a function; made for the first reference.
     let node_fn: OnceLock<HashMap<&str, bool>> = OnceLock::new();
     let node = |id: &str| -> Option<bool> {
@@ -1423,7 +1435,7 @@ fn resolve_all(
             (r.file.as_str(), ids)
         })
         .collect();
-    let mut cpp = CppTypes::new(results);
+    let mut cpp = join(cpp);
     cpp.index_ns_fns(global.iter().flat_map(|(name, ids)| {
         ids.iter().map(|id| {
             (
@@ -2542,10 +2554,24 @@ fn resolve_all(
         php_traits.entry(from).or_default().push(used);
     }
 
+    let markdown = |quals: &HashMap<Text, QualSet>| {
+        resolve_markdown(
+            results,
+            files,
+            &corpus,
+            quals,
+            [&global, &inner],
+            &value,
+            &owner,
+        )
+    };
+    // It reads `quals` as they are before the trait methods, so it runs now if there are some.
+    let md_early = (!php_traits.is_empty()).then(|| markdown(&quals));
     // D-144: `Child::m()` cites the using type by its label, so a trait method answers to it too.
     // A tie (several ids for one name) gets no label: it binds nothing, as in upstream.
     let labels: HashMap<&str, &str> = results
         .iter()
+        .filter(|_| !php_traits.is_empty())
         .flat_map(|r| &r.nodes)
         .map(|n| (n.id.as_str(), n.label.as_str()))
         .collect();
@@ -2892,7 +2918,26 @@ fn resolve_all(
         rs_crates: &rs_crates,
         jm: &jm_lock,
     };
-    let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
+    // Markdown and the import edges read nothing that the calls write: beside them.
+    let (call_edges, md_edges, (imp_nodes, imp_edges)) = std::thread::scope(|s| {
+        let md = match md_early {
+            Some(edges) => Ok(edges),
+            None => Err(spawn(s, || markdown(&quals))),
+        };
+        let imports = spawn(s, || {
+            import_edges(
+                results,
+                &targets,
+                &jvm_hit,
+                &rs_root_names,
+                &corpus,
+                &cs_decls,
+            )
+        });
+        let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
+        (call_edges, md.unwrap_or_else(join), join(imports))
+    });
+    drop(targets);
     drop(binder);
     // Only the calls needed these, and the copies of the nodes and edges come next (#764).
     drop((quals, typed_methods, global, global_c, local_c));
