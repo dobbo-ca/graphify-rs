@@ -476,3 +476,11 @@ fn test_schema_captures_nothing() {
             .all(|id| *id != "s_sql_sales_f")
     );
 }
+
+/// Error recovery as tree-sitter 0.25.10 (arborist-rs#83): 0.25.0 read this as one error and lost
+/// the view.
+#[test]
+fn a_truncated_view_is_kept() {
+    let ext = run(&[("v.sql", "CREATE VIEW v AS SELECT ")]);
+    assert!(labels(&ext).contains("v"), "{:?}", labels(&ext));
+}
