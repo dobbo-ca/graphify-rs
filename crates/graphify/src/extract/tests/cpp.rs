@@ -257,3 +257,28 @@ fn a_receiver_in_a_local_class_gets_no_type() {
         .collect();
     assert_eq!(x, ["X\ta_cpp_f\t4\ta"]);
 }
+
+/// #371: a capture the parse leaves outside a lambda hides its name in the whole function, not
+/// only in the `catch` block it is in.
+#[test]
+fn a_capture_in_a_catch_block_keeps_no_calls_edge() {
+    let src = "void make() {}\nvoid f() {\n  try {} catch (...) { [make = 3]; }\n  make();\n}\n";
+    let r = crate::extract::file_from_bytes("a.cpp", src.as_bytes());
+    assert!(
+        !r.calls
+            .iter()
+            .any(|c| r.call_text[c.callee as usize] == "make")
+    );
+}
+
+/// #371: the regexp runs only when a line may start a test; an indented one still counts.
+#[test]
+fn a_test_case_at_a_line_start_is_found() {
+    let src = "int x; // TEST_CASE(\"no\")\n \tSCENARIO(\"yes\") {\n}\n";
+    let r = crate::extract::file_from_bytes("a.cpp", src.as_bytes());
+    let got: Vec<&str> = (r.nodes.iter())
+        .map(|n| &*n.label)
+        .filter(|l| l.starts_with('"'))
+        .collect();
+    assert_eq!(got, ["\"yes\""]);
+}
