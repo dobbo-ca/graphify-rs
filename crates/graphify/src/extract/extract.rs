@@ -815,6 +815,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".ps1" | ".psm1" => super::powershell::extract_powershell(rel, src),
         ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".erl" | ".hrl" | ".escript" => super::erlang::extract_erlang(rel, src),
+        ".f" | ".f90" | ".f95" | ".f03" | ".f08" => super::fortran::extract_fortran(rel, src),
         ".swift" => super::swift::extract_swift(rel, src),
         // The file's own bytes, decoded as upstream decodes them (the cp1252 fallback).
         ".dart" => Some(super::dart::extract_dart(rel, raw)),

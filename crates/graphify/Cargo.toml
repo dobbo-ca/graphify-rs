@@ -15,8 +15,8 @@ path = "src/main.rs"
 bedrock = { path = "../bedrock" }
 gostd = { path = "../gostd" }
 # arborist-rs (pure-Rust tree-sitter runtime and its grammars), pinned by rev. Bump both together.
-arborist = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "bd33444c8f37ea9150be21246739614ae3a44255" }
-arborist-grammars = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "bd33444c8f37ea9150be21246739614ae3a44255" }
+arborist = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "fce6a09d6ce029b2165f14965c0a28318f0cc41e" }
+arborist-grammars = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "fce6a09d6ce029b2165f14965c0a28318f0cc41e" }
 # deflate-rs (pure-Rust zlib), pinned by rev: compresses .graphify_cache.json.
 deflate = { git = "https://github.com/dobbo-ca/deflate-rs", rev = "ae5a0e743fd7169be12892710270860deb457d00" }
 
