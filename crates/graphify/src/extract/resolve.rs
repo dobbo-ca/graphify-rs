@@ -592,7 +592,7 @@ pub(super) fn side_by_side<T: Sync, R: Send>(
     let f = &f;
     std::thread::scope(|s| {
         let handles: Vec<_> = runs.iter().map(|&run| spawn(s, move || f(run))).collect();
-        handles.into_iter().map(join).collect()
+        handles.into_iter().map(joined).collect()
     })
 }
 
@@ -608,7 +608,7 @@ pub(super) fn spawn<'scope, T: Send + 'scope>(
 }
 
 /// The answer of a resolve thread; its panic goes on here.
-pub(super) fn join<T>(h: ScopedJoinHandle<'_, T>) -> T {
+pub(super) fn joined<T>(h: ScopedJoinHandle<'_, T>) -> T {
     h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
 }
 
@@ -666,7 +666,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     results: &'env [Cow<'a, Result>],
     files: &'env [String],
     workers: usize,
-    jovl: HashMap<String, Vec<JavaSig>>,
+    jovl: Overloads,
     jlater: HashSet<String>,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
     // These read `results` alone: beside the indexes below.
@@ -695,7 +695,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     let fids = FileIds::new(results);
 
     let mut quals = def_qualifiers(results);
-    let (owner, mut methods) = join(owned);
+    let (owner, mut methods) = joined(owned);
 
     // The methods of an interface have a node and a `contains` edge but no def, so no call binds
     // to them by name; a receiver of a known type finds them here.
@@ -1435,7 +1435,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             (r.file.as_str(), ids)
         })
         .collect();
-    let mut cpp = join(cpp);
+    let mut cpp = joined(cpp);
     cpp.index_ns_fns(global.iter().flat_map(|(name, ids)| {
         ids.iter().map(|id| {
             (
@@ -2935,7 +2935,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             )
         });
         let call_edges: Vec<Vec<Vec<Edge>>> = side_by_side(&call_runs, |run| binder.bind(run));
-        (call_edges, md.unwrap_or_else(join), join(imports))
+        (call_edges, md.unwrap_or_else(joined), joined(imports))
     });
     drop(targets);
     drop(binder);
