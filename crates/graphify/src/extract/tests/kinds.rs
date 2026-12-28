@@ -33,6 +33,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ocaml", include_str!("../ocaml.rs")),
     ("dispatch", include_str!("../dispatch.rs")),
     ("erlang", include_str!("../erlang.rs")),
+    ("vbnet", include_str!("../vbnet.rs")),
     ("extract", include_str!("../extract.rs")),
     ("fortran", include_str!("../fortran.rs")),
     ("golang", include_str!("../golang.rs")),

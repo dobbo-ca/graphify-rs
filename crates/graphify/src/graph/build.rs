@@ -53,6 +53,12 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
                 && langfamily::of(&s.source_file) != langfamily::of(&t.source_file)
                 && !component()
         };
+        // A guess of another .NET language at a VB name is one too; a VB caller's INFERRED calls
+        // are the VB resolver's own, which binds one C# target (upstream `_vbnet_resolved`).
+        let into_vb = || {
+            let vb = |f: &str| langfamily::lang_ext(f).eq_ignore_ascii_case(".vb");
+            vb(&t.source_file) && !vb(&s.source_file) && has_ext(&s.source_file)
+        };
         // D-481: a `.toc` `require` of a Lua file is no phantom.
         let toc_lua = || {
             gostd::filepath::ext(&s.source_file) == ".toc"
@@ -64,7 +70,7 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
         let phantom = match e.relation {
             Relation::CALLS => {
                 robot(&s.source_file) != robot(&t.source_file)
-                    || (e.confidence == Confidence::INFERRED && call_cross())
+                    || (e.confidence == Confidence::INFERRED && (call_cross() || into_vb()))
             }
             // The same guard for EXTRACTED imports and references: an unresolved `import time`
             // must not bind by bare stem onto a `time.ts` across a language boundary (#1749).

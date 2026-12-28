@@ -71,6 +71,7 @@ pub(crate) use sql::is_schema_id;
 mod swift;
 mod terraform;
 mod type_context;
+mod vbnet;
 mod verilog;
 mod xaml;
 mod xmlproj;

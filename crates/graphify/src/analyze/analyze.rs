@@ -184,7 +184,6 @@ pub struct Surprise {
 /// Python built has such files.
 pub(crate) const UPSTREAM_CODE_EXTS: &[&str] = &[
     ".asd", ".cl", ".dm", ".dme", ".dmf", ".dmi", ".dmm", ".ets", ".ino", ".lisp", ".lsp", ".sql",
-    ".vb",
 ];
 
 /// Upstream `_file_category`.

@@ -572,6 +572,13 @@ fn rename(r: &mut Result, old: &str, new: &str) {
             *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");
         }
     }
+    // VB.NET facts: an id is a whole tab field.
+    for t in &mut r.vb_refs {
+        if t.split('\t').any(|f| f == old) {
+            let fields = t.split('\t').map(|f| if f == old { new } else { f });
+            *t = fields.collect::<Vec<_>>().join("\t");
+        }
+    }
     r.no_recursion
         .iter_mut()
         .for_each(|s| match s.strip_prefix(old) {
