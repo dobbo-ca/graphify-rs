@@ -46,6 +46,8 @@ mod mcpconfig;
 mod nested_calls;
 mod nulllabel;
 mod nulllabel_resolve;
+mod objc;
+pub(crate) use objc::is_objc;
 mod pascal;
 mod pascal_forms;
 mod pascal_resolve;

@@ -209,8 +209,10 @@ RUN --mount=type=cache,target=/root/.cache/go-build go build -o /out/graphify ./
     && echo "graphify-go DefaultGODEBUG: $(go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify)" \
     && go list -f '{{.DefaultGODEBUG}}' ./cmd/graphify | tr ',' '\n' | grep -qx 'urlstrictcolons=0'
 
-# The Rust binary.
+# The Rust binary. opt-level 1: the gates compare output, not speed, and the graphify crate at
+# opt-level 3 took 140 s, which put the parity job over 5 minutes.
 FROM src AS graphify-rs-bin
+ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && cargo build --locked --release -p graphify -p graphdiff \

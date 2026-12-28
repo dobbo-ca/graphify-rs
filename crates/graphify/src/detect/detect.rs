@@ -243,6 +243,8 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".erl",
     ".hrl",
     ".escript",
+    ".m",
+    ".mm",
     ".md",
     ".mdx",
     ".qmd",

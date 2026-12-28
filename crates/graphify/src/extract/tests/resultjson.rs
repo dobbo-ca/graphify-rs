@@ -246,6 +246,7 @@ fn full() -> Result {
         json_refs: vec!["b\tsrc".into()],
         razor_injects: vec!["1 Svc App.Data".to_string()],
         pas: vec![s(25)],
+        objc: vec!["K\tid\tName".into()],
         go_fields: vec![
             "Handler q Query".to_string(),
             "Handler hc net/http.Client".to_string(),

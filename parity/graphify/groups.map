@@ -96,3 +96,5 @@
 .erl erlang
 .hrl erlang
 .escript erlang
+.m objc
+.mm objc

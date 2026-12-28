@@ -204,7 +204,7 @@ fn c_type(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 
 /// Go `cInclude`: records the included header path as an import. `<stdio.h>` and `"util.h"` both
 /// record the header path; only the quoted form is looked up beside the including file.
-fn c_include(b: &mut Builder, n: Node<'_>, src: &[u8]) {
+pub(super) fn c_include(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let Some(p) = n.child_by_field_name("path") else {
         return;
     };

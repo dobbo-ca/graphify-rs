@@ -2074,6 +2074,8 @@ fn resolve_all(
                         .iter()
                         .flat_map(|r| r.rust_only.iter().map(String::as_str))
                         .collect();
+                    // An ObjC implementation is one class with its header.
+                    let objc = super::objc::folded(results);
                     // D-242: a Java anonymous class, or a member type of one, is no type here.
                     // A type's `contains` edge comes before those of its members.
                     let mut java_anon = anon_ids(results);
@@ -2096,6 +2098,7 @@ fn resolve_all(
                             || (plain_c.contains(n.source_file.as_str())
                                 && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
                             || cpp.is_folded_forward(&n.id)
+                            || objc.contains(n.id.as_str())
                             || rust_only.contains(n.id.as_str())
                             || nested.contains(n.id.as_str())
                                 && (has_ext(&n.source_file, ".py") || is_kotlin(&n.source_file))
@@ -3248,6 +3251,7 @@ fn resolve_all(
     cpp.fold_members(&mut nodes, &mut edges);
     // D-150: a class forward declaration becomes the definition its file includes.
     cpp.fold_forwards(&mut nodes, &mut edges);
+    super::objc::resolve(results, &mut nodes, &mut edges);
     super::razor::bind_csharp(results, &cs, &mut nodes, &mut edges);
     super::dart::bind_files(results, &mut nodes, &mut edges);
     super::sql::bind_stubs(results, &mut nodes, &mut edges);
