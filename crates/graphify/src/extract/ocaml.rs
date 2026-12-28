@@ -26,15 +26,16 @@ fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
     children(n).into_iter().find(|c| c.kind() == kind)
 }
 
+/// `None` also for the empty name the parser puts where one is missing.
 fn child_text<'s>(n: Node<'_>, kind: &str, src: &'s [u8]) -> Option<Cow<'s, str>> {
-    child(n, kind).map(|c| node_text(c, src))
+    (child(n, kind).map(|c| node_text(c, src))).filter(|t| !t.is_empty())
 }
 
 /// The last name of a `*_path` node (`Geo.area` is `area`); the qualifier is in a child.
 fn last_name(path: Node<'_>, src: &[u8]) -> Option<String> {
     let name = |c: &Node<'_>| matches!(c.kind(), "value_name" | "module_name" | "constructor_name");
-    let last = children(path).into_iter().rfind(name)?;
-    Some(node_text(last, src).into_owned())
+    let last = node_text(children(path).into_iter().rfind(name)?, src);
+    (!last.is_empty()).then(|| last.into_owned())
 }
 
 /// The first module of a qualified path (`Stdlib.List.map` is `Stdlib`).
@@ -43,7 +44,7 @@ fn root_module(path: Node<'_>, src: &[u8]) -> Option<String> {
     while let Some(inner) = child(at, "module_path") {
         at = inner;
     }
-    child_text(at, "module_name", src).map(Cow::into_owned)
+    child(at, "module_name").map(|c| node_text(c, src).into_owned())
 }
 
 /// The `object ... end` of a class binding; a parametric class holds it deeper.
@@ -133,6 +134,9 @@ struct Ocaml {
 
 impl Ocaml {
     fn edge(&mut self, from: &str, to: &str, relation: Relation, confidence: Confidence, loc: Loc) {
+        if to.is_empty() {
+            return;
+        }
         self.b.res.edges.push(Edge {
             source: from.into(),
             target: to.into(),
@@ -170,10 +174,11 @@ impl Ocaml {
         self.defs.insert(name.into(), id.into());
     }
 
-    /// The node with no source of a name another file may define.
+    /// The node with no source of a name another file may define; no node and no id for a name
+    /// of no letter or digit (`__`).
     fn stub(&mut self, name: &str) -> String {
         let id = make_id(&[name]);
-        if self.b.seen.insert(id.clone()) {
+        if !id.is_empty() && self.b.seen.insert(id.clone()) {
             self.b.res.nodes.push(GraphNode {
                 id: (&id).into(),
                 label: name.into(),

@@ -132,6 +132,66 @@ fn mli_and_cross_file_binding() {
     assert!(got.iter().any(|g| g == "g@b.ml calls f ?"), "{got:#?}");
 }
 
+/// The parser gives a missing name the empty text, and `__` has no id: neither names a node.
+#[test]
+fn no_node_without_a_name() {
+    let x = run(&[
+        (
+            "a.ml",
+            "module = struct let x = 1 end\nlet = 3\nclass = object end\nlet y = __ 1\n",
+        ),
+        ("b.mli", "val : int\nval f : int\n"),
+    ]);
+    let got = edges(&x);
+    assert!(
+        x.nodes
+            .iter()
+            .all(|n| !n.id.is_empty() && !n.label.is_empty()),
+        "{:?}",
+        x.nodes
+    );
+    let want = ["a.ml@a.ml defines y@a.ml", "b.mli@b.mli defines f@b.mli"];
+    assert_eq!(got, want);
+}
+
+/// `module _` is a node of its own, not the file's.
+#[test]
+fn anonymous_module_keeps_the_file_node() {
+    let got = edges(&run(&[(
+        "a.ml",
+        "module _ = struct let v = f 1 end\nmodule type S = sig open Import type t end\n",
+    )]));
+    for w in [
+        "a.ml@a.ml defines _@a.ml",
+        "_@a.ml contains v@a.ml",
+        "a.ml@a.ml defines S@a.ml",
+        "S@a.ml imports_from Import ?",
+    ] {
+        assert!(got.iter().any(|g| g == w), "no `{w}` in {got:#?}");
+    }
+}
+
+/// D-1010: no other language names an OCaml definition.
+#[test]
+fn other_languages_do_not_bind_to_ocaml() {
+    let x = run(&[
+        ("a.ml", "let shared x = x\nmodule Widget = struct end\n"),
+        (
+            "x.py",
+            "def f(w: Widget):\n    return shared(1)\n\n\nclass K(Widget):\n    pass\n",
+        ),
+    ]);
+    let got = edges(&x);
+    assert!(
+        got.iter().any(|g| g == "K@x.py inherits Widget"),
+        "{got:#?}"
+    );
+    assert!(
+        !got.iter().any(|g| g.contains("x.py") && g.contains("a.ml")),
+        "{got:#?}"
+    );
+}
+
 #[test]
 fn deep_nesting_does_not_overflow() {
     let src = format!("let x = {}f 1{}\n", "(".repeat(20_000), ")".repeat(20_000));
