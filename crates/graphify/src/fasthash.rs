@@ -1,5 +1,5 @@
-//! `HashMap` and `HashSet` with a seeded multiply-fold hasher, for the indexes of the extractors
-//! and of the resolver: SipHash was a third of the instructions of a C++ resolve (#371).
+//! `HashMap` and `HashSet` with a seeded multiply-fold hasher, for the indexes of the extractors,
+//! of the resolver and of the graph: SipHash was a third of the instructions of a C++ resolve (#371).
 //!
 //! The keys come from the corpus, so the hasher stays keyed: a seed from the OS, and another one
 //! for each map, so that one map filled in the order of another does not degrade. It is not a
