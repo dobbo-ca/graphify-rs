@@ -63,6 +63,7 @@ mod native_gaps;
 mod nested_owner;
 mod nodeid;
 mod objc;
+mod ocaml;
 mod pascal;
 mod python_alias_reexport;
 mod python_bare_samefile;

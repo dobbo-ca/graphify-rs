@@ -372,7 +372,7 @@ FROM python:3.12-slim-bookworm AS upstream-run
 # upstream's optional `sql` extra, without it .sql files give no nodes (#314).
 # tree-sitter-language-pack: upstream's `erlang` extra (#314); it also turns on upstream's R extractor.
 RUN pip install --no-cache-dir graphifyy==0.9.126 robotframework==7.5.1 tree-sitter-sql==0.3.11 \
-      tree-sitter-language-pack==0.11.0
+      tree-sitter-language-pack==0.11.0 tree-sitter-ocaml==0.26.0
 COPY --from=graphify-corpus-full /corpus /corpus
 ENV GRAPHIFY_NO_TIPS=1
 RUN mkdir /up; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \
