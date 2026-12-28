@@ -99,6 +99,8 @@ fn by_ext(e: &str) -> &'static str {
         ".sol" => "solidity",
         ".erl" | ".hrl" | ".escript" => "erlang",
         ".ex" | ".exs" => "elixir",
+        // D-1061: upstream has no family for Common Lisp
+        ".lisp" | ".cl" | ".lsp" | ".asd" => "commonlisp",
         ".dart" => "dart",
         ".sql" => "sql",
         ".ps1" | ".psm1" | ".psd1" => "powershell",

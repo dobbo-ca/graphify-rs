@@ -21,6 +21,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("cpp", include_str!("../cpp.rs")),
     ("cpp_blank", include_str!("../cpp_blank.rs")),
     ("csharp", include_str!("../csharp.rs")),
+    ("commonlisp", include_str!("../commonlisp.rs")),
     ("css", include_str!("../css.rs")),
     ("liquid", include_str!("../liquid.rs")),
     ("shopify_json", include_str!("../shopify_json.rs")),

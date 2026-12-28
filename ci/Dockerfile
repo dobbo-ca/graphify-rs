@@ -370,10 +370,11 @@ RUN set -e; args=; for d in /go/corpus/*/; do c=$(basename "$d"); \
 FROM python:3.12-slim-bookworm AS upstream-run
 # robotframework: without it upstream extract_robot returns no nodes (D-484). tree-sitter-sql:
 # upstream's optional `sql` extra, without it .sql files give no nodes (#314).
+# tree-sitter-commonlisp: upstream's `commonlisp` extra (#314).
 # tree-sitter-language-pack: upstream's `erlang` extra (#314); it also turns on upstream's R extractor.
 # tree-sitter-solidity: upstream's `solidity` extra (#314).
 RUN pip install --no-cache-dir graphifyy==0.9.126 robotframework==7.5.1 tree-sitter-sql==0.3.11 \
-      tree-sitter-language-pack==0.11.0 tree-sitter-ocaml==0.26.0 tree-sitter-solidity==1.2.13 tree-sitter-vb-dotnet==0.3.0
+      tree-sitter-language-pack==0.11.0 tree-sitter-ocaml==0.26.0 tree-sitter-solidity==1.2.13 tree-sitter-vb-dotnet==0.3.0 tree-sitter-commonlisp==0.4.1
 COPY --from=graphify-corpus-full /corpus /corpus
 ENV GRAPHIFY_NO_TIPS=1
 RUN mkdir /up; for d in /corpus/*/; do c=$(basename "$d"); [ "$c" = nonutf8 ] && continue; \

@@ -10,6 +10,7 @@ pub(crate) mod builder;
 mod c;
 mod cargo;
 pub(crate) mod cobol;
+mod commonlisp;
 mod component;
 mod cpp;
 mod cpp_blank;

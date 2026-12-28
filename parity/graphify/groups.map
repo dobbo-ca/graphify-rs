@@ -108,3 +108,7 @@
 .f08 fortran
 .sol solidity
 .vb vbnet
+.lisp commonlisp
+.cl commonlisp
+.lsp commonlisp
+.asd commonlisp
