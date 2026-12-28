@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use arborist::Node;
 use gostd::strings::trim_space;
@@ -55,6 +56,10 @@ const SKIP: [&str; 20] = [
     "for",
 ];
 
+/// Modules nested deeper than this count as written at the top of the file: their full names and
+/// scopes would grow with the square of the depth.
+const MAX_NEST: usize = 32;
+
 fn children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
     let mut out = Vec::new();
     n.children(&mut out);
@@ -67,6 +72,12 @@ fn child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
 
 fn text(n: Node<'_>, src: &[u8]) -> String {
     node_text(n, src).into_owned()
+}
+
+/// One entry of `Result::ex_refs`. A tab in a name becomes a space, which gives the same id.
+fn fact(parts: &[&str]) -> String {
+    let parts: Vec<String> = parts.iter().map(|p| p.replace('\t', " ")).collect();
+    parts.join("\t")
 }
 
 fn keyword(call: Node<'_>, src: &[u8]) -> Option<String> {
@@ -84,7 +95,8 @@ fn keyword_value<'t>(args: Node<'t>, key: &str, src: &[u8]) -> Option<Node<'t>> 
             for sub in children(pair) {
                 if sub.kind() == "keyword" {
                     let t = text(sub, src);
-                    found = trim_space(t.trim_end_matches([':', ' '])) == key;
+                    // The token holds the space after it, a line break too (`do:\n  expr`).
+                    found = trim_space(&t).trim_end_matches(':') == key;
                 } else if found {
                     return Some(sub);
                 }
@@ -167,14 +179,17 @@ fn is_module_ref(s: &str) -> bool {
 struct File {
     /// Module or function id -> the module around it.
     enclosing: HashMap<String, Option<String>>,
-    /// Module id -> its full name.
+    /// Module id -> its full name; the ids in source order.
     names: HashMap<String, String>,
+    order: Vec<String>,
     /// Scope -> its `alias` table (`None` is the top of the file).
     aliases: HashMap<Option<String>, HashMap<String, String>>,
     /// Scope -> the modules it `import`s or `use`s.
     imported: HashMap<Option<String>, Vec<String>>,
     /// (module or file, function name) -> id.
     defs: HashMap<(String, String), String>,
+    /// Function name -> the modules (or the file) with one.
+    owners: HashMap<String, Vec<String>>,
     /// (container, container's span) -> the plain ids that two names of it share.
     groups: HashMap<(String, u32, u32), HashMap<String, BTreeSet<String>>>,
 }
@@ -254,22 +269,21 @@ impl File {
                 .insert(first, full);
             name = format!("{outer}.{name}");
         }
-        self.names.insert(id.to_string(), name);
+        self.name(id, name);
+    }
+
+    fn name(&mut self, id: &str, full: String) {
+        if self.names.insert(id.to_string(), full).is_none() {
+            self.order.push(id.to_string());
+        }
     }
 
     /// The id of the function `name` of `container`. `make_id` drops `_`, `!` and `?` and folds
     /// case, so two names can share one: the single one without a leading `_` or a trailing `!`
     /// or `?` keeps the plain id, the others are salted.
-    fn def_id(&mut self, container: &str, def: Node<'_>, name: &str, src: &[u8]) -> String {
-        let mut scope = def;
-        while let Some(p) = scope.parent() {
-            scope = p;
-            if scope.kind() == "call"
-                && keyword(scope, src).is_some_and(|k| CONTAINERS.contains(&k.as_str()))
-            {
-                break;
-            }
-        }
+    ///
+    /// `scope` is the call that declares the container, or the root.
+    fn def_id(&mut self, container: &str, scope: Node<'_>, name: &str, src: &[u8]) -> String {
         let key = (container.to_string(), scope.start_byte(), scope.end_byte());
         let groups = self.groups.entry(key).or_insert_with(|| {
             let mut names: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -310,23 +324,43 @@ impl File {
         }
     }
 
-    /// The imports a call in `caller` sees: its module's, each outer module's, then the file's.
-    fn visible(&self, caller: &str) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        let mut seen = HashSet::new();
-        let mut at = self.enclosing.get(caller).cloned().flatten();
+    /// What a call in the module `at` sees: that module, each outer one, then the file.
+    fn scopes(&self, at: Option<&String>) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = Vec::new();
+        let mut at = at.cloned();
         while let Some(c) = at {
-            if !seen.insert(c.clone()) {
+            let next = self.enclosing.get(&c).cloned().flatten();
+            let c = Some(c);
+            // A module in one of the same name shares its id.
+            if out.contains(&c) {
                 break;
             }
-            let own = self.imported.get(&Some(c.clone()));
-            out.extend(own.into_iter().flatten().map(String::as_str));
-            at = self.enclosing.get(&c).cloned().flatten();
+            out.push(c);
+            at = next;
         }
-        let top = self.imported.get(&None);
-        out.extend(top.into_iter().flatten().map(String::as_str));
+        out.push(None);
         out
     }
+
+    /// The function `name` of the first module of `own` that has one.
+    fn imported_def(&self, own: &Own<'_>, name: &str) -> Option<String> {
+        let owners = self.owners.get(name)?;
+        let of = |id: &str| self.defs.get(&(id.to_string(), name.to_string()));
+        let id = if owners.len() < own.ids.len() {
+            let first = owners.iter().filter_map(|o| own.at.get(o.as_str())).min()?;
+            of(own.ids[*first])
+        } else {
+            own.ids.iter().find_map(|id| of(id))
+        };
+        id.cloned()
+    }
+}
+
+/// The modules of this file that one scope imports, by id: in source order and by position.
+#[derive(Default)]
+struct Own<'a> {
+    ids: Vec<&'a str>,
+    at: HashMap<&'a str, usize>,
 }
 
 fn edge(b: &mut Builder, from: &str, to: &str, relation: Relation, loc: Loc) {
@@ -383,8 +417,11 @@ fn definitions<'t>(
     let file_id = b.file_id.clone();
     let mut bodies = Vec::new();
     let mut imports = HashSet::new();
-    let mut stack: Vec<(Node<'t>, Option<String>)> = vec![(root, None)];
-    let push = |stack: &mut Vec<_>, n: Node<'t>, module: &Option<String>| {
+    let mut owned = HashSet::new();
+    // A module: its id, the call that declares it and how deep it nests.
+    type Module<'t> = Option<Rc<(String, Node<'t>, usize)>>;
+    let mut stack: Vec<(Node<'t>, Module<'t>)> = vec![(root, None)];
+    let push = |stack: &mut Vec<_>, n: Node<'t>, module: &Module<'t>| {
         stack.extend(children(n).into_iter().rev().map(|c| (c, module.clone())));
     };
     while let Some((n, module)) = stack.pop() {
@@ -395,7 +432,7 @@ fn definitions<'t>(
         };
         let (args, body) = (child(n, "arguments"), child(n, "do_block"));
         let loc = line(n);
-        let parent = module.as_deref();
+        let parent = module.as_ref().map(|m| m.0.as_str());
         let kw = kw.as_str();
         if CONTAINERS.contains(&kw) {
             let Some((args, name)) = args.and_then(|a| {
@@ -404,6 +441,8 @@ fn definitions<'t>(
             }) else {
                 continue;
             };
+            let depth = module.as_ref().map_or(0, |m| m.2 + 1) % MAX_NEST;
+            let outer = parent.filter(|_| depth > 0);
             let id = if kw == "defimpl" {
                 let target = keyword_alias(args, "for", src);
                 let t = target.as_deref().unwrap_or_default();
@@ -414,20 +453,19 @@ fn definitions<'t>(
                 };
                 declare(b, &id, &label, &label, loc);
                 let full = target.map_or_else(String::new, |t| format!("{name}.{t}"));
-                f.names.insert(id.clone(), full);
+                f.name(&id, full);
                 // A protocol of another file: the edge is dropped below.
                 let proto = b.plain_id(&[&name]);
                 edge(b, &id, &proto, Relation::IMPLEMENTS, loc);
                 id
             } else {
                 let id = b.plain_id(&[&name]);
-                declare(b, &id, &name, &name, loc);
                 // Only a top-level module is a target of another file: a nested `Supervisor`
                 // would take every `use Supervisor`.
-                if parent.is_none() {
-                    b.res.ex_refs.push(format!("m\t{id}\t{name}"));
+                if declare(b, &id, &name, &name, loc) && parent.is_none() {
+                    b.res.ex_refs.push(fact(&["m", &id, &name]));
                 }
-                f.register(&id, &name, parent);
+                f.register(&id, &name, outer);
                 id
             };
             // Upstream: a `defmodule` is contained by the file even when nested.
@@ -436,18 +474,21 @@ fn definitions<'t>(
                 .unwrap_or(&file_id)
                 .to_string();
             edge(b, &from, &id, Relation::CONTAINS, loc);
-            f.enclosing.insert(id.clone(), module.clone());
+            f.enclosing.insert(id.clone(), outer.map(str::to_string));
             if let Some(body) = body {
-                push(&mut stack, body, &Some(id));
+                push(&mut stack, body, &Some(Rc::new((id, n, depth))));
             }
         } else if DEFS.contains(&kw) {
             let Some((args, name)) = args.and_then(|a| Some((a, def_name(a, src)?))) else {
                 continue;
             };
             let container = parent.unwrap_or(&file_id).to_string();
-            let id = f.def_id(&container, n, &name, src);
-            f.enclosing.insert(id.clone(), module.clone());
-            if declare(b, &id, &name, &format!("{name}()"), loc) {
+            let scope = module.as_ref().map_or(root, |m| m.1);
+            let id = f.def_id(&container, scope, &name, src);
+            f.enclosing.insert(id.clone(), parent.map(str::to_string));
+            declare(b, &id, &name, &format!("{name}()"), loc);
+            // A name of no letter or digit (`_`) has the id of its container.
+            if id != container && owned.insert((container.clone(), id.clone())) {
                 let relation = if parent.is_some() {
                     Relation::METHOD
                 } else {
@@ -455,9 +496,12 @@ fn definitions<'t>(
                 };
                 edge(b, &container, &id, relation, loc);
             }
-            f.defs
-                .entry((container, name))
-                .or_insert_with(|| id.clone());
+            let key = (container, name);
+            if !f.defs.contains_key(&key) {
+                let owners = f.owners.entry(key.1.clone()).or_default();
+                owners.push(key.0.clone());
+                f.defs.insert(key, id.clone());
+            }
             // `def f(x), do: expr` has no `do_block`.
             if let Some(body) = body.or_else(|| keyword_value(args, "do", src)) {
                 bodies.push((id, body));
@@ -465,13 +509,13 @@ fn definitions<'t>(
         } else if let Some(args) = args.filter(|_| IMPORTS.contains(&kw)) {
             for name in modules(args, src) {
                 if imports.insert(name.clone()) {
-                    b.res
-                        .ex_refs
-                        .push(format!("i\t{}\t{name}", n.start_position().row + 1));
+                    let row = (n.start_position().row + 1).to_string();
+                    b.res.ex_refs.push(fact(&["i", &row, &name]));
                 }
                 // `alias` and `require` bring no function into scope.
                 if kw == "import" || kw == "use" {
-                    f.imported.entry(module.clone()).or_default().push(name);
+                    let at = parent.map(str::to_string);
+                    f.imported.entry(at).or_default().push(name);
                 }
             }
             if kw == "alias" {
@@ -490,13 +534,34 @@ fn definitions<'t>(
 
 /// The calls of each body: an edge within the file, else a fact for [`resolve`].
 fn calls(b: &mut Builder, f: &mut File, bodies: Vec<(String, Node<'_>)>, src: &[u8]) {
-    let by_name: HashMap<String, String> = f
-        .names
-        .iter()
-        .map(|(id, name)| (name.clone(), id.clone()))
+    // Of two modules of one name, the later.
+    let by_name: HashMap<String, String> = (f.order.iter())
+        .map(|id| (f.names[id].clone(), id.clone()))
         .collect();
+    // Each scope that imports anything has a number: what it imports, all and of this file.
+    let mut level: HashMap<Option<String>, usize> = HashMap::new();
+    let mut levels: Vec<(Vec<String>, Own)> = Vec::new();
+    for at in std::iter::once(None).chain(f.order.iter().cloned().map(Some)) {
+        let Some(names) = f.imported.remove(&at) else {
+            continue;
+        };
+        let mut own = Own::default();
+        for id in names.iter().filter_map(|n| by_name.get(n)) {
+            own.at.entry(id).or_insert(own.ids.len());
+            own.ids.push(id);
+        }
+        level.insert(at, levels.len());
+        levels.push((names, own));
+    }
+    let mut known: HashMap<(usize, String), Option<String>> = HashMap::new();
+    let mut told = HashSet::new();
     let mut seen = HashSet::new();
     for (caller, body) in bodies {
+        let own = f.enclosing.get(&caller).cloned().flatten();
+        let scopes: Vec<usize> = (f.scopes(own.as_ref()).iter())
+            .filter_map(|s| level.get(s).copied())
+            .collect();
+        let own = own.unwrap_or_else(|| b.file_id.clone());
         let mut stack = vec![body];
         while let Some(n) = stack.pop() {
             stack.extend(children(n).into_iter().rev());
@@ -518,63 +583,65 @@ fn calls(b: &mut Builder, f: &mut File, bodies: Vec<(String, Node<'_>)>, src: &[
             else {
                 continue;
             };
-            let member = target.kind() == "dot";
-            let mut callee = text(target, src);
-            let mut module = None;
-            if member {
-                let dotted = callee.trim_end_matches('.');
-                callee = trim_space(dotted.rsplit('.').next().unwrap_or_default()).to_string();
-                // `Mod.fun()`: keep the module. A variable or atom receiver names none.
-                let parts = children(target);
-                if parts.len() == 3 {
-                    let receiver = text(parts[0], src);
-                    if is_module_ref(&receiver) {
-                        module = Some(f.expand(&receiver, Some(&caller)));
-                    }
+            let row = (n.start_position().row + 1).to_string();
+            let (callee, found, unbound);
+            if target.kind() == "dot" {
+                // `Mod.fun()`. A variable, an atom or a call before the dot names no module.
+                let [receiver, _, name] = children(target)[..] else {
+                    continue;
+                };
+                if !matches!(receiver.kind(), "alias" | "identifier" | "dot") {
+                    continue;
                 }
+                let receiver = text(receiver, src);
+                if !is_module_ref(&receiver) {
+                    continue;
+                }
+                // It reaches the named module's own function only.
+                callee = text(name, src);
+                let module = f.expand(&receiver, Some(&caller));
+                found = by_name
+                    .get(&module)
+                    .and_then(|id| f.defs.get(&(id.clone(), callee.clone())).cloned());
+                unbound = fact(&["q", &row, &caller, &callee, &module]);
+            } else {
+                callee = text(target, src);
+                if MD_BUILTIN_GLOBALS.contains(&callee.as_str()) {
+                    continue;
+                }
+                // The caller's module, then what it imports.
+                found = match f.defs.get(&(own.clone(), callee.clone())) {
+                    Some(id) => Some(id.clone()),
+                    None => scopes.iter().find_map(|&l| {
+                        known
+                            .entry((l, callee.clone()))
+                            .or_insert_with(|| f.imported_def(&levels[l].1, &callee))
+                            .clone()
+                    }),
+                };
+                let at: Vec<String> = scopes.iter().map(usize::to_string).collect();
+                let head = ["u", &row, &caller, &callee].into_iter();
+                let parts: Vec<&str> = head.chain(at.iter().map(String::as_str)).collect();
+                unbound = fact(&parts);
             }
-            if callee.is_empty()
-                || module.is_none() && MD_BUILTIN_GLOBALS.contains(&callee.as_str())
-            {
+            if let Some(t) = found.filter(|t| *t != caller) {
+                if seen.insert((caller.clone(), t.clone())) {
+                    edge(b, &caller, &t, Relation::CALLS, line(n));
+                }
                 continue;
             }
-            let def = |container: &str| f.defs.get(&(container.to_string(), callee.clone()));
-            let found = match &module {
-                // A remote call reaches the named module's own function only.
-                Some(m) => by_name.get(m).and_then(|id| def(id)),
-                None if member => None,
-                // A bare call: the caller's module, then what it imports.
-                None => {
-                    let own = f.enclosing.get(&caller).cloned().flatten();
-                    def(own.as_deref().unwrap_or(&b.file_id)).or_else(|| {
-                        f.visible(&caller)
-                            .iter()
-                            .find_map(|s| by_name.get(*s).and_then(|id| def(id)))
-                    })
+            if unbound.starts_with('u') {
+                if scopes.is_empty() {
+                    continue;
                 }
-            };
-            match found.filter(|t| **t != caller) {
-                Some(t) => {
-                    if seen.insert((caller.clone(), t.clone())) {
-                        edge(b, &caller, t, Relation::CALLS, line(n));
-                    }
-                }
-                None => {
-                    let row = n.start_position().row + 1;
-                    let fact = match module {
-                        Some(m) => format!("q\t{row}\t{caller}\t{callee}\t{m}"),
-                        None if member => continue,
-                        None => {
-                            let scope = f.visible(&caller).join(",");
-                            if scope.is_empty() {
-                                continue;
-                            }
-                            format!("u\t{row}\t{caller}\t{callee}\t{scope}")
-                        }
-                    };
-                    b.res.ex_refs.push(fact);
+                for &l in scopes.iter().filter(|l| told.insert(**l)) {
+                    let n = l.to_string();
+                    let names = levels[l].0.iter().map(String::as_str);
+                    let parts: Vec<&str> = ["s", &n].into_iter().chain(names).collect();
+                    b.res.ex_refs.push(fact(&parts));
                 }
             }
+            b.res.ex_refs.push(unbound);
         }
     }
 }
@@ -641,8 +708,8 @@ pub(super) fn resolve(
     // Module name (and its id form) -> (id, file) of each top-level declaration.
     let mut modules: HashMap<&str, BTreeSet<(&str, &str)>> = HashMap::new();
     let mut by_id: HashMap<String, BTreeSet<(&str, &str)>> = HashMap::new();
-    let mut in_file: HashMap<&str, HashSet<&str>> = HashMap::new();
-    let mut named: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    // Name -> the files with a node of it -> its ids.
+    let mut named: HashMap<&str, HashMap<&str, Vec<&str>>> = HashMap::new();
     let mut defs: HashMap<(&str, &str), &str> = HashMap::new();
     let mut pairs: HashSet<(&str, &str)> = HashSet::new();
     for r in &ex {
@@ -653,7 +720,6 @@ pub(super) fn resolve(
                     .entry(make_id(&[name]))
                     .or_default()
                     .insert((id, &r.file));
-                in_file.entry(&r.file).or_default().insert(name);
             }
         }
         let labels: HashMap<&str, &str> = r
@@ -663,7 +729,8 @@ pub(super) fn resolve(
             .collect();
         for n in &r.nodes {
             let name = n.label.trim_matches(['(', ')']).trim_start_matches('.');
-            named.entry(name).or_default().push((&n.id, &r.file));
+            let files = named.entry(name).or_default();
+            files.entry(&r.file).or_default().push(&n.id);
         }
         for e in &r.edges {
             if e.relation == Relation::METHOD
@@ -705,6 +772,8 @@ pub(super) fn resolve(
     for kind in ["i", "u", "q"] {
         for r in &ex {
             let file_id = r.nodes[0].id.as_str();
+            // The number of a scope -> the files with a module it imports.
+            let mut scopes: HashMap<&str, Vec<&str>> = HashMap::new();
             for fact in &r.ex_refs {
                 let parts: Vec<&str> = fact.split('\t').collect();
                 match parts[..] {
@@ -738,17 +807,21 @@ pub(super) fn resolve(
                             row,
                         );
                     }
-                    ["u", row, caller, callee, scope] if kind == "u" => {
-                        let in_scope: Vec<(&str, &str)> = named
-                            .get(callee)
+                    ["s", at, ref names @ ..] if kind == "u" => {
+                        let files = names.iter().filter_map(|n| modules.get(n)).flatten();
+                        scopes.insert(at, files.map(|(_, file)| *file).collect());
+                    }
+                    ["u", row, caller, callee, ref at @ ..] if kind == "u" => {
+                        let Some(files) = named.get(callee) else {
+                            continue;
+                        };
+                        // ponytail: per call, one lookup for each imported module of the corpus.
+                        let of = at.iter().filter_map(|a| scopes.get(a)).flatten();
+                        let of: BTreeSet<&str> = of.copied().collect();
+                        let in_scope: Vec<(&str, &str)> = of
                             .into_iter()
-                            .flatten()
-                            .copied()
-                            .filter(|(_, file)| {
-                                in_file
-                                    .get(file)
-                                    .is_some_and(|m| scope.split(',').any(|s| m.contains(s)))
-                            })
+                            .filter_map(|f| Some((f, files.get(f)?)))
+                            .flat_map(|(f, ids)| ids.iter().map(move |id| (*id, f)))
                             .collect();
                         let found = match in_scope.as_slice() {
                             [one] => Some(one.0),

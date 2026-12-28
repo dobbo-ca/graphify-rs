@@ -229,3 +229,129 @@ fn an_import_covers_its_module_and_those_in_it() {
         &["Sibling.go() calls Helpers.fmt()"],
     );
 }
+
+/// `__MODULE__.{B,C}` is one name, not a list with the module `C` in it.
+#[test]
+fn a_braced_module_name_imports_no_member() {
+    let x = run(&[
+        ("a.ex", "defmodule C do\n  def cc, do: 1\nend\n"),
+        (
+            "b.ex",
+            "defmodule T do\n  import __MODULE__.{B,C,\tD}\n  def t, do: cc()\nend\n",
+        ),
+    ]);
+    want(&x, &["b.ex imports module_b_c_d"], &["T.t() calls C.cc()"]);
+}
+
+/// A node has the name that first takes its id, and only that one is a target of other files.
+#[test]
+fn modules_that_share_an_id_have_one_name() {
+    let x = run(&[
+        (
+            "a.ex",
+            "defmodule Foo.Bar do\n  def f, do: 1\nend\n\
+             defmodule Foo_Bar do\n  def g, do: 1\nend\n\
+             defmodule O do\n  defmodule In do\n    def f, do: 1\n  end\nend\n\
+             defmodule In do\n  def g, do: 1\nend\n",
+        ),
+        (
+            "b.ex",
+            "defmodule U do\n  import In\n  def a, do: Foo.Bar.f()\n  \
+             def b, do: Foo_Bar.g()\n  def c, do: In.f()\n  def d, do: g()\nend\n",
+        ),
+    ]);
+    let calls: Vec<String> = edges(&x)
+        .into_iter()
+        .filter(|e| e.contains(" calls "))
+        .collect();
+    assert_eq!(calls, ["U.a() calls Foo.Bar.f()"]);
+}
+
+/// `A.B` and `B` in `A` are both `A.B`: the later one is meant, on every run.
+#[test]
+fn of_two_modules_of_one_name_the_later_is_called() {
+    let src = "defmodule A.B do\n  def f, do: 1\nend\n\
+               defmodule A do\n  defmodule B do\n    def g, do: 2\n    def f, do: 2\n  end\nend\n\
+               defmodule C do\n  import A.B\n  def j, do: f()\n  def k, do: A.B.f()\nend\n";
+    for _ in 0..8 {
+        let x = run(&[("a.ex", src)]);
+        want(
+            &x,
+            &["C.j() calls B.f()", "C.k() calls B.f()"],
+            &["C.j() calls A.B.f()"],
+        );
+    }
+}
+
+/// D-041 gives `B.Ex` of `a.ex` another id, because the file `a_ex_b.ex` has its id.
+#[test]
+fn a_module_with_the_id_of_a_file_is_still_found() {
+    let x = run(&[
+        (
+            "a.ex",
+            "defmodule B.Ex do\n  alias D.E\n  def go, do: E.e()\nend\n",
+        ),
+        (
+            "a_ex_b.ex",
+            "defmodule D.E do\n  alias B.Ex\n  def e, do: Ex.go()\nend\n",
+        ),
+    ]);
+    want(
+        &x,
+        &[
+            "a_ex_b.ex imports B.Ex",
+            "D.E.e() calls B.Ex.go()",
+            "B.Ex.go() calls D.E.e()",
+        ],
+        &[],
+    );
+}
+
+/// The facts of a file grow with its size, not with imports times calls or with the depth.
+#[test]
+fn facts_stay_linear() {
+    let lines = |f: &dyn Fn(usize) -> String| (0..2000).map(f).collect::<String>();
+    let wide = format!(
+        "defmodule A do\n{}def f do\n{}end\nend\n",
+        lines(&|i| format!("import Q{i}\n")),
+        lines(&|i| format!("g{i}()\n")),
+    );
+    let deep = format!(
+        "{}{}",
+        lines(&|i| format!("defmodule M{i} do\nimport I{i}\ndef f, do: (g(); B.h())\n")),
+        "end\n".repeat(2000),
+    );
+    for src in [wide, deep] {
+        let r = file_from_bytes("a.ex", src.as_bytes());
+        let size: usize = r.ex_refs.iter().map(String::len).sum();
+        assert!(
+            size > 2000 && size < 10 * src.len(),
+            "{size} of {}",
+            src.len()
+        );
+    }
+}
+
+/// The formatter breaks a long one-liner after `do:`; a remote call may break after its dot.
+#[test]
+fn a_line_break_after_a_keyword_or_a_dot() {
+    let x = run(&[
+        (
+            "a.ex",
+            "defmodule A do\n  alias B.C, as:\n    D\n\n  def f(x),\n    do:\n      g(x)\n\n  \
+             def g(x), do:\tD.c(x)\n\n  def h(x), do: B.C.\n    c(x)\nend\n\
+             defprotocol P do\nend\ndefimpl P, for:\n  List do\nend\n",
+        ),
+        ("b.ex", "defmodule B.C do\n  def c(x), do: x\nend\n"),
+    ]);
+    want(
+        &x,
+        &[
+            "A.f() calls A.g()",
+            "A.g() calls B.C.c()",
+            "A.h() calls B.C.c()",
+            "P (for List) implements P",
+        ],
+        &[],
+    );
+}

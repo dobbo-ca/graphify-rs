@@ -564,8 +564,9 @@ pub struct Result {
     /// #466: the names a Julia file imports from `Base`; a method of one extends `Base`.
     pub jl_base: Vec<String>,
     /// What an Elixir file binds across files, split by tabs: `m id name` a top-level module,
-    /// `i line name` an import, `u line caller callee scope,..` a bare call and
-    /// `q line caller callee module` one that names its module.
+    /// `i line name` an import, `q line caller callee module` a call that names its module,
+    /// `u line caller callee n..` a bare one that sees the scopes `n`, and before it `s n name..`
+    /// for each: the modules that scope imports.
     pub ex_refs: Vec<String>,
     /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
     pub path_refs: Vec<String>,
