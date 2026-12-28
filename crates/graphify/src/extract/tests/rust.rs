@@ -7201,3 +7201,14 @@ fn test_use_in_an_inline_module_names_no_item_of_the_parent_file_932() {
     let got = reached_files(&ext, "db.rs", "imports_from", "Error");
     assert!(!got.contains("src/lib.rs"), "{got:?}");
 }
+
+// #946: the names of one `use` have one order in the cache file, not the order of a `HashSet`.
+#[test]
+fn test_rust_use_names_have_one_order() {
+    let src = b"use crate::m::{h, g, f, e, d, c, b, a};\n";
+    let r = crate::extract::rust::extract_rust("src/lib.rs", src).unwrap();
+    let names: Vec<&str> = (r.rs_mods.iter())
+        .filter_map(|l| l.strip_prefix('+'))
+        .collect();
+    assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+}
