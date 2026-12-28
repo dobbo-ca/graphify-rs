@@ -19,6 +19,7 @@ mod csharp_resolve;
 mod css;
 mod dart;
 mod dispatch;
+mod elixir;
 #[allow(clippy::module_inception)]
 mod extract;
 mod golang;

@@ -236,6 +236,7 @@ impl Result {
             (r#","NoRecursion":"#, &self.no_recursion),
             (r#","RazorInjects":"#, &self.razor_injects),
             (r#","JlBase":"#, &self.jl_base),
+            (r#","ExRefs":"#, &self.ex_refs),
             (r#","PathRefs":"#, &self.path_refs),
             (r#","JsonRefs":"#, &self.json_refs),
         ] {
