@@ -13,7 +13,9 @@ use common::{COMMIT, TempDir, git, ok_in, read, s, write};
 const ENV: [(&str, &str); 1] = [("GRAPHIFY_MTIME_GRANULARITY_MS", "0")];
 
 /// Go `stallJulia`.
-const STALL_JULIA: &str = "@testset \"t0\" begin\n    @testset \"t1\" begin\n        l2";
+/// Makes the tsx parser retry without end, also in tree-sitter 0.25.10 (arborist-rs
+/// `parse_stops_loop`). Go's julia stall input parses since 0.25.10.
+const STALL: &str = "<>{1=<a:e:a]b 0}y`:{{w(n:nosx.tpe{{}}2:){x:u;`";
 
 /// Go `fpRoot`: a git repo with a.go and b.go committed.
 fn fp_root() -> TempDir {
@@ -157,13 +159,12 @@ fn test_changed_inputs_take_full_path() {
     }
 }
 
-// Also needs julia (graphify-rs-ihc.38) for the stall.
 #[test]
 // cli test (ihc.20): needs resolve
 fn test_over_budget_update_repeats_warning() {
     let root = fp_root();
     let r = root.path();
-    write(&r.join("s.jl"), STALL_JULIA);
+    write(&r.join("s.tsx"), STALL);
     let budget = [ENV[0], ("GRAPHIFY_PARSE_BUDGET", "65536")];
     ok_in(r, &["build", s(r)], &budget);
     for i in 0..2 {
