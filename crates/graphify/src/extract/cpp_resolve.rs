@@ -33,6 +33,9 @@ struct Local<'a> {
     to: u32,
 }
 
+/// The `(scope, name as written, kind)` of a `using`.
+type Using<'a> = (Cow<'a, str>, &'a str, &'a str);
+
 #[derive(Default)]
 pub(crate) struct CppTypes<'a> {
     /// (class, field) to a type; "" once two types were declared. A smart pointer is `~T`.
@@ -76,7 +79,7 @@ pub(crate) struct CppTypes<'a> {
     /// A file to the `(scope, name as written, kind)` of each `using` in it: scope "" is the file
     /// level, a path is the block of that namespace, `f:id` the body of a function; kind `d` is
     /// `using namespace N;`, `f` is `using N::f;`.
-    usings: HashMap<&'a str, Vec<(Cow<'a, str>, &'a str, &'a str)>>,
+    usings: HashMap<&'a str, Vec<Using<'a>>>,
     /// Alias to the target as written, of `namespace alias = a::b;`.
     aliases: HashMap<&'a str, &'a str>,
     /// `name` to the paths of the functions declared `static` at namespace scope, each with the
