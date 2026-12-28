@@ -5,6 +5,7 @@
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use gostd::strings::to_lower;
 use gostd::unicode::{is_letter, is_number};
@@ -55,8 +56,7 @@ pub(crate) fn salt_file_collisions<'a>(
     }
     if !late.is_empty() {
         let mut taken: HashSet<(usize, &str)> = HashSet::default();
-        let mut keys: Vec<&str> = late.keys().copied().collect();
-        keys.sort_unstable();
+        let keys: BTreeSet<&str> = late.keys().copied().collect();
         // The last file of a stub, and whether no key starts as its ids do.
         let mut last: (&str, bool) = ("", false);
         for (j, r) in results.iter().enumerate() {
@@ -68,8 +68,8 @@ pub(crate) fn salt_file_collisions<'a>(
                 }
                 if last.0 != t.file {
                     let p = make_id(&[&t.file]);
-                    let at = keys.partition_point(|k| *k < p.as_str());
-                    let none = keys.get(at).is_none_or(|k| !k.starts_with(&p));
+                    let next = keys.range(p.as_str()..).next();
+                    let none = next.is_none_or(|k| !k.starts_with(&p));
                     last = (&t.file, t.file.is_ascii() && !p.is_empty() && none);
                 }
                 !last.1
