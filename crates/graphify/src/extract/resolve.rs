@@ -3251,6 +3251,7 @@ fn resolve_all(
     super::razor::bind_csharp(results, &cs, &mut nodes, &mut edges);
     super::dart::bind_files(results, &mut nodes, &mut edges);
     super::sql::bind_stubs(results, &mut nodes, &mut edges);
+    super::erlang::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);

@@ -30,6 +30,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("elixir", include_str!("../elixir.rs")),
     ("powershell", include_str!("../powershell.rs")),
     ("dispatch", include_str!("../dispatch.rs")),
+    ("erlang", include_str!("../erlang.rs")),
     ("extract", include_str!("../extract.rs")),
     ("golang", include_str!("../golang.rs")),
     ("groovy", include_str!("../groovy.rs")),
