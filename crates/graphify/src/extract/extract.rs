@@ -528,6 +528,10 @@ pub struct Result {
     /// (a `uses` entry), `b\tclass id\tline\tbase` (a base class declared elsewhere) and
     /// `c\tcaller id\tline\tcallee` (a call the file cannot place).
     pub pas: Vec<String>,
+    /// What an ObjC file leaves to the corpus (`objc.rs`), split by tabs: `K id name` a class,
+    /// `F class field type` a property or ivar and `C caller f|r receiver type callee line` a
+    /// message the file could not bind.
+    pub objc: Vec<String>,
     /// The parse budget stopped the parse; only the file node is here.
     pub over_budget: bool,
     /// The line of the syntax error that lost symbols (upstream's `parse_errors` and the gate of
@@ -615,6 +619,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     py_fixtures => "PyFixtures" omitempty,
     py_rebound => "PyRebound" omitempty,
     pas => "Pas" omitempty,
+    objc => "Objc" omitempty,
     over_budget => "OverBudget" omitempty,
     error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
@@ -773,6 +778,13 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".yaml" | ".yml" => super::yaml::extract_yaml(rel, src),
         ".py" => super::python::extract_python(rel, src),
         ".rs" => super::rust::extract_rust(rel, src),
+        // A `.m` with no ObjC directive is MATLAB or Octave: no extractor reads it.
+        ".m" if !super::objc::is_objc(src) => Some(Result::default()),
+        ".m" | ".mm" => super::objc::extract_objc(rel, src),
+        // ObjC first: an ObjC++ header holds C++ tokens too.
+        ".h" if super::objc::is_objc(src) || super::objc::is_foundation_enum_header(src) => {
+            super::objc::extract_objc(rel, src)
+        }
         ".h" if is_cpp_header(src) => super::cpp::extract_cpp(rel, src),
         ".h" | ".c" => super::c::extract_c(rel, src),
         ".cpp" | ".cc" | ".cxx" | ".hpp" | ".hh" | ".hxx" | ".cu" | ".cuh" | ".metal" | ".ino" => {

@@ -229,6 +229,7 @@ impl Result {
             (r#","PyRebound":"#, &self.py_rebound),
             (r#","GoIfaces":"#, &self.go_ifaces),
             (r#","Pas":"#, &self.pas),
+            (r#","Objc":"#, &self.objc),
             (r#","JsWorkspaces":"#, &self.js_workspaces),
             (r#","RustOnly":"#, &self.rust_only),
             (r#","RbClasses":"#, &self.rb_classes),

@@ -29,6 +29,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("dart", include_str!("../dart.rs")),
     ("elixir", include_str!("../elixir.rs")),
     ("powershell", include_str!("../powershell.rs")),
+    ("objc", include_str!("../objc.rs")),
     ("dispatch", include_str!("../dispatch.rs")),
     ("erlang", include_str!("../erlang.rs")),
     ("extract", include_str!("../extract.rs")),

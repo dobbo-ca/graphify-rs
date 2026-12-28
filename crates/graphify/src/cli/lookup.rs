@@ -31,7 +31,7 @@ use super::main::{
 };
 use super::{Error, Out};
 use crate::detect::go_lossy;
-use crate::extract::is_cpp_header;
+use crate::extract::{is_cpp_header, is_objc};
 use crate::idutil::make_id;
 use crate::query::{Graph, Link, Node, prefer_named};
 
@@ -1452,6 +1452,8 @@ fn parsed_end(file: &str, lines: &[String], start: usize, name: &str) -> Option<
     let ext = file.rsplit_once('.')?.1.to_lowercase();
     let lang = match ext.as_str() {
         "c" => g::c::language(),
+        "m" | "mm" => g::objc::language(),
+        "h" if is_objc(src.as_bytes()) => g::objc::language(),
         "h" if !is_cpp_header(src.as_bytes()) => g::c::language(),
         "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "cu" | "cuh" | "metal" | "ino" => {
             g::cpp::language()
