@@ -400,7 +400,7 @@ fn extract_js_typed(
 
         for i in 0..root.child_count() {
             if let Some(n) = root.child(i) {
-                js.js_statement(n, src, "");
+                js.js_statement(n, root, src, "");
             }
         }
         // One walk serves the import calls and every body jsCalls registered. The
@@ -715,7 +715,8 @@ impl Js {
     /// Go `jsStatement`: handles one node, unwrapping `export ...` first, and recurses into
     /// anything it has no case for: a declaration in an IIFE, a callback or an `if` is a
     /// file-level one. `owner` is the caller of the closures met on the way, empty for none.
-    fn js_statement(&mut self, n: Node<'_>, src: &[u8], owner: &str) {
+    /// `up` is the parent of `n`: a `Node::parent` walks down from the root each time.
+    fn js_statement(&mut self, n: Node<'_>, up: Node<'_>, src: &[u8], owner: &str) {
         match n.kind() {
             "export_statement" => {
                 let d = n.child_by_field_name("declaration");
@@ -724,7 +725,7 @@ impl Js {
                     self.js_default(n, d, src);
                 }
                 if let Some(d) = d {
-                    self.js_statement(d, src, owner);
+                    self.js_statement(d, n, src, owner);
                     if !self.b.js_ns.is_empty() {
                         let id = self.b.id(&[&field_text(d, "name", src)]);
                         self.js_exp.insert(id);
@@ -766,9 +767,9 @@ impl Js {
             "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                 self.js_named_type(n, src)
             }
-            "lexical_declaration" | "variable_declaration" => self.js_var_funcs(n, src, owner),
+            "lexical_declaration" | "variable_declaration" => self.js_var_funcs(n, up, src, owner),
             "expression_statement" => {
-                self.js_module_exports(n, src);
+                self.js_module_exports(n, up, src);
                 if !self.js_member_assign(n, src) {
                     // Only a closure in a call statement is the file's call.
                     let mut owner = owner.to_string();
@@ -823,7 +824,7 @@ impl Js {
     fn js_children(&mut self, n: Node<'_>, src: &[u8], owner: &str) {
         for i in 0..n.child_count() {
             if let Some(c) = n.child(i) {
-                self.js_statement(c, src, owner);
+                self.js_statement(c, n, src, owner);
             }
         }
     }
@@ -1023,8 +1024,8 @@ impl Js {
 
     /// graphify-rs-0gc.3: a module-level `module.exports = Foo` is the default export, and
     /// `module.exports = { A, B: b }` exports `A` and `b as B`, as `export { A, b as B }` does.
-    fn js_module_exports(&mut self, n: Node<'_>, src: &[u8]) {
-        if n.parent().is_none_or(|p| p.kind() != "program") {
+    fn js_module_exports(&mut self, n: Node<'_>, up: Node<'_>, src: &[u8]) {
+        if up.kind() != "program" {
             return;
         }
         let Some(a) = first_named(n).filter(|a| a.kind() == "assignment_expression") else {
@@ -2036,8 +2037,8 @@ impl Js {
     /// Go `jsVarFuncs`: captures `const foo = () => {}` and `const foo = function() {}`, the
     /// dominant way functions are defined in modern JS/TS. Below module level it makes no node
     /// and only walks the value, as upstream's #1077 guard.
-    fn js_var_funcs(&mut self, n: Node<'_>, src: &[u8], owner: &str) {
-        let mut p = n.parent();
+    fn js_var_funcs(&mut self, n: Node<'_>, up: Node<'_>, src: &[u8], owner: &str) {
+        let mut p = Some(up);
         let exported = p.is_some_and(|x| x.kind() == "export_statement");
         if exported {
             p = p.and_then(|x| x.parent());
@@ -2089,7 +2090,7 @@ impl Js {
                             && js_const_value(d, v, exported, src))
                 });
                 if !skip {
-                    self.js_statement(t, src, owner);
+                    self.js_statement(t, d, src, owner);
                 }
             }
             let Some(val) = val else { continue };
@@ -2125,7 +2126,7 @@ impl Js {
                 continue;
             }
             if !top || !func {
-                self.js_statement(val, src, owner);
+                self.js_statement(val, d, src, owner);
                 continue;
             }
             let name = field_text(d, "name", src);
