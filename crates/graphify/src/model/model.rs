@@ -1,7 +1,7 @@
 //! Port of `model.go`: Node, Edge, Extraction and the assembled Graph.
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use gostd::json::{
     self, DecodeState, EncodeState, Error as JsonError, Marshal, RawMessage, Unmarshal, Value,
@@ -10,6 +10,7 @@ use gostd::json::{
 
 use super::code::{Confidence, File, LOC_DEFERRED, LOC_FLAGS, LOC_TYPE_ONLY, Loc, Relation};
 use super::{Attributes, Text};
+use crate::fasthash;
 
 /// D-265: the attribute of a Python variable, field or Enum member (`var`, `field`, `member`). No
 /// name lookup lets one tie with another node.
@@ -383,13 +384,13 @@ pub struct Graph {
     /// Undirected neighbours by node position, no repeats.
     pub(super) adj: Vec<Vec<u32>>,
     /// Node pairs already in `adj`.
-    pub(super) pairs: HashSet<u64>,
+    pub(super) pairs: fasthash::HashSet<u64>,
     /// Edges already stored, by (source position, target position, relation code).
-    pub(super) seen: HashMap<(u32, u32, u32), u32>,
+    pub(super) seen: fasthash::HashMap<(u32, u32, u32), u32>,
     /// The same for ids that contain NUL, by the joined key of v0.10.1.
     pub(super) seen_s: HashSet<String>,
     /// Node id -> position in `order`.
-    pub(super) index: HashMap<Text, u32>,
+    pub(super) index: fasthash::HashMap<Text, u32>,
     /// Node insertion order.
     pub(super) order: Vec<Text>,
     /// Go `Graph.Unclassified`: per lowercased extension, files the walk saw but no extractor handles.
@@ -444,7 +445,7 @@ impl Graph {
     /// Go `Graph.Reserve`: room for `n` nodes (fresh node tables, as Go's `make`).
     pub fn reserve(&mut self, n: usize) {
         self.nodes = Vec::with_capacity(n);
-        self.index = HashMap::with_capacity(n);
+        self.index = fasthash::HashMap::with_capacity_and_hasher(n, Default::default());
         self.order = Vec::with_capacity(n);
         self.adj = Vec::with_capacity(n);
     }

@@ -9,6 +9,7 @@ pub use analyze::{
 };
 pub(crate) use analyze::{UPSTREAM_CODE_EXTS, is_real_node, method_ids};
 pub use questions::{Question, isolated_nodes, suggest_questions};
+pub(crate) use questions::{bridge_scores, questions_from};
 
 #[cfg(test)]
 mod tests;

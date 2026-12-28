@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::export::export::{
-    CompactWriter, JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
+    JsonGraph, has_parallel_links, to_json_link, to_json_node, write_json,
 };
 use crate::model::{Attributes, Edge, Graph, Node, Text, conf, file_of, line, rel};
 
@@ -154,7 +154,7 @@ fn test_write_json_matches_marshal_indent() {
                 let want = whole_json(&g, &communities, commit);
                 for workers in [1, 4] {
                     let mut got = Vec::new();
-                    write_json(&mut got, &g, &communities, commit, workers, CHUNK)
+                    write_json(&mut got, &g, &communities, commit, workers, CHUNK, false)
                         .expect("writeJSON");
                     let text = std::str::from_utf8(&got).expect("graph.json is UTF-8");
                     assert!(
@@ -176,23 +176,34 @@ fn test_write_json_matches_marshal_indent() {
     }
 }
 
-/// D-172: the compact writer equals `Compact` of the indented document, for any write split.
+/// D-172: compact output equals `Compact` of the indented document, for any chunking.
 #[test]
 fn test_write_json_compact_is_whitespace_stripped_pretty() {
     let (mut g, communities) = stream_graph(20, 30);
     g.unclassified = BTreeMap::from([(".a \"b\\\" c".to_string(), 2)]);
-    let mut pretty = Vec::new();
-    write_json(&mut pretty, &g, &communities, "abc 123", 2, 8).expect("writeJSON");
+    let write = |workers, chunk, compact| {
+        let mut out = Vec::new();
+        write_json(
+            &mut out,
+            &g,
+            &communities,
+            "abc 123",
+            workers,
+            chunk,
+            compact,
+        )
+        .expect("writeJSON");
+        out
+    };
+    let pretty = write(2, 8, false);
     let mut want = Vec::new();
     gostd::json::compact(&mut want, &pretty, false).expect("compact");
     assert!(want.len() < pretty.len() && !want.contains(&b'\n'));
-    for split in [1, 7, 4096] {
-        let mut got = Vec::new();
-        let mut c = CompactWriter::new(&mut got);
-        for part in pretty.chunks(split) {
-            std::io::Write::write_all(&mut c, part).expect("write");
-        }
-        assert!(got == want, "split {split}: compact output differs");
+    for (workers, chunk) in [(1, 1), (1, 512), (4, 3), (4, 8)] {
+        assert!(
+            write(workers, chunk, true) == want,
+            "workers={workers} chunk={chunk}: compact output differs"
+        );
     }
 }
 

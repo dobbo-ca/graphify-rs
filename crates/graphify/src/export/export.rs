@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{self, DirBuilder};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -220,16 +220,37 @@ gostd::json_fields!(decode StoredHyper, "export.storedHyper", {
     graph => "graph",
 });
 
+/// The bytes of graph.json that [`read_hyperedges`] looks at before it reads the whole file.
+const HYPEREDGES_TAIL: u64 = 64 << 10;
+
+/// The last `n` bytes of the file at `path`, all of it if it is shorter.
+fn tail(path: &Path, n: u64) -> io::Result<Vec<u8>> {
+    let mut f = fs::File::open(path)?;
+    let at = f.metadata()?.len().saturating_sub(n);
+    f.seek(SeekFrom::Start(at))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data)?;
+    Ok(data)
+}
+
 /// Upstream `build._load_existing_graph`: the hyperedges of the graph.json at `path`, at the top
 /// level or under `graph`. None for a file that is absent or does not parse.
 pub fn read_hyperedges(path: &Path) -> Vec<Value> {
+    // An empty set, the usual case, needs no parse. The top-level key is near the end.
+    let empty = |data: &[u8]| {
+        [br#""hyperedges":[]"#.as_slice(), br#""hyperedges": []"#]
+            .iter()
+            .any(|w| data.windows(w.len()).rev().any(|x| x == *w))
+    };
+    // A match in the tail is one in the file, which then is not read in full (#764).
+    if tail(path, HYPEREDGES_TAIL).is_ok_and(|t| empty(&t)) {
+        return Vec::new();
+    }
     let Ok(data) = fs::read(path) else {
         return Vec::new();
     };
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data);
-    // An empty set, the usual case, needs no parse. The top-level key is near the end.
-    let empty = |w: &[u8]| data.windows(w.len()).rev().any(|x| x == w);
-    if empty(br#""hyperedges":[]"#) || empty(br#""hyperedges": []"#) {
+    if empty(data) {
         return Vec::new();
     }
     let Ok(stored) = unmarshal::<StoredHyper>(data) else {
@@ -289,18 +310,8 @@ pub fn to_json(
     // `write_atomic` carries `io::Error`: the export error of `write_json` waits here.
     let mut failed = None;
     write_atomic(path, 0o644, |w| {
-        let res = if pretty_json() {
-            write_json(w, g, c, built_at_commit, workers, JSON_CHUNK)
-        } else {
-            write_json(
-                &mut CompactWriter::new(w),
-                g,
-                c,
-                built_at_commit,
-                workers,
-                JSON_CHUNK,
-            )
-        };
+        let compact = !pretty_json();
+        let res = write_json(w, g, c, built_at_commit, workers, JSON_CHUNK, compact);
         res.map_err(|e| match e {
             Error::Io(e) => e,
             e => {
@@ -366,53 +377,41 @@ pub(crate) fn pretty_flag(v: &str) -> bool {
     )
 }
 
-/// Drops the whitespace outside strings from indented JSON written through it.
-pub(crate) struct CompactWriter<'a> {
-    w: &'a mut dyn Write,
-    in_str: bool,
-    esc: bool,
-}
-
-impl<'a> CompactWriter<'a> {
-    pub(crate) fn new(w: &'a mut dyn Write) -> Self {
-        Self {
-            w,
-            in_str: false,
-            esc: false,
-        }
-    }
-}
-
-impl Write for CompactWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut out = Vec::with_capacity(buf.len());
-        for &b in buf {
-            if self.in_str {
-                if self.esc {
-                    self.esc = false;
-                } else if b == b'\\' {
-                    self.esc = true;
-                } else if b == b'"' {
-                    self.in_str = false;
-                }
+/// Drops the whitespace outside strings from indented JSON. `in_str` and `esc` carry the state
+/// from one part of a document to the next.
+fn strip_whitespace(buf: &mut Vec<u8>, in_str: &mut bool, esc: &mut bool) {
+    buf.retain(|&b| {
+        if *in_str {
+            if *esc {
+                *esc = false;
+            } else if b == b'\\' {
+                *esc = true;
             } else if b == b'"' {
-                self.in_str = true;
-            } else if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
-                continue;
+                *in_str = false;
             }
-            out.push(b);
+        } else if b == b'"' {
+            *in_str = true;
+        } else if matches!(b, b' ' | b'\n' | b'\t' | b'\r') {
+            return false;
         }
-        self.w.write_all(&out)?;
-        Ok(buf.len())
-    }
+        true
+    });
+}
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.w.flush()
+/// Writes `part` of an indented document, which starts and ends outside a string, without its
+/// whitespace if `compact`.
+fn write_part(w: &mut dyn Write, part: &[u8], compact: bool) -> io::Result<()> {
+    if !compact {
+        return w.write_all(part);
     }
+    let mut out = part.to_vec();
+    strip_whitespace(&mut out, &mut false, &mut false);
+    w.write_all(&out)
 }
 
 /// Go `writeJSON` (`export.go:119`): streams the document `marshal_indent(JsonGraph, "", "  ")`
-/// would produce, with chunks of `chunk` records on `workers` threads.
+/// would produce, with chunks of `chunk` records on `workers` threads. `compact` leaves out the
+/// whitespace outside strings, each chunk on the thread that encodes it.
 pub(super) fn write_json(
     w: &mut dyn Write,
     g: &Graph,
@@ -420,6 +419,7 @@ pub(super) fn write_json(
     built_at_commit: &str,
     workers: usize,
     chunk: usize,
+    compact: bool,
 ) -> Result<(), Error> {
     let nc = node_community(communities);
     let names = label_communities_by_hub(g, communities);
@@ -444,11 +444,11 @@ pub(super) fn write_json(
         ));
     };
 
-    w.write_all(&env[..at])?;
-    w.write_all(b"\n  \"nodes\": ")?;
+    write_part(w, &env[..at], compact)?;
+    write_part(w, b"\n  \"nodes\": ", compact)?;
     let ids = g.node_ids();
     let stubs = import_stubs(edges);
-    write_chunks(w, ids.len(), workers, chunk, &|b, i| {
+    write_chunks(w, ids.len(), workers, chunk, compact, &|b, i| {
         let n = g.node(&ids[i]).expect("node of node_ids");
         let mut jn = to_json_node(n, &nc);
         if let Some(c) = jn.community {
@@ -462,13 +462,13 @@ pub(super) fn write_json(
         });
         append_json_node(b, &jn, stub, partial)
     })?;
-    w.write_all(b",\n  \"links\": ")?;
-    write_chunks(w, edges.len(), workers, chunk, &|b, i| {
+    write_part(w, b",\n  \"links\": ", compact)?;
+    write_chunks(w, edges.len(), workers, chunk, compact, &|b, i| {
         let e = &edges[i];
         append_json_link(b, &to_json_link(e), e.predicates(), e.also_seen())
     })?;
-    w.write_all(b",\n")?;
-    w.write_all(&env[at + ENVELOPE_SPLIT.len()..])?;
+    write_part(w, b",\n", compact)?;
+    write_part(w, &env[at + ENVELOPE_SPLIT.len()..], compact)?;
     Ok(())
 }
 
@@ -501,7 +501,8 @@ pub(super) fn has_parallel_links(edges: &[Edge]) -> bool {
 type ChunkEncoder<'a> = dyn Fn(&mut Vec<u8>, usize) -> Result<(), JsonError> + Sync + 'a;
 
 /// Go `writeChunks` (`export.go:172`): writes the indented top-level array of `n` records. `enc`
-/// appends record `i`, led by a comma, and runs on several threads. One chunk of `chunk` records
+/// appends record `i`, led by a comma, and runs on several threads, as does the stripping of a
+/// `compact` chunk. One chunk of `chunk` records
 /// per worker is encoded at a time, each into a buffer its worker keeps, and the batch is written
 /// in order.
 fn write_chunks(
@@ -509,6 +510,7 @@ fn write_chunks(
     n: usize,
     workers: usize,
     chunk: usize,
+    compact: bool,
     enc: &ChunkEncoder<'_>,
 ) -> Result<(), Error> {
     if n == 0 {
@@ -526,7 +528,11 @@ fn write_chunks(
                 .map(|(b, lo)| {
                     s.spawn(move || {
                         b.clear();
-                        (lo..n.min(lo + chunk)).try_for_each(|j| enc(b, j))
+                        (lo..n.min(lo + chunk)).try_for_each(|j| enc(b, j))?;
+                        if compact {
+                            strip_whitespace(b, &mut false, &mut false);
+                        }
+                        Ok(())
                     })
                 })
                 .collect();
@@ -543,7 +549,7 @@ fn write_chunks(
             w.write_all(&datas[c])?;
         }
     }
-    w.write_all(b"\n  ]")?;
+    write_part(w, b"\n  ]", compact)?;
     Ok(())
 }
 

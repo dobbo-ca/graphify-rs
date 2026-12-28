@@ -18,8 +18,24 @@ pub fn build(ext: Extraction) -> Graph {
 pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize) -> Graph {
     let n_nodes = nodes.iter().map(Vec::len).sum();
     let edges: Vec<Edge> = parts.into_iter().flatten().collect();
-    let order = edge_order(&edges, workers);
+    // The order only reads the edges, so it is sorted while the nodes go in.
+    let (order, (mut g, src, tgt)) = std::thread::scope(|s| {
+        let order = s.spawn(|| edge_order(&edges, workers));
+        let placed = place(nodes, n_nodes, &edges);
+        let order = order.join();
+        (
+            order.unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            placed,
+        )
+    });
+    g.add_edges_at(edges, &order, &src, &tgt);
+    disambiguate_file_labels(&mut g);
+    g
+}
 
+/// The graph of `nodes`, and each edge's endpoint positions in it; `NO_NODE` as the source marks
+/// an edge to leave out.
+fn place(nodes: Vec<Vec<Node>>, n_nodes: usize, edges: &[Edge]) -> (Graph, Vec<u32>, Vec<u32>) {
     let mut g = Graph::new();
     g.reserve(n_nodes);
     for n in nodes.into_iter().flatten() {
@@ -93,9 +109,7 @@ pub fn build_parts(nodes: Vec<Vec<Node>>, parts: Vec<Vec<Edge>>, workers: usize)
         }
         (src[i], tgt[i]) = (s_at, t_at);
     }
-    g.add_edges_at(edges, &order, &src, &tgt);
-    disambiguate_file_labels(&mut g);
-    g
+    (g, src, tgt)
 }
 
 /// Whether `file` has an extension, as Python `Path.suffix` reads it (`.env` has none).
