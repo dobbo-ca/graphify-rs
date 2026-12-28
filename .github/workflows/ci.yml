@@ -222,7 +222,8 @@ jobs:
             [registry."docker.io"]
               mirrors = ["mirror.gcr.io"]
       # The diff first: this one build runs the Go side and the Rust compile at the same time (one
-      # after the other, the job came near 5 minutes). The export below is then from the builder.
+      # after the other, the job came near 5 minutes). The export below is then from the builder. It
+      # goes to runner.temp: in the context it changes `COPY . .`, and graphdiff compiles again.
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -241,13 +242,13 @@ jobs:
           file: ci/Dockerfile
           target: gate-go-export
           push: false
-          outputs: type=local,dest=gate-go-out
+          outputs: type=local,dest=${{ runner.temp }}/gate-go-out
           cache-from: type=gha,scope=graphify-rs-gate-go
           cache-to: ${{ github.event_name != 'issue_comment' && 'type=gha,mode=min,scope=graphify-rs-gate-go' || '' }}
       - id: gate-go
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with: { name: graphify-gate-go, path: gate-go-out, if-no-files-found: error }
+        with: { name: graphify-gate-go, path: '${{ runner.temp }}/gate-go-out', if-no-files-found: error }
       # graphdiff: node and edge sets, Go against Rust, with parity/graphdiff/allow.toml (empty
       # today, so it passes exactly when the byte diff above does). It runs even when the byte diff
       # fails, so the log shows whether each difference is a recorded one. Read the step
