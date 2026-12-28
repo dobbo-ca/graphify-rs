@@ -563,6 +563,11 @@ pub struct Result {
     pub razor_injects: Vec<String>,
     /// #466: the names a Julia file imports from `Base`; a method of one extends `Base`.
     pub jl_base: Vec<String>,
+    /// What an Elixir file binds across files, split by tabs: `m id name` a top-level module,
+    /// `i line name` an import, `q line caller callee module` a call that names its module,
+    /// `u line caller callee n..` a bare one that sees the scopes `n`, and before it `s n name..`
+    /// for each: the modules that scope imports.
+    pub ex_refs: Vec<String>,
     /// #707: `<edge index>\t<path>` of each edge whose target is `make_id(path)`.
     pub path_refs: Vec<String>,
     /// #924: what a JSON config names by path, split by tabs: `e node loc path` for a relative
@@ -619,6 +624,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     no_recursion => "NoRecursion" omitempty,
     razor_injects => "RazorInjects" omitempty,
     jl_base => "JlBase" omitempty,
+    ex_refs => "ExRefs" omitempty,
     path_refs => "PathRefs" omitempty,
     json_refs => "JsonRefs" omitempty,
 });
@@ -787,6 +793,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".kt" | ".kts" => super::kotlin::extract_kotlin(rel, src),
         ".lua" | ".luau" | ".toc" => super::lua::extract_lua(rel, src),
         ".zig" => super::zig::extract_zig(rel, src),
+        ".ex" | ".exs" => super::elixir::extract_elixir(rel, src),
         ".ps1" | ".psm1" => super::powershell::extract_powershell(rel, src),
         ".psd1" => super::powershell::extract_powershell_manifest(rel, src),
         ".swift" => super::swift::extract_swift(rel, src),

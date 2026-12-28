@@ -554,6 +554,15 @@ fn rename(r: &mut Result, old: &str, new: &str) {
             *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");
         }
     }
+    // Elixir facts: `m id name`, and the caller of `u` and `q` is their third field.
+    for t in &mut r.ex_refs {
+        let at = if t.starts_with('m') { 1 } else { 2 };
+        if t.split('\t').nth(at) == Some(old) {
+            let field = |(i, f)| if i == at { new } else { f };
+            let parts: Vec<&str> = t.split('\t').enumerate().map(field).collect();
+            *t = parts.join("\t");
+        }
+    }
     r.no_recursion
         .iter_mut()
         .for_each(|s| match s.strip_prefix(old) {

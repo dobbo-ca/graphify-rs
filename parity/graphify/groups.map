@@ -91,3 +91,5 @@
 .psm1 powershell
 .psd1 powershell
 .sql sql
+.ex elixir
+.exs elixir
