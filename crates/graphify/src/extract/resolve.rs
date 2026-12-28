@@ -3157,6 +3157,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         .iter()
         .flatten()
         .chain(&out_nodes)
+        .filter(|_| !tf_dirs.is_empty())
         .map(|n| n.id)
         .collect();
     let mut anchors: HashMap<&str, String> = HashMap::default();
@@ -3264,29 +3265,38 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         edges = vec![out.edges];
     }
 
-    let chains = resolve_java_chains(
-        results,
-        &owner,
-        &id_file,
-        &methods,
-        &supers,
-        &edged_super,
-        &edges,
-    );
-    edges.push(chains);
-
-    // C# interface dispatch: join a single-implementer interface's method to the implementing
-    // method so directed walks do not stop at the interface.
-    let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
-    // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
     nested.retain(|id| is_kotlin(text(&id_file, id)));
-    dispatch.extend(resolve_jvm_dispatch(
-        &nodes, &edges, &jlater, &nested, &kt_sigs,
-    ));
-    // D-204: and Swift protocols (`swift_dispatch.py`).
-    dispatch.extend(resolve_swift_dispatch(&nodes, &edges));
-    // D-136: Go interfaces are implemented implicitly, by method set.
-    dispatch.extend(resolve_go_dispatch(results, &nodes));
+    // The passes only read the graph, and the chains add calls alone, which no dispatch reads:
+    // side by side.
+    let (chains, mut dispatch) = std::thread::scope(|s| {
+        let chains = spawn(s, || {
+            resolve_java_chains(
+                results,
+                &owner,
+                &id_file,
+                &methods,
+                &supers,
+                &edged_super,
+                &edges,
+            )
+        });
+        // graphify-rs-0gc.91 (D-105): the same for Java and Kotlin interfaces.
+        let jvm = spawn(s, || {
+            resolve_jvm_dispatch(&nodes, &edges, &jlater, &nested, &kt_sigs)
+        });
+        // D-204: and Swift protocols (`swift_dispatch.py`).
+        let swift = spawn(s, || resolve_swift_dispatch(&nodes, &edges));
+        // D-136: Go interfaces are implemented implicitly, by method set.
+        let go = spawn(s, || resolve_go_dispatch(results, &nodes));
+        // C# interface dispatch: join a single-implementer interface's method to the
+        // implementing method so directed walks do not stop at the interface.
+        let mut dispatch = resolve_c_sharp_dispatch(results, &nodes, &edges, &explicit);
+        dispatch.extend(joined(jvm));
+        dispatch.extend(joined(swift));
+        dispatch.extend(joined(go));
+        (joined(chains), dispatch)
+    });
+    edges.push(chains);
     // D-195: a COBOL `PERFORM` of a paragraph of a copybook, or of the program that copies it.
     dispatch.extend(super::cobol::copybook_performs(results, &edges));
     edges.push(dispatch);
@@ -3328,11 +3338,15 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
 /// graph holds one `references` edge per pair, and this one comes first, so it takes the
 /// confidence of a signature reference it replaces.
 fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
+    let rust = |e: &Edge| has_ext(e.source_file.as_str(), ".rs");
+    let call = |e: &Edge| e.relation == Relation::CALLS && rust(e);
+    if !edges.iter().flatten().any(call) {
+        return;
+    }
     let values: HashSet<&str> = (nodes.iter().flatten())
         .filter(|n| !n.label.ends_with(')'))
         .map(|n| n.id.as_str())
         .collect();
-    let rust = |e: &Edge| has_ext(e.source_file.as_str(), ".rs");
     let extracted: HashSet<(Text, Text)> = (edges.iter().flatten())
         .filter(|e| {
             e.relation == Relation::REFERENCES && e.confidence == Confidence::EXTRACTED && rust(e)
@@ -3340,7 +3354,7 @@ fn rust_constructions(nodes: &[Vec<Node>], edges: &mut [Vec<Edge>]) {
         .map(|e| (e.source, e.target))
         .collect();
     for e in edges.iter_mut().flatten() {
-        if e.relation == Relation::CALLS && rust(e) && values.contains(e.target.as_str()) {
+        if call(e) && values.contains(e.target.as_str()) {
             e.relation = Relation::REFERENCES;
             e.context = "constructor";
             if extracted.contains(&(e.source, e.target)) {

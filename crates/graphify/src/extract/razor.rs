@@ -253,6 +253,14 @@ pub(crate) fn bind_csharp(
             }
         }
     }
+    // No edge of a Razor file: nothing to retarget.
+    if !edges
+        .iter()
+        .flatten()
+        .any(|e| razor(e.source_file.as_str()))
+    {
+        return;
+    }
     let by_id: HashMap<&str, &Node> = nodes.iter().flatten().map(|n| (n.id.as_str(), n)).collect();
     let mut usings: HashMap<&str, Vec<&str>> = HashMap::default();
     for e in edges.iter().flatten() {

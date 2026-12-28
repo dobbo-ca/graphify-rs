@@ -116,6 +116,22 @@ fn resolve_dispatch(
     if !nodes.iter().flatten().any(|n| in_lang(Some(n))) {
         return Vec::new();
     }
+    // No interface with an implementer: nothing to join.
+    // interface id -> implementer ids
+    let mut implementers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for e in edges.iter().flatten() {
+        if e.relation == Relation::IMPLEMENTS {
+            implementers.entry(&e.target).or_default().insert(&e.source);
+        }
+    }
+    if implementers.is_empty() {
+        return Vec::new();
+    }
+    // The only owners whose methods are read.
+    let joined: HashSet<&str> = implementers
+        .iter()
+        .flat_map(|(i, impls)| impls.iter().copied().chain([*i]))
+        .collect();
     // The last node of an id, kept only when it is a C# one: every use below asks for that.
     let mut node: HashMap<&str, &Node> = HashMap::default();
     for n in nodes.iter().flatten() {
@@ -130,17 +146,15 @@ fn resolve_dispatch(
         }
     }
 
-    // interface id -> implementer ids
-    let mut implementers: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     // owner id -> bare name (of an explicit C# one: interface id, NUL, name) -> method ids
     let mut methods: BTreeMap<&str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let defines = rel("defines");
     for e in edges.iter().flatten() {
-        if e.relation == Relation::IMPLEMENTS {
-            implementers.entry(&e.target).or_default().insert(&e.source);
         // `defines`: a C# property (#340).
-        } else if (e.relation == Relation::CONTAINS
+        if (e.relation == Relation::CONTAINS
             || e.relation == Relation::METHOD
-            || e.relation == rel("defines"))
+            || e.relation == defines)
+            && joined.contains(e.source.as_str())
             && !later.contains(e.target.as_str())
         {
             let Some(m) = node.get(e.target.as_str()) else {
