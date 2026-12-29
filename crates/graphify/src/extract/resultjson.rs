@@ -260,6 +260,9 @@ impl Result {
         if self.r_lang {
             b.extend_from_slice(br#","RLang":true"#);
         }
+        if self.sh_script {
+            b.extend_from_slice(br#","ShScript":true"#);
+        }
         b.push(b'}');
         Ok(())
     }

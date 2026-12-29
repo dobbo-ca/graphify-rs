@@ -264,6 +264,7 @@ fn full() -> Result {
         error_line: 7,
         plain_c: true,
         r_lang: true,
+        sh_script: true,
         rust_only: vec![s(24)],
         rb_classes: vec!["a_rb_point".to_string()],
         no_recursion: vec!["a_f".to_string()],

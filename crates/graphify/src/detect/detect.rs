@@ -170,6 +170,13 @@ pub fn shebang_ext(src: &[u8]) -> &'static str {
         .unwrap_or("")
 }
 
+/// Upstream `Path(rel).suffix == ""` for a name that Go gives an extension: the name is a dot and
+/// no other dot (`.xinitrc`), so a shebang names its language.
+pub(crate) fn is_dotfile(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name.rfind('.') == Some(0)
+}
+
 /// Go `SupportedExtensions` (a `map[string]bool`): the lowercased file suffixes an extractor
 /// handles, in Go's declaration order.
 pub static SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -1035,7 +1042,7 @@ pub(super) fn shebang_ext_of_file(path: &Path) -> &'static str {
     shebang_ext(&buf[..n])
 }
 
-/// Go `packageManifestFiles`.
+/// Go `packageManifestFiles`, the part upstream has too: it matches these names in any case.
 const PACKAGE_MANIFEST_FILES: &[&str] = &[
     "pyproject.toml",
     "Cargo.toml",
@@ -1044,7 +1051,10 @@ const PACKAGE_MANIFEST_FILES: &[&str] = &[
     // D-173: upstream's `apm.yml`, not in Go.
     "apm.yml",
     "apm.yaml",
-    // D-240: the JS workspaces, not in Go.
+];
+
+/// D-240: the JS workspace files, not in Go. Their tools read these exact names.
+const JS_MANIFEST_FILES: &[&str] = &[
     "package.json",
     "pnpm-workspace.yaml",
     "tsconfig.json",
@@ -1447,9 +1457,11 @@ pub(super) fn collect_files_report_in(
         if !SUPPORTED_EXTENSIONS.contains(&ext.as_str())
             && !MCP_CONFIG_FILES.iter().any(|s| s.as_bytes() == name)
         {
-            // An extensionless file may still be a script: sniff its first line for a shebang
-            // naming an interpreter that has an extractor.
-            if !ext.is_empty() || shebang_ext_of_file(&env.io(path)).is_empty() {
+            // An extensionless file or a dotfile may still be a script: sniff its first line for a
+            // shebang naming an interpreter that has an extractor.
+            if !(ext.is_empty() || is_dotfile(slash_rel))
+                || shebang_ext_of_file(&env.io(path)).is_empty()
+            {
                 rep.skipped += 1;
                 let asset_pdf = ext == ".pdf"
                     && slash_rel
@@ -1817,7 +1829,10 @@ pub(crate) fn collect_manifests_in(root: &Path, scope: &Scope) -> Result<Vec<Str
             return Walk::Continue;
         }
         let name = d.name.as_bytes();
-        if !PACKAGE_MANIFEST_FILES.iter().any(|s| s.as_bytes() == name)
+        if !(PACKAGE_MANIFEST_FILES
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s.as_bytes()))
+            || JS_MANIFEST_FILES.iter().any(|s| s.as_bytes() == name))
             || !admit_file(rel_b, d, &real_root)
         {
             return Walk::Continue;

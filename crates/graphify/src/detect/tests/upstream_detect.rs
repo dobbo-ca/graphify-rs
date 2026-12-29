@@ -2424,3 +2424,22 @@ fn shebang_ext_versioned_interpreters() {
         assert_eq!(shebang_ext(src), want, "{}", crate::detect::go_lossy(src));
     }
 }
+
+/// #977: a dotfile is a script by its shebang, and a manifest name matches in any case.
+#[test]
+fn dotfile_shebang_and_manifest_case() {
+    let t = TempDir::new();
+    must_write(&t.path().join(".xinitrc"), "#!/bin/sh\nfoo() { :; }\n");
+    must_write(&t.path().join(".plainrc"), "a=1\n");
+    must_write(&t.path().join("a/cargo.toml"), "[package]\nname = \"a\"\n");
+    must_write(
+        &t.path().join("b/PyProject.toml"),
+        "[project]\nname = \"b\"\n",
+    );
+    let rep = collect_files_report(t.path(), WORKERS).unwrap();
+    assert_eq!(rep.files, [".xinitrc"]);
+    assert_eq!(
+        crate::detect::collect_manifests(t.path()).unwrap(),
+        ["a/cargo.toml", "b/PyProject.toml"]
+    );
+}

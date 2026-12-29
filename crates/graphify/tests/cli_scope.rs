@@ -193,6 +193,49 @@ fn a_declared_language_resolves_imports() {
     }
 }
 
+/// #977: a dotfile with a declared language keeps that language's imports; an absolute
+/// `source` in one declared as a shell script stays outside the tree (D-107).
+#[test]
+fn a_declared_dotfile_keeps_its_imports() {
+    use gostd::json::Value;
+    let d = TempDir::new();
+    d.write(
+        ".graphifyrc",
+        "language.pythonrc=python\nlanguage.zshrc=bash\n",
+    );
+    d.write("p/.pythonrc", "from helpers import greet\n");
+    d.write("p/helpers.py", "def greet(): pass\n");
+    d.write("z/.zshrc", "source /lib/x.sh\n");
+    d.write("lib/x.sh", "a() { :; }\n");
+    ok_in(d.path(), &["build", "."], &[]);
+    let v: Value = gostd::json::unmarshal(graph(&d).as_bytes()).expect("JSON");
+    let Value::Object(g) = &v else {
+        panic!("{v:?}")
+    };
+    let list = |key: &str| match g.get(key) {
+        Some(Value::Array(a)) => a,
+        other => panic!("{key}: {other:?}"),
+    };
+    let text = |v: &Value, key: &str| match v {
+        Value::Object(o) => match o.get(key) {
+            Some(Value::String(s)) => s.clone(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    let file = |id: &str| {
+        let n = list("nodes").iter().find(|n| text(n, "id") == id);
+        n.map_or_else(String::new, |n| text(n, "source_file"))
+    };
+    let imports: Vec<(String, String)> = (list("links").iter())
+        .filter(|l| text(l, "relation") == "imports_from")
+        .map(|l| (file(&text(l, "source")), file(&text(l, "target"))))
+        .collect();
+    let has = |a: &str, b: &str| imports.iter().any(|(s, t)| s == a && t == b);
+    assert!(has("p/.pythonrc", "p/helpers.py"), "{imports:?}");
+    assert!(!has("z/.zshrc", "lib/x.sh"), "{imports:?}");
+}
+
 #[test]
 fn a_changed_language_reads_the_files_again() {
     let d = TempDir::new();

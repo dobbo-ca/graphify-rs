@@ -142,3 +142,75 @@ fn ejs_slurp_tags_and_an_include_named_like_a_page() {
         .collect();
     assert_eq!(targets, ["v/page.ejs"]);
 }
+
+/// #977: a dotfile is read by its shebang; `.ino` and `.ejs` mark a syntax error.
+#[test]
+fn dotfile_shebang_and_syntax_marks() {
+    use crate::extract::extract::file_from_bytes;
+    let r = file_from_bytes(".xinitrc", b"#!/bin/sh\nfoo() { :; }\n");
+    assert!(r.nodes.iter().any(|n| n.label == "foo()"), "{:?}", r.nodes);
+    for (rel, src) in [("a.ino", "class {{{\n"), ("a.ejs", "<% function ( %>\n")] {
+        assert_ne!(file_from_bytes(rel, src.as_bytes()).error_line, 0, "{rel}");
+    }
+}
+
+/// #977: a shell dotfile sources the files beside it, and its bare commands are shell calls.
+#[test]
+fn dotfile_shell_sources_and_calls() {
+    let files = [
+        (
+            "h/.xinitrc",
+            "#!/bin/sh\nsource lib.sh\nsource \"$DIR/lib2.sh\"\nmain() { exec_wm; }\n",
+        ),
+        ("h/lib.sh", "a() { :; }\n"),
+        ("h/lib2.sh", "b() { :; }\n"),
+        ("l/a.py", "def exec_wm():\n    pass\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| crate::extract::extract::file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = crate::extract::resolve::resolve(&results, &rels, 1);
+    let file = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map_or("", |n| n.source_file.as_str())
+    };
+    let mut imports: Vec<&str> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "imports_from")
+        .map(|e| file(&e.target))
+        .collect();
+    imports.sort();
+    assert_eq!(imports, ["h/lib.sh", "h/lib2.sh"], "{:?}", ext.edges);
+    assert!(
+        !(ext.edges.iter()).any(|e| e.relation.as_str() == "calls" && file(&e.target) == "l/a.py"),
+        "{:?}",
+        ext.edges
+    );
+}
+
+/// #977: no name of another language binds into a shell script without an extension. The
+/// declared-language cases are in `tests/cli_scope.rs`: `DECLARED` is one for the process.
+#[test]
+fn no_bind_into_scripts() {
+    use crate::extract::extract::file_from_bytes;
+    let files = [
+        ("bin/tool", "#!/bin/sh\ndeploy() { :; }\n"),
+        ("src/a.py", "def main():\n    deploy()\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = crate::extract::resolve::resolve(&results, &rels, 1);
+    let file = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map_or("", |n| n.source_file.as_str())
+    };
+    assert!(
+        !(ext.edges.iter()).any(|e| file(&e.source) == "src/a.py" && file(&e.target) == "bin/tool"),
+        "{:?}",
+        ext.edges
+    );
+}
