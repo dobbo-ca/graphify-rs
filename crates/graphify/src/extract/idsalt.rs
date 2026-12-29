@@ -596,8 +596,8 @@ fn rename(r: &mut Result, old: &str, new: &str) {
             *t = parts.join("\t");
         }
     }
-    // Solidity facts hold an id as a whole tab field.
-    for t in &mut r.sol_refs {
+    // Solidity and Blood facts hold an id as a whole tab field.
+    for t in r.sol_refs.iter_mut().chain(&mut r.blood_refs) {
         if t.split('\t').any(|f| f == old) {
             let field = |f| if f == old { new } else { f };
             *t = t.split('\t').map(field).collect::<Vec<_>>().join("\t");

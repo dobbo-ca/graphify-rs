@@ -581,6 +581,9 @@ pub struct Result {
     pub sol_refs: Vec<String>,
     /// #976: what a Blade template names, `relation\tname`, for [`super::blade::bind`].
     pub blade_refs: Vec<String>,
+    /// #975: the qualified calls of a Blood file, split by tabs: caller, line, callee, then the
+    /// identifiers of the path (`blood.rs`).
+    pub blood_refs: Vec<String>,
     /// What a VB.NET file binds across files (`vbnet.rs`), split by tabs: `i ns..` its imports,
     /// `t id kind name namespace nested..` a type, `m id kind type owner name fewest,most` a
     /// method, `d type name` a field, property or event, and
@@ -648,6 +651,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     ex_refs => "ExRefs" omitempty,
     sol_refs => "SolRefs" omitempty,
     blade_refs => "BladeRefs" omitempty,
+    blood_refs => "BloodRefs" omitempty,
     vb_refs => "VbRefs" omitempty,
     path_refs => "PathRefs" omitempty,
     json_refs => "JsonRefs" omitempty,
@@ -840,6 +844,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".erl" | ".hrl" | ".escript" => super::erlang::extract_erlang(rel, src),
         ".f" | ".f90" | ".f95" | ".f03" | ".f08" => super::fortran::extract_fortran(rel, src),
         ".sol" => super::solidity::extract_solidity(rel, src),
+        ".blood" => super::blood::extract_blood(rel, src),
         ".vb" => super::vbnet::extract_vbnet(rel, src),
         ".lisp" | ".cl" | ".lsp" | ".asd" => super::commonlisp::extract_commonlisp(rel, src),
         ".dm" | ".dme" => super::dm::extract_dm(rel, src),
