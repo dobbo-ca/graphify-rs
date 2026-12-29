@@ -1,9 +1,11 @@
 #!/bin/sh
 # The performance gate (bench.yml): `build` and `update` with no change, of the last release against
 # this commit, on the corpora of parity/corpora.txt. Each run takes turns; the medians compare.
+# Noise, measured with one commit on both sides (3 runs on ubuntu-latest, 42 rows each): build time
+# 0.98-1.03, update time 0.96-1.10, peak memory 0.97-1.05.
 # Exit 1 if this commit is slower or larger than the release by more than the tolerance AND by more
 # than the floor (the floor covers the phases that take some milliseconds).
-# env: RUNS (5), TIME_TOL (1.10), MEM_TOL (1.10), TIME_FLOOR_MS (20), MEM_FLOOR_MB (5), CORPORA,
+# env: RUNS (5), TIME_TOL (1.15), MEM_TOL (1.10), TIME_FLOOR_MS (20), MEM_FLOOR_MB (5), CORPORA,
 #      BASE_BIN, HEAD_BIN, GNU_TIME
 set -e
 runs=${RUNS:-5}
@@ -62,7 +64,7 @@ while read -r name url sha; do
   for phase in build update; do
     echo "$(median 1 "$w/base.$phase") $(median 2 "$w/base.$phase") $(median 1 "$w/head.$phase") $(median 2 "$w/head.$phase")" |
       awk -v n="$name" -v p="$phase" -v f="$w/fail" \
-        -v tt="${TIME_TOL:-1.10}" -v mt="${MEM_TOL:-1.10}" \
+        -v tt="${TIME_TOL:-1.15}" -v mt="${MEM_TOL:-1.10}" \
         -v tf="${TIME_FLOOR_MS:-20}" -v mf="${MEM_FLOOR_MB:-5}" '{
           slow = $3 > $1 * tt && $3 - $1 > tf * 1e6
           large = $4 > $2 * mt && $4 - $2 > mf * 1024
