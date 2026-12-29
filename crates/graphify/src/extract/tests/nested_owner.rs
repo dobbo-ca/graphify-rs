@@ -1589,3 +1589,22 @@ fn test_scala_nested_type_takes_no_namesake() {
     let got = scala_type_edges(&[namesake, ("x/A.scala", src)]);
     assert!(got.contains("In inherits Shape@x/Shape.scala"), "{got:?}");
 }
+
+/// #985: a nested type and its methods name a sibling, declared before or after, and a type
+/// further out; not a type parameter, a qualified name or an `object`.
+#[test]
+fn test_scala_nested_type_names_a_sibling() {
+    let got = scala_type_edges(&[(
+        "A.scala",
+        "object Ops extends App {\n  class U(s: Sib) extends T {\n    def f(a: Sib): T = null\n    class D extends Sib\n  }\n  trait T\n  class Sib\n  object O\n  class G[Sib](s: Sib) extends ext.T\n  class P(o: O, p: P)\n}\n",
+    )]);
+    let want = [
+        "D inherits Sib@A.scala",
+        "Ops inherits App@",
+        "U inherits T@A.scala",
+        "U references Sib@A.scala",
+        "U.f() references Sib@A.scala",
+        "U.f() references T@A.scala",
+    ];
+    assert_eq!(got, want.map(str::to_string).into());
+}

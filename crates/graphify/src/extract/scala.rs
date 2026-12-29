@@ -13,7 +13,7 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
-use crate::model::{Confidence, Edge, Relation};
+use crate::model::{Confidence, Edge, Relation, context_of, rel};
 
 /// Go `scalaCallKinds`, set by `register_kinds`.
 static SCALA_CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -32,6 +32,7 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
         }
         b.flush_nested_calls();
         scala_drop_imported(&mut b.res, root, &local, src);
+        b.scala_lexical_refs(root, src);
         b.res
     })
 }
@@ -211,6 +212,7 @@ impl Builder {
         }
         let type_id = self.id(&[&name]);
         self.def(&type_id, &name, &name, line(n));
+        self.scala_ids.insert(n.start_byte(), type_id.clone());
 
         let body = n.child_by_field_name("body");
         let skip = scala_type_params(n, &scala_nested(body, src), src);
@@ -275,23 +277,7 @@ impl Builder {
         let at = self.res.type_refs.len();
         self.scala_bases(id, n, src);
         self.scala_class_refs(id, n, skip, src);
-        let mut qualified = HashSet::default();
-        let derives = child_by_kind(n, "derives_clause");
-        let mut stack: Vec<Node<'_>> = n
-            .child_by_field_name("extend")
-            .into_iter()
-            .chain(derives)
-            .collect();
-        while let Some(c) = stack.pop() {
-            if matches!(c.kind(), "stable_type_identifier" | "field_expression") {
-                let last = c.named_child_count().checked_sub(1);
-                if let Some(last) = last.and_then(|i| c.named_child(i)) {
-                    qualified.insert(node_text(last, src).into_owned());
-                }
-            } else if c.kind() != "arguments" {
-                push_named_rev(&mut stack, c);
-            }
-        }
+        let qualified = scala_qualified(n, src);
         let refs = self.res.type_refs.split_off(at);
         let refs = refs
             .into_iter()
@@ -300,6 +286,107 @@ impl Builder {
             r.scoped = true;
             r
         }));
+    }
+
+    /// #985: an edge to each type that a nested type, or a method of one, names and that a
+    /// template body around it declares: a sibling, or one further out. It is in this file, so
+    /// the resolver, which knows no nested type, is not asked.
+    fn scala_lexical_refs(&mut self, root: Node<'_>, src: &[u8]) {
+        let is_type = |c: &Node<'_>| {
+            matches!(
+                c.kind(),
+                "class_definition"
+                    | "object_definition"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "given_definition"
+            )
+        };
+        // (a type, the types declared around it, the type parameters around it, nested or not)
+        let mut stack = Vec::new();
+        let mut tops: Vec<Node<'_>> = (0..root.child_count())
+            .filter_map(|i| root.child(i))
+            .collect();
+        while let Some(n) = tops.pop() {
+            if is_type(&n) {
+                stack.push((n, HashMap::default(), HashSet::default(), false));
+            } else if n.kind() == "package_clause"
+                && let Some(body) = n.child_by_field_name("body")
+            {
+                tops.extend((0..body.child_count()).filter_map(|i| body.child(i)));
+            }
+        }
+        stack.reverse();
+        while let Some((n, around, params, nested)) = stack.pop() {
+            let params = scala_type_params(n, &params, src);
+            let Some(id) = self.scala_ids.get(&n.start_byte()).cloned() else {
+                continue;
+            };
+            if nested {
+                let at = self.res.type_refs.len();
+                self.scala_bases(&id, n, src);
+                self.scala_class_refs(&id, n, &params, src);
+                let mut skip = scala_qualified(n, src);
+                skip.extend(params.iter().cloned());
+                self.scala_bind_lexical(at, &around, &skip);
+            }
+            let Some(body) = n.child_by_field_name("body") else {
+                continue;
+            };
+            let members: Vec<Node<'_>> = (0..body.child_count())
+                .filter_map(|i| body.child(i))
+                .collect();
+            let mut visible: HashMap<String, String> = around;
+            for m in &members {
+                // An `object` declares no type of its name.
+                if is_type(m)
+                    && m.kind() != "object_definition"
+                    && let Some(id) = self.scala_ids.get(&m.start_byte())
+                {
+                    visible.insert(scala_type_name(*m, src), id.clone());
+                }
+            }
+            for name in scala_aliases(body, src) {
+                visible.remove(&name);
+            }
+            for m in members.into_iter().rev() {
+                if is_type(&m) {
+                    stack.push((m, visible.clone(), params.clone(), true));
+                } else if nested && let Some(mid) = self.scala_ids.get(&m.start_byte()).cloned() {
+                    let at = self.res.type_refs.len();
+                    self.scala_signature(&mid, m, &params, src);
+                    self.scala_bind_lexical(at, &visible, &HashSet::default());
+                }
+            }
+        }
+    }
+
+    /// Takes the references from `at` on: an edge for each whose name `visible` holds and
+    /// `skip` does not, nothing for the others.
+    fn scala_bind_lexical(
+        &mut self,
+        at: usize,
+        visible: &HashMap<String, String>,
+        skip: &HashSet<String>,
+    ) {
+        for r in self.res.type_refs.split_off(at) {
+            let Some(target) = visible.get(&*r.name) else {
+                continue;
+            };
+            if skip.contains(&*r.name) || *target == *r.from_id {
+                continue;
+            }
+            self.res.edges.push(Edge {
+                source: r.from_id,
+                target: target.into(),
+                relation: rel(&r.relation),
+                confidence: Confidence::EXTRACTED,
+                source_file: self.src,
+                source_location: r.loc,
+                context: context_of(&r.context),
+                ..Edge::default()
+            });
+        }
     }
 
     /// Upstream `_scala_extra_walk` (`engine.py:7937-7955`): a node per `simple_enum_case` /
@@ -345,6 +432,7 @@ impl Builder {
         let path = format!("{outer_path}.{name}");
         self.nested.add_type(&path);
         self.add_node(&type_id, &name, line(n));
+        self.scala_ids.insert(n.start_byte(), type_id.clone());
         self.res.edges.push(Edge {
             source: outer_id.into(),
             target: (&type_id).into(),
@@ -420,6 +508,7 @@ impl Builder {
             }
         }
         self.add_node(&mid, &format!("{name}.{mname}()"), line(m));
+        self.scala_ids.insert(m.start_byte(), mid.clone());
         self.res.edges.push(Edge {
             source: type_id.into(),
             target: (&mid).into(),
@@ -918,6 +1007,27 @@ fn scala_receiver_table(
         stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
     }
     table
+}
+
+/// The last name of each qualified name in the bases and the `derives` clause of `n`.
+fn scala_qualified(n: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    let mut stack: Vec<Node<'_>> = n
+        .child_by_field_name("extend")
+        .into_iter()
+        .chain(child_by_kind(n, "derives_clause"))
+        .collect();
+    while let Some(c) = stack.pop() {
+        if matches!(c.kind(), "stable_type_identifier" | "field_expression") {
+            let last = c.named_child_count().checked_sub(1);
+            if let Some(last) = last.and_then(|i| c.named_child(i)) {
+                out.insert(node_text(last, src).into_owned());
+            }
+        } else if c.kind() != "arguments" {
+            push_named_rev(&mut stack, c);
+        }
+    }
+    out
 }
 
 /// Whether the members of the type `n` can see names that its body does not declare.

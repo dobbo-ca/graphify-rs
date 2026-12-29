@@ -50,6 +50,8 @@ pub(crate) struct Builder {
     pub(crate) go_generic: HashSet<String>,
     /// The names of the nested Java types in scope.
     pub(crate) java_nested: HashSet<String>,
+    /// #985: the node of each Scala type and method, by its start byte.
+    pub(crate) scala_ids: HashMap<u32, String>,
     /// D-263: the type parameters of each Go method that has its own, by its start byte.
     pub(crate) go_method_tparams: HashMap<u32, HashSet<String>>,
     /// D-263: the walk is at the declarations that come back with the type parameters blanked.
@@ -90,6 +92,7 @@ impl Builder {
             go_imps: HashMap::default(),
             go_generic: HashSet::default(),
             java_nested: HashSet::default(),
+            scala_ids: HashMap::default(),
             go_method_tparams: HashMap::default(),
             go_late: false,
             claims: RefCell::default(),
