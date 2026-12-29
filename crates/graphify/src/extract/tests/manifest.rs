@@ -474,3 +474,11 @@ fn shared_package_name_keeps_every_manifest() {
         ])
     );
 }
+
+/// #977: upstream lowercases a manifest name.
+#[test]
+fn manifest_name_in_any_case() {
+    let root = TempDir::new();
+    write_manifest_file(&root, "PyProject.toml", "[project]\nname = \"myproj\"\n");
+    assert_package_graph(root.path(), &["PyProject.toml"], "myproj", &[]);
+}

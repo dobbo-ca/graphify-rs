@@ -142,3 +142,14 @@ fn ejs_slurp_tags_and_an_include_named_like_a_page() {
         .collect();
     assert_eq!(targets, ["v/page.ejs"]);
 }
+
+/// #977: a dotfile is read by its shebang; `.ino` and `.ejs` mark a syntax error.
+#[test]
+fn dotfile_shebang_and_syntax_marks() {
+    use crate::extract::extract::file_from_bytes;
+    let r = file_from_bytes(".xinitrc", b"#!/bin/sh\nfoo() { :; }\n");
+    assert!(r.nodes.iter().any(|n| n.label == "foo()"), "{:?}", r.nodes);
+    for (rel, src) in [("a.ino", "class {{{\n"), ("a.ejs", "<% function ( %>\n")] {
+        assert_ne!(file_from_bytes(rel, src.as_bytes()).error_line, 0, "{rel}");
+    }
+}

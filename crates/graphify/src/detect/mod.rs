@@ -12,7 +12,7 @@ pub use detect::{
     Error, SUPPORTED_EXTENSIONS, WalkReport, collect_files, collect_files_report,
     collect_manifests, go_lossy, is_document, is_lock_file, is_sensitive, shebang_ext,
 };
-pub(crate) use detect::{Scope, collect_files_in_scope, collect_manifests_in};
+pub(crate) use detect::{Scope, collect_files_in_scope, collect_manifests_in, is_dotfile};
 pub(crate) use gitignore::{git_may_fetch, hardened_git, output_within};
 
 #[cfg(test)]

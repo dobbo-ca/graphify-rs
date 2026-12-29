@@ -751,7 +751,8 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
 }
 
 /// Go `fileFromBytes` (`extract.go:239-307`): `to_utf8`, the MCP config check, then the
-/// extension (lowercased Go `filepath.Ext`, or the shebang's for an extensionless file).
+/// extension (lowercased Go `filepath.Ext`, or the shebang's for an extensionless file or a
+/// dotfile).
 pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     // D-193: a `.dfm` that starts `FF 0A` is a binary resource stream, which is not UTF-8.
     let binary_dfm = src.starts_with(&[0xff, 0x0a]);
@@ -762,7 +763,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         return Some(super::mcpconfig::extract_mcp_config(rel, src));
     }
     let mut ext = gostd::strings::to_lower(lang_ext(rel));
-    if ext.is_empty() {
+    if ext.is_empty()
+        || crate::detect::is_dotfile(rel)
+            && !crate::detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str())
+    {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use arborist_grammars::{javascript, tsx, typescript};
@@ -784,7 +788,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ".liquid" => super::liquid::extract_liquid(rel, raw),
         // D-173: a package manifest (`manifest.rs`), never YAML keys (upstream routes it first).
         ".yaml" | ".yml"
-            if matches!(gostd::filepath::base(rel).as_str(), "apm.yml" | "apm.yaml") =>
+            if matches!(
+                gostd::filepath::base(rel).to_ascii_lowercase().as_str(),
+                "apm.yml" | "apm.yaml"
+            ) =>
         {
             Some(Result::default())
         }
@@ -901,6 +908,9 @@ fn is_generic(ext: &str) -> bool {
             | ".cu"
             | ".cuh"
             | ".metal"
+            | ".ino"
+            | ".toc"
+            | ".ejs"
             | ".rb"
             | ".rake"
             | ".cs"

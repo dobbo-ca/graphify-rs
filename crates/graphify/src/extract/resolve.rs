@@ -3830,10 +3830,10 @@ fn upstream_imports(
     // A bare Bash `source lib.sh` (`bash.py:786-798`) carries its spec; the script may have no
     // extension (a shebang).
     if !im.up.is_empty()
-        && matches!(
+        && (matches!(
             ext.as_str(),
             ".rs" | ".cs" | ".lua" | ".luau" | ".toc" | ".sh" | ".bash" | ""
-        )
+        ) || crate::detect::is_dotfile(&im.file))
     {
         return Some(named(relation));
     }
@@ -4264,13 +4264,15 @@ impl RsCrates {
     fn new(results: &[Cow<'_, Result>], corpus: &Corpus) -> Self {
         let mut dirs: HashSet<String> = corpus
             .iter()
-            .filter(|f| path::base(f) == "Cargo.toml")
+            .filter(|f| path::base(f).eq_ignore_ascii_case("Cargo.toml"))
             .map(|f| path::dir(f))
             .collect();
         let pkgs: Vec<&Node> = results
             .iter()
             .flat_map(|r| &r.nodes)
-            .filter(|n| n.is_package() && path::base(&n.source_file) == "Cargo.toml")
+            .filter(|n| {
+                n.is_package() && path::base(&n.source_file).eq_ignore_ascii_case("Cargo.toml")
+            })
             .collect();
         for n in &pkgs {
             dirs.insert(path::dir(&n.source_file));
