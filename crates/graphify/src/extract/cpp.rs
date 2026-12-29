@@ -13,7 +13,7 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{
-    Excluded, blank_decl_macros, blank_define_comments, cond_views, has_cuda_specifier,
+    Excluded, blank_decl_macros, blank_define_comments, cond_views, find, has_cuda_specifier,
 };
 use super::extract::{Def, Result};
 use super::lua::first_named;
@@ -274,12 +274,7 @@ fn has_test_line(src: &[u8]) -> bool {
 pub(crate) fn blank_cpp_export_macros(src: &[u8]) -> Vec<u8> {
     let mut out: Option<Vec<u8>> = None;
     let mut excluded = Excluded::new(src);
-    let next = |kw: &[u8], from: usize| -> usize {
-        match src[from..].windows(kw.len()).position(|w| w == kw) {
-            Some(i) => from + i,
-            None => src.len(),
-        }
-    };
+    let next = |kw: &[u8], from: usize| find(&src[from..], kw).map_or(src.len(), |i| from + i);
     let (mut ci, mut si) = (next(b"class", 0), next(b"struct", 0));
     let mut pos = 0;
     loop {

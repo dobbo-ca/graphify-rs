@@ -934,7 +934,7 @@ pub(crate) fn is_cpp_header(src: &[u8]) -> bool {
     let head = &src[..src.len().min(256 * 1024)];
     CPP_HEADER_MARKERS
         .iter()
-        .any(|m| head.windows(m.len()).any(|w| w == *m))
+        .any(|m| super::cpp_blank::find(head, m).is_some())
 }
 
 /// Go `toUTF8`: valid UTF-8 is kept; UTF-16 with a byte-order mark is decoded (an unpaired
