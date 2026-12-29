@@ -1534,7 +1534,12 @@ fn scala_type_edges(srcs: &[(&str, &str)]) -> BTreeSet<String> {
     let node = |id| nodes.iter().find(|n| n.id == id);
     edges
         .iter()
-        .filter(|e| matches!(e.relation.as_str(), "inherits" | "mixes_in" | "references"))
+        .filter(|e| {
+            matches!(
+                e.relation.as_str(),
+                "inherits" | "mixes_in" | "references" | "requires"
+            )
+        })
         .filter_map(|e| {
             let (from, to) = (node(e.source)?, node(e.target)?);
             let rel = e.relation.as_str();
@@ -1607,4 +1612,90 @@ fn test_scala_nested_type_names_a_sibling() {
         "U.f() references T@A.scala",
     ];
     assert_eq!(got, want.map(str::to_string).into());
+}
+
+/// #987: a member of an outer type names its own nested type.
+#[test]
+fn test_scala_outer_member_names_its_nested_type() {
+    let got = scala_type_edges(&[(
+        "A.scala",
+        "object Ops {\n  class A\n  def mk: A = null\n  val one: Option[A] = None\n  type L = List[A]\n}\n",
+    )]);
+    let want = ["Ops references A@A.scala", "Ops.mk() references A@A.scala"];
+    for w in want {
+        assert!(got.contains(w), "{w}: {got:?}");
+    }
+}
+
+/// A nested type has the references of its `val`, `var`, `type` and self type, and the methods
+/// of its extensions.
+#[test]
+fn test_scala_nested_type_has_field_self_type_and_extension_refs() {
+    let got = scala_type_edges(&[(
+        "A.scala",
+        "class P\ntrait Q\nclass R\nobject Ops {\n  class S\n  object In {\n    val p: P = null\n    type T = R\n    extension (s: S) def f(q: Q): P = null\n  }\n  trait U {\n    self: Q =>\n    var s: S = null\n  }\n}\n",
+    )]);
+    for w in [
+        "In references P@A.scala",
+        "In references R@A.scala",
+        "U requires Q@A.scala",
+        "U references S@A.scala",
+        "S.f() references Q@A.scala",
+        "S.f() references P@A.scala",
+    ] {
+        assert!(got.contains(w), "{w}: {got:?}");
+    }
+}
+
+/// A qualified name or an import that names the package binds its type there; a nested type
+/// that an import or a base of the type around brings in is the one of the file.
+#[test]
+fn test_scala_nested_type_follows_qualifiers_and_imports() {
+    let shape = ("x/Shape.scala", "package x\ntrait Shape\n");
+    for src in [
+        "package y\nobject Ops { class In extends x.Shape }\n",
+        "package y\nimport x.Shape\nobject Ops { class In extends Shape }\n",
+        "package y\nimport x.{Other, Shape}\nobject Ops { class In extends Shape }\n",
+    ] {
+        let got = scala_type_edges(&[shape, ("A.scala", src)]);
+        assert!(
+            got.contains("In inherits Shape@x/Shape.scala"),
+            "{src}: {got:?}"
+        );
+    }
+    for src in [
+        "object Ops { object H { class Shape }\n  import H._\n  class In extends Shape }\n",
+        "object Ops { object H { class Shape }\n  import H.Shape\n  class In extends Shape }\n",
+        "object Ops { trait H { class Shape }\n  object B extends H { class In extends Shape } }\n",
+    ] {
+        let got = scala_type_edges(&[shape, ("A.scala", src)]);
+        assert!(got.contains("In inherits Shape@A.scala"), "{src}: {got:?}");
+    }
+    // An edge to a stub where nothing tells which `Shape` it is, as upstream has one.
+    let got = scala_type_edges(&[
+        shape,
+        (
+            "A.scala",
+            "object Ops extends Lib { class In extends Shape }\n",
+        ),
+    ]);
+    assert!(got.contains("In inherits Shape@"), "{got:?}");
+    // Nor does a base bring in a type that another type of the file declares.
+    let got = scala_type_edges(&[(
+        "A.scala",
+        "object H { class Shape }\nobject Ops extends Lib { class In extends Shape }\n",
+    )]);
+    assert!(got.contains("In inherits Shape@"), "{got:?}");
+}
+
+/// An `import` line that the grammar cannot read stops nothing.
+#[test]
+fn test_scala_broken_import_keeps_the_types() {
+    for src in [
+        "import a.} {b\nobject Ops { class In extends Ops }\n",
+        "import a.{b\nobject Ops { class In extends Ops }\n",
+        "import , ,\nobject Ops { class In extends Ops }\n",
+    ] {
+        run(&[("A.scala", src)]);
+    }
 }

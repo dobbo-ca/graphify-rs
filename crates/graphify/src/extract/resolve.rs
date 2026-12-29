@@ -2349,16 +2349,24 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             {
                 tgt.clear();
             }
-            // #938: a Scala nested type names a type of its own file or package only.
-            if t.scoped && matches!(lang_ext(&t.file), ".scala" | ".sc") && !tgt.is_empty() {
-                let file = text(&id_file, &tgt);
-                if file != t.file {
-                    let of = scala_packages.get_or_init(|| scala_packages_of(results));
-                    // Two files with no `package` clause are no evidence.
-                    let own = of.get(t.file.as_str());
-                    if own.is_none() || of.get(file) != own {
-                        tgt.clear();
+            // #938: a Scala nested type names a type of the package `qual`, else of its own file
+            // or package, else a stub.
+            if t.scoped && matches!(lang_ext(&t.file), ".scala" | ".sc") {
+                let of = scala_packages.get_or_init(|| scala_packages_of(results));
+                // Two files with no `package` clause are no evidence.
+                let own = of.get(t.file.as_str());
+                let ok = |id: &str| {
+                    let file = text(&id_file, id);
+                    if t.qual.is_empty() {
+                        file == t.file || own.is_some() && of.get(file) == own
+                    } else {
+                        of.get(file).is_some_and(|p| p.join(".") == *t.qual)
                     }
+                };
+                if !tgt.is_empty() && !ok(&tgt) {
+                    tgt = unique(&cands(ids(&global, &name), &name), ok);
+                    // The stub is apart from a namesake of this file, as for C# (#674).
+                    cs_other = tgt.is_empty();
                 }
             }
             // D-564: a class with only secondary constructors names its superclass without `()`.
