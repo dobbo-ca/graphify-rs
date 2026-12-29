@@ -10,7 +10,7 @@ use super::builder::Builder;
 use super::extract::Result;
 use crate::fasthash::HashSet;
 use crate::idutil::{make_id, salt_id};
-use crate::model::{Confidence, Edge, Loc, rel};
+use crate::model::{Confidence, Edge, Loc, Node, rel};
 
 /// The pattern of each relation, in upstream's order.
 static PATTERNS: LazyLock<[(Regexp, &str); 4]> = LazyLock::new(|| {
@@ -24,13 +24,10 @@ static PATTERNS: LazyLock<[(Regexp, &str); 4]> = LazyLock::new(|| {
     .map(|(pattern, relation)| (Regexp::must_compile(pattern), relation))
 });
 
-/// Adds what the template syntax names to `out`, what the PHP extractor read.
-pub(crate) fn add_blade(out: &mut Result, rel_path: &str, src: &[u8]) {
-    let mut b = Builder::new(rel_path);
+/// Notes what the template syntax names in `out`, what the PHP extractor read. [`bind`] makes
+/// the nodes: a target made before the names of the corpus bind would bind them to itself.
+pub(crate) fn add_blade(out: &mut Result, src: &[u8]) {
     let text = crate::detect::go_lossy(src);
-    let file_id = b.file_id.clone();
-    let mut seen = HashSet::default();
-    // Upstream gives these nodes and edges no location.
     for (pattern, relation) in PATTERNS.iter() {
         for m in pattern.find_all_string_submatch(&text, -1) {
             let Some(mut name) = m[1] else { continue };
@@ -48,16 +45,44 @@ pub(crate) fn add_blade(out: &mut Result, rel_path: &str, src: &[u8]) {
                 }
                 name = &raw[..end];
             }
-            let key = make_id(&[name]);
-            if key.is_empty() {
-                continue;
+            if !make_id(&[name]).is_empty() {
+                out.blade_refs.push(format!("{relation}\t{name}"));
             }
+        }
+    }
+}
+
+/// The nodes and edges of the targets [`add_blade`] noted.
+pub(crate) fn bind(
+    results: &[std::borrow::Cow<'_, Result>],
+    nodes: &mut Vec<Vec<Node>>,
+    edges: &mut Vec<Vec<Edge>>,
+) {
+    let mut add_nodes = Vec::new();
+    let mut add_edges = Vec::new();
+    for r in results.iter().filter(|r| !r.blade_refs.is_empty()) {
+        let label = gostd::filepath::base(&r.file);
+        // The file node, whatever id it has now.
+        let Some(file_id) = (nodes.iter().flatten())
+            .find(|n| n.source_file == r.file && n.label == label)
+            .map(|n| n.id)
+        else {
+            continue;
+        };
+        let mut b = Builder::new(&r.file);
+        let mut seen = HashSet::default();
+        for (relation, name) in r.blade_refs.iter().filter_map(|f| f.split_once('\t')) {
+            let Some(&(_, relation)) = PATTERNS.iter().find(|p| p.1 == relation) else {
+                continue;
+            };
+            let key = make_id(&[name]);
             // Salted: the plain id of a name is that of a root page or a file.
             let id = salt_id(&make_id(&["blade", &key]), &format!("blade\0{key}"));
+            // Upstream gives these nodes and edges no location.
             b.add_node(&id, name, Loc(0));
-            if seen.insert((id.clone(), *relation)) {
-                b.res.edges.push(Edge {
-                    source: (&file_id).into(),
+            if seen.insert((id.clone(), relation)) {
+                add_edges.push(Edge {
+                    source: file_id,
                     target: id.into(),
                     relation: rel(relation),
                     confidence: Confidence::EXTRACTED,
@@ -66,11 +91,11 @@ pub(crate) fn add_blade(out: &mut Result, rel_path: &str, src: &[u8]) {
                 });
             }
         }
+        let own = b.file_id.clone();
+        add_nodes.extend(b.res.nodes.into_iter().filter(|n| n.id != own));
     }
-    let have: HashSet<_> = out.nodes.iter().map(|n| n.id).collect();
-    out.nodes
-        .extend(b.res.nodes.into_iter().filter(|n| !have.contains(&n.id)));
-    out.edges.extend(b.res.edges);
+    nodes.push(add_nodes);
+    edges.push(add_edges);
 }
 
 #[cfg(test)]

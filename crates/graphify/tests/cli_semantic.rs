@@ -151,7 +151,7 @@ fn a_google_shortcut_keeps_its_last_extraction() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let server = std::thread::spawn(move || {
-        let answer = r#"{"content":[{"type":"tool_use","name":"record_concepts","input":{"concepts":[{"name":"Zeta","relation":"cites","score":0.9}]}}]}"#;
+        let answer = r#"{"content":[{"type":"tool_use","name":"record_concepts","input":{"concepts":[{"name":"Zeta","relation":"cites","score":0.9},{"name":"Eta","relation":"cites","score":0.9},{"name":"Theta","relation":"cites","score":0.9}],"hyperedges":[{"label":"Trio","nodes":["Zeta","Eta","Theta"],"relation":"form","score":0.9}]}}]}"#;
         for _ in 0..2 {
             serve(&listener, answer);
         }
@@ -172,6 +172,12 @@ fn a_google_shortcut_keeps_its_last_extraction() {
             assert!(graph.contains(want), "{args:?} {want} {out:?} {graph}");
         }
         assert!(cache.contains("plan.gdoc"), "{args:?} {cache}");
+        // One hyperedge of each note.
+        assert_eq!(
+            graph.matches(r#""label":"Trio""#).count(),
+            2,
+            "{args:?} {graph}"
+        );
     };
     let build = ["build", ".", "--semantic", "--backend", "bedrock"];
     let opted = [&build[..], &["--google-workspace"]].concat();
@@ -179,6 +185,13 @@ fn a_google_shortcut_keeps_its_last_extraction() {
     server.join().expect("server");
     t.write("bin/gws", "#!/bin/sh\nexit 1\n");
     run(&opted);
-    run(&build);
     run(&["update", "."]);
+    // What `watch` flagged is settled by a run without the flag, which reads no shortcut.
+    let flag = t.write("graphify-out/needs_update", "1");
+    run(&build);
+    assert!(!flag.exists());
+    run(&["update", "."]);
+    // With graph.json gone, the cache is what holds the hyperedge.
+    std::fs::remove_file(t.join("graphify-out/graph.json")).expect("remove");
+    run(&build);
 }

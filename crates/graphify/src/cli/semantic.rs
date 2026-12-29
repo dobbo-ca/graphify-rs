@@ -330,7 +330,18 @@ pub(crate) fn enrich(
         backend.name(),
         seen.len()
     )?;
-    let mut hyper = hyper(&seen, &new_cache);
+    // A held shortcut's hyperedges are of this run too. One with none keeps what graph.json has.
+    let mut layered = seen.clone();
+    layered.extend(
+        (held.iter())
+            .filter(|n| {
+                new_cache
+                    .get(&n.id)
+                    .is_some_and(|e| !e.hyperedges.is_empty())
+            })
+            .map(|n| (n.id.clone(), n.file.clone())),
+    );
+    let mut hyper = hyper(&layered, &new_cache);
     hyper.salted = semantic::salted_ids(&out, new_cache.values());
     hyper.failed = !semantic::complete(&backend.prompt(), read_notes(files), &new_cache);
     Ok((out, hyper))
@@ -397,6 +408,9 @@ impl Drop for Exports {
     }
 }
 
+/// The path in `raw` of a shortcut that the run does not export: no such file.
+pub(crate) const NOT_EXPORTED: &str = "/dev/null/not-exported";
+
 fn is_google(rel: &str) -> bool {
     GOOGLE_EXTS.contains(&lower_ext(rel).as_str())
 }
@@ -408,10 +422,17 @@ pub(crate) fn settle_google(out_dir: &str, enabled: bool, docs: &mut Vec<String>
     }
     let cache = load_semantic_cache(&join(&[out_dir, SEMANTIC_CACHE_FILE]));
     let mut held: HashSet<String> = cache.values().map(|e| e.file.clone()).collect();
-    if let Ok(data) = std::fs::read(join(&[out_dir, "graph.json"]))
-        && let Ok(g) = StoredGraph::read(data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&data))
+    // A node with no cache entry: searched for as text, as `watch` comes here each second.
+    if docs.iter().any(|d| is_google(d) && !held.contains(d))
+        && let Ok(data) = std::fs::read(join(&[out_dir, "graph.json"]))
+        && let Ok(text) = std::str::from_utf8(&data)
     {
-        held.extend(g.nodes.iter().map(|n| n.source_file.to_string()));
+        for d in docs.iter().filter(|d| is_google(d)) {
+            let quoted = gostd::json::marshal(d).map(|q| go_lossy(&q));
+            if quoted.is_ok_and(|q| text.contains(&format!("\"source_file\":{q}"))) {
+                held.insert(d.clone());
+            }
+        }
     }
     docs.retain(|d| !is_google(d) || held.contains(d));
 }
@@ -438,7 +459,7 @@ pub(crate) fn export_google(
         settle_google(out_dir, false, docs);
         // No such file: the JSON of the shortcut is never sent as the document.
         for rel in docs.iter().filter(|d| is_google(d)) {
-            raw.insert(rel.clone(), PathBuf::from("/dev/null/not-exported"));
+            raw.insert(rel.clone(), PathBuf::from(NOT_EXPORTED));
         }
         return Ok(None);
     }

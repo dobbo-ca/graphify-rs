@@ -30,8 +30,8 @@ use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
 use super::semantic::{
-    Hyper, SemanticOpts, enrich, export_google, google_env, has_layer, keep as semantic_keep,
-    settle_google,
+    Hyper, NOT_EXPORTED, SemanticOpts, enrich, export_google, google_env, has_layer,
+    keep as semantic_keep, settle_google,
 };
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
@@ -1231,7 +1231,9 @@ pub(crate) fn write_outputs(
                 .chain(&walk.docs)
                 .any(|f| {
                     let rel = walk.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
-                    fs::File::open(Path::new(root).join(rel)).is_err()
+                    // A shortcut the opt-out leaves unread waits for no run.
+                    rel != Path::new(NOT_EXPORTED)
+                        && fs::File::open(Path::new(root).join(rel)).is_err()
                 })
     };
     if sem.enabled && !hyper.failed && !unread() {

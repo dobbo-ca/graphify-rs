@@ -50,20 +50,47 @@ fn blade_extends_include_livewire_and_wire_click() {
 #[test]
 fn blade_keeps_the_php_and_takes_no_id() {
     let src = "<?php\nuse App\\Models\\User;\nclass Volt { function save() {} }\n?>\n@include('contact')\n@include('...')\n<livewire:---/>\n";
-    let r = file_from_bytes("a.blade.php", src.as_bytes());
-    let labels: Vec<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    let results = [file_from_bytes("a.blade.php", src.as_bytes())];
+    let x = resolve(&results, &["a.blade.php".to_string()], 1);
+    let labels: Vec<&str> = x.nodes.iter().map(|n| n.label.as_str()).collect();
     assert!(labels.contains(&"Volt"), "{labels:?}");
     assert!(labels.contains(&"contact"), "{labels:?}");
     assert!(
-        r.nodes
+        x.nodes
             .iter()
             .all(|n| !n.id.is_empty() && n.id != "contact")
     );
-    assert_eq!(
-        r.edges
-            .iter()
-            .filter(|e| e.relation.as_str() == "includes")
-            .count(),
-        1
-    );
+    let includes = x.edges.iter().filter(|e| e.relation.as_str() == "includes");
+    assert_eq!(includes.count(), 1);
+}
+
+/// A target is not a symbol: the edges between the other files are the same with it.
+#[test]
+fn blade_targets_bind_no_name() {
+    let files = [
+        ("contact.hpp", "class Contact {};\n"),
+        (
+            "sub.cpp",
+            "class Sub : public Contact { Contact* c; void f() { save(); } };\n",
+        ),
+        ("s.js", "function save() {}\n"),
+        (
+            "a.blade.php",
+            "@include('Contact')\n<button wire:click=\"save\"></button>\n",
+        ),
+    ];
+    let edges = |files: &[(&str, &str)]| {
+        let results: Vec<_> = (files.iter())
+            .map(|(f, s)| file_from_bytes(f, s.as_bytes()))
+            .collect();
+        let names: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
+        let x = resolve(&results, &names, 1);
+        let mut got: Vec<String> = (x.edges.iter())
+            .filter(|e| !e.source_file.as_str().ends_with(".php"))
+            .map(|e| format!("{} {} {}", e.source, e.relation.as_str(), e.target))
+            .collect();
+        got.sort();
+        got
+    };
+    assert_eq!(edges(&files), edges(&files[..3]));
 }
