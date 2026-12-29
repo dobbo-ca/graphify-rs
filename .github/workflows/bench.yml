@@ -41,7 +41,7 @@ jobs:
         with:
           context: .
           file: ci/Dockerfile
-          target: gate
+          target: regress
           build-args: BASE_SHA=${{ steps.base.outputs.sha }}
           load: true
           push: false

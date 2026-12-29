@@ -238,7 +238,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 
 # The regression gate (bench.yml, parity/regress.sh): the dist build of the last release, BASE_SHA,
 # against the dist build of this commit, on one runner. Both are built here with the same toolchain.
-FROM toolchain AS gate-base
+FROM toolchain AS regress-base
 ARG BASE_SHA
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     mkdir /base && cd /base && git init -q \
@@ -246,10 +246,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     && git checkout -q FETCH_HEAD && test "$(git rev-parse HEAD)" = "$BASE_SHA" \
     && cargo build --locked --profile dist -p graphify && cp target/dist/graphify /usr/local/bin/graphify-base
 
-FROM toolchain AS gate
+FROM toolchain AS regress
 RUN apt-get update && apt-get install -y --no-install-recommends time && rm -rf /var/lib/apt/lists/*
 COPY . .
-COPY --from=gate-base /usr/local/bin/graphify-base /usr/local/bin/graphify-base
+COPY --from=regress-base /usr/local/bin/graphify-base /usr/local/bin/graphify-base
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target,sharing=private \
     sh ci/fresh.sh && cargo build --locked --profile dist -p graphify && cp target/dist/graphify /usr/local/bin/graphify
