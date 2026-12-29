@@ -238,7 +238,7 @@ fn usage(stdout: Out<'_>) -> Result<(), Error> {
         r#"graphify - code knowledge graph
 
 usage:
-  graphify build [path] [--cargo] [--force] [--no-cluster]   build graph.json + report under <path>/graphify-out (--cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection; --no-dedup keeps semantic concepts that name one entity apart)
+  graphify build [path] [--cargo] [--force] [--no-cluster]   build graph.json + report under <path>/graphify-out (--cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection; --no-dedup keeps semantic concepts that name one entity apart; --google-workspace, with --semantic, exports .gdoc/.gsheet/.gslides shortcuts with the gws CLI, also GRAPHIFY_GOOGLE_WORKSPACE=1)
   graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
   (build and update take [--no-dedup] [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
   (build also takes [--exclude PATTERN]... [--no-gitignore] [--out DIR]: gitignore-style patterns to leave out; do not read .gitignore; write DIR/graphify-out. update, watch and the hooks keep the first two)

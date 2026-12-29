@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 use gostd::filepath::join;
 use gostd::json::Value;
@@ -167,6 +169,16 @@ pub(crate) fn layer_of(data: &[u8], notes: &[&Note]) -> (semantic::Cache, HashMa
     (out, respelled)
 }
 
+/// The note's id can be the key of another file's entry, which stays (#826).
+fn add_entries(prev: &mut semantic::Cache, stored: semantic::Cache) {
+    for (mut id, entry) in stored {
+        if prev.contains_key(&id) {
+            id.push('\0');
+        }
+        prev.insert(id, entry);
+    }
+}
+
 /// The semantic layer `update` keeps, with no backend: the cache beside graph.json, and for a
 /// note with no entry there, what graph.json holds, as upstream (#790).
 pub(crate) fn keep(
@@ -220,13 +232,7 @@ pub(crate) fn keep(
         _ => Default::default(),
     };
     let from_graph: Vec<String> = stored.keys().cloned().collect();
-    // The note's id can be the key of another file's entry, which stays (#826).
-    for (mut id, entry) in stored {
-        if prev.contains_key(&id) {
-            id.push('\0');
-        }
-        prev.insert(id, entry);
-    }
+    add_entries(&mut prev, stored);
     let lookup = semantic::Lookup::new(&prev, pairs(&names));
     let bare: HashSet<String> = notes()
         .filter(|n| added.contains(&n.id) && lookup.get(n).is_none())
@@ -276,8 +282,23 @@ pub(crate) fn enrich(
         .iter()
         .map(|(id, file, _)| (id.clone(), file.clone()))
         .collect();
+    // A shortcut with no text: a note that cannot be read, so its last extraction stands.
+    let held: Vec<Note> = files
+        .iter()
+        .filter(|(_, file, path)| is_google(file) && !path.is_file())
+        .map(|(id, file, path)| Note {
+            id: id.clone(),
+            file: file.clone(),
+            media: Some(Media {
+                media_type: "",
+                path: path.clone(),
+            }),
+            ..Note::default()
+        })
+        .collect();
     let mut notes = read_notes(files.clone())
         .inspect(|n| seen.push((n.id.clone(), n.file.clone())))
+        .chain(held.iter().cloned())
         .peekable();
     if notes.peek().is_none() {
         drop(notes);
@@ -285,7 +306,15 @@ pub(crate) fn enrich(
         return Ok((ext, Hyper::default()));
     }
     let cache_path = join(&[&opts.out_dir(root), SEMANTIC_CACHE_FILE]);
-    let prev = load_semantic_cache(&cache_path);
+    let mut prev = load_semantic_cache(&cache_path);
+    // With the cache lost, what graph.json holds (#790).
+    let lookup = semantic::Lookup::new(&prev, pairs(&names));
+    let missing: Vec<&Note> = held.iter().filter(|n| lookup.get(n).is_none()).collect();
+    if !missing.is_empty()
+        && let Some(data) = concept_graph(&join(&[&opts.out_dir(root), "graph.json"]))
+    {
+        add_entries(&mut prev, layer_of(&data, &missing).0);
+    }
     let cfg = Config {
         backend: Some(&*backend),
     };
@@ -301,7 +330,18 @@ pub(crate) fn enrich(
         backend.name(),
         seen.len()
     )?;
-    let mut hyper = hyper(&seen, &new_cache);
+    // A held shortcut's hyperedges are of this run too. One with none keeps what graph.json has.
+    let mut layered = seen.clone();
+    layered.extend(
+        (held.iter())
+            .filter(|n| {
+                new_cache
+                    .get(&n.id)
+                    .is_some_and(|e| !e.hyperedges.is_empty())
+            })
+            .map(|n| (n.id.clone(), n.file.clone())),
+    );
+    let mut hyper = hyper(&layered, &new_cache);
     hyper.salted = semantic::salted_ids(&out, new_cache.values());
     hyper.failed = !semantic::complete(&backend.prompt(), read_notes(files), &new_cache);
     Ok((out, hyper))
@@ -322,7 +362,9 @@ fn new_semantic_backend(name: &str) -> Result<Box<dyn Backend>, Error> {
 /// so it becomes a note (D-485, D-486).
 pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
     let mut taken: HashSet<String> = ext.nodes.iter().map(|n| n.id.to_string()).collect();
-    for rel in docs {
+    // Shortcuts last: one never takes the id of another document (D-541).
+    let others = docs.iter().filter(|d| !is_google(d));
+    for rel in others.chain(docs.iter().filter(|d| is_google(d))) {
         let [stem, full, salted] = doc_node_ids(rel);
         let id = [stem, full]
             .into_iter()
@@ -343,6 +385,215 @@ pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
             ..Node::default()
         });
     }
+}
+
+/// Google Drive's shortcut files. Each is a pointer in JSON, not the document.
+const GOOGLE_EXTS: [&str; 3] = [".gdoc", ".gsheet", ".gslides"];
+
+/// Upstream `google_workspace_enabled`, of `GRAPHIFY_GOOGLE_WORKSPACE`.
+pub(crate) fn google_env() -> bool {
+    let v = std::env::var("GRAPHIFY_GOOGLE_WORKSPACE").unwrap_or_default();
+    matches!(
+        gostd::strings::trim_space(&v).to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// The directory of the exported texts, removed on drop.
+pub(crate) struct Exports(PathBuf);
+
+impl Drop for Exports {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The path in `raw` of a shortcut that the run does not export: no such file.
+pub(crate) const NOT_EXPORTED: &str = "/dev/null/not-exported";
+
+fn is_google(rel: &str) -> bool {
+    GOOGLE_EXTS.contains(&lower_ext(rel).as_str())
+}
+
+/// Without the opt-in a shortcut is no document, unless an opted-in build put it in `out_dir`.
+pub(crate) fn settle_google(out_dir: &str, enabled: bool, docs: &mut Vec<String>) {
+    if enabled || !docs.iter().any(|d| is_google(d)) {
+        return;
+    }
+    let cache = load_semantic_cache(&join(&[out_dir, SEMANTIC_CACHE_FILE]));
+    let mut held: HashSet<String> = cache.values().map(|e| e.file.clone()).collect();
+    // A node with no cache entry: searched for as text, as `watch` comes here each second.
+    if docs.iter().any(|d| is_google(d) && !held.contains(d))
+        && let Ok(data) = std::fs::read(join(&[out_dir, "graph.json"]))
+        && let Ok(text) = std::str::from_utf8(&data)
+    {
+        for d in docs.iter().filter(|d| is_google(d)) {
+            let quoted = gostd::json::marshal(d).map(|q| go_lossy(&q));
+            if quoted.is_ok_and(|q| text.contains(&format!("\"source_file\":{q}"))) {
+                held.insert(d.clone());
+            }
+        }
+    }
+    docs.retain(|d| !is_google(d) || held.contains(d));
+}
+
+/// Upstream `convert_google_workspace_file` (D-541): under `--google-workspace` each shortcut in
+/// `docs` is exported with the `gws` CLI, and `raw` points its note at the text. A shortcut with
+/// no text, because the export failed or is off, keeps its last extraction.
+pub(crate) fn export_google(
+    root: &str,
+    out_dir: &str,
+    enabled: bool,
+    docs: &mut Vec<String>,
+    raw: &mut HashMap<String, PathBuf>,
+    stderr: Out<'_>,
+) -> Result<Option<Exports>, Error> {
+    if !docs.iter().any(|d| is_google(d)) {
+        return Ok(None);
+    }
+    if !enabled {
+        w!(
+            stderr,
+            "  Google Workspace shortcuts not exported: pass --google-workspace or set GRAPHIFY_GOOGLE_WORKSPACE=1\n"
+        )?;
+        settle_google(out_dir, false, docs);
+        // No such file: the JSON of the shortcut is never sent as the document.
+        for rel in docs.iter().filter(|d| is_google(d)) {
+            raw.insert(rel.clone(), PathBuf::from(NOT_EXPORTED));
+        }
+        return Ok(None);
+    }
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("graphify-gws-{}-{nanos}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&dir)
+        .map_err(msg)?;
+    let exports = Exports(dir);
+    for (i, rel) in docs.iter().filter(|d| is_google(d)).enumerate() {
+        let shortcut = note_path(root, raw, rel);
+        let text = exports.0.join(format!("{i}.txt"));
+        let done = export_one(&shortcut, &lower_ext(rel), &exports.0, i)
+            .and_then(|body| std::fs::write(&text, body).map_err(|e| e.to_string()));
+        if let Err(why) = done {
+            w!(stderr, "  Google Workspace export of {rel} failed: {why}\n")?;
+        }
+        // Also on failure, where there is no file: the JSON is never sent.
+        raw.insert(rel.clone(), text);
+    }
+    Ok(Some(exports))
+}
+
+/// The Drive file id a shortcut names (upstream `read_google_shortcut`).
+pub(crate) fn drive_file_id(data: &[u8]) -> Option<String> {
+    let v: Value = gostd::json::unmarshal(data).ok()?;
+    let Value::Object(m) = &v else {
+        return None;
+    };
+    let get = |k: &str| match m.get(k) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    if let Some(id) = ["doc_id", "file_id", "fileId", "id"]
+        .into_iter()
+        .find_map(get)
+    {
+        return Some(id.to_string());
+    }
+    let url = get("url").unwrap_or_default();
+    let url = url.split('#').next().unwrap_or_default();
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let from_url = (query.split('&'))
+        .find_map(|p| p.strip_prefix("id="))
+        .or_else(|| {
+            ["document", "spreadsheets", "presentation", "file"]
+                .iter()
+                .find_map(|kind| path.split_once(&format!("/{kind}/d/")))
+                .and_then(|(_, rest)| rest.split('/').next())
+        })
+        .filter(|id| !id.is_empty());
+    from_url
+        .or_else(|| get("resource_id")?.split_once(':').map(|(_, id)| id))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// The text of the shortcut at `path`, exported into `dir`.
+fn export_one(path: &Path, ext: &str, dir: &Path, i: usize) -> Result<String, String> {
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_NOTE_BYTES as u64).read_to_end(&mut data))
+        .map_err(|e| e.to_string())?;
+    let id = drive_file_id(&data).ok_or("no Drive file ID in the shortcut")?;
+    let mime = match ext {
+        ".gdoc" => "text/markdown",
+        ".gslides" => "text/plain",
+        _ => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    };
+    let params = Value::Object(
+        [("fileId", id), ("mimeType", mime.to_string())]
+            .map(|(k, v)| (k.to_string(), Value::String(v)))
+            .into(),
+    );
+    let params = gostd::json::marshal(&params).map_err(|e| e.to_string())?;
+    let name = format!("{i}.export");
+    let out = dir.join(&name);
+    run_gws(&go_lossy(&params), &name, dir)?;
+    let meta = std::fs::metadata(&out).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_OFFICE_BYTES {
+        return Err("the export is over the size limit".into());
+    }
+    let body = std::fs::read(&out).map_err(|e| e.to_string())?;
+    let text = if ext == ".gsheet" {
+        office_text(&body, true).ok_or("the export is not a readable .xlsx")?
+    } else {
+        go_lossy(&body)
+    };
+    // As a failure, so that the last extraction stands.
+    if gostd::strings::trim_space(&text).is_empty() || text.len() > MAX_NOTE_BYTES {
+        return Err("the export is empty or over the size limit".into());
+    }
+    Ok(text)
+}
+
+/// `gws drive files export` with `dir` as the working directory, stopped after
+/// `GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT` seconds (120).
+fn run_gws(params: &str, name: &str, dir: &Path) -> Result<(), String> {
+    let secs = std::env::var("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT")
+        .ok()
+        .and_then(|v| gostd::strings::trim_space(&v).parse().ok())
+        .unwrap_or(120);
+    let log = dir.join("gws.log");
+    let file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let mut child = Command::new("gws")
+        .args(["drive", "files", "export", "--params", params, "-o", name])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone().map_err(|e| e.to_string())?)
+        .stderr(file)
+        .spawn()
+        .map_err(|e| {
+            format!("gws is required ({e}). Install it from https://github.com/googleworkspace/cli and run `gws auth login -s drive`")
+        })?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("gws did not finish in {secs} s"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(&log).and_then(|f| f.take(1200).read_to_end(&mut head));
+    Err(gostd::strings::trim_space(&go_lossy(&head)).to_string())
 }
 
 /// The on-disk path of `rel`; `raw` gives it for a non-UTF-8 name (D-008).

@@ -13,6 +13,7 @@ use gostd::strings::trim_space;
 const SOURCES: &[(&str, &str)] = &[
     ("apex", include_str!("../apex.rs")),
     ("bash", include_str!("../bash.rs")),
+    ("blade", include_str!("../blade.rs")),
     ("builder", include_str!("../builder.rs")),
     ("c", include_str!("../c.rs")),
     ("cargo", include_str!("../cargo.rs")),

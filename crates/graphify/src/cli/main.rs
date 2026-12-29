@@ -29,7 +29,10 @@ use super::maintenance::needs_update_path;
 use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
-use super::semantic::{Hyper, SemanticOpts, enrich, has_layer, keep as semantic_keep};
+use super::semantic::{
+    Hyper, NOT_EXPORTED, SemanticOpts, enrich, export_google, google_env, has_layer,
+    keep as semantic_keep, settle_google,
+};
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
 use crate::cluster::Knobs;
@@ -1228,7 +1231,9 @@ pub(crate) fn write_outputs(
                 .chain(&walk.docs)
                 .any(|f| {
                     let rel = walk.raw.get(f).map_or(Path::new(f), PathBuf::as_path);
-                    fs::File::open(Path::new(root).join(rel)).is_err()
+                    // A shortcut the opt-out leaves unread waits for no run.
+                    rel != Path::new(NOT_EXPORTED)
+                        && fs::File::open(Path::new(root).join(rel)).is_err()
                 })
     };
     if sem.enabled && !hyper.failed && !unread() {
@@ -1367,9 +1372,17 @@ pub(crate) fn cmd_build_with(
         scope.excludes.clone_from(&opts.excludes);
     }
     let mut rep = detect::collect_files_in_scope(Path::new(root), workers, &scope).map_err(msg)?;
-    if opts.semantic {
+    // Held to the end: the notes of the shortcuts are read from it.
+    let _exports = if opts.semantic {
+        let google = opts.google_workspace || google_env();
+        let (docs, raw) = (&mut rep.docs, &mut rep.raw);
+        let exports = export_google(root, &out_dir, google, docs, raw, stderr)?;
         rep.count_docs_as_read();
-    }
+        exports
+    } else {
+        settle_google(&out_dir, google_env(), &mut rep.docs);
+        None
+    };
     let files = &rep.files;
     warn_walk_report(&rep, &scope, stderr)?;
     if files.is_empty() && !(opts.semantic && !rep.docs.is_empty()) {
@@ -1441,6 +1454,8 @@ pub(crate) struct BuildOpts {
     pub no_manifests: bool,
     pub semantic: bool,
     pub backend: String,
+    /// `--google-workspace`: the `.gdoc`, `.gsheet` and `.gslides` shortcuts are exported.
+    pub google_workspace: bool,
     pub force: bool,
     pub no_cluster: bool,
     pub no_dedup: bool,
@@ -1554,6 +1569,7 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
             "--no-cluster" => opts.no_cluster = true,
             "--no-dedup" => opts.no_dedup = true,
             "--semantic" => opts.semantic = true,
+            "--google-workspace" => opts.google_workspace = true,
             "--backend" => {
                 let Some(v) = args.get(i + 1) else {
                     let e = "--backend requires a value (e.g. --backend bedrock)";
@@ -1575,6 +1591,10 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
     }
     if opts.semantic && opts.backend.is_empty() {
         let e = "--semantic requires an explicit --backend (e.g. --backend bedrock)";
+        return (opts, Some(Error::Msg(e.to_string())));
+    }
+    if opts.google_workspace && !opts.semantic {
+        let e = "--google-workspace requires --semantic";
         return (opts, Some(Error::Msg(e.to_string())));
     }
     (opts, None)
@@ -1800,7 +1820,11 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             i += 1;
             continue;
         }
-        if cmd == "build" && (a == "--no-gitignore" || scope_flag(&args, &mut i).is_some()) {
+        if cmd == "build"
+            && (a == "--no-gitignore"
+                || a == "--google-workspace"
+                || scope_flag(&args, &mut i).is_some())
+        {
             i += 1;
             continue;
         }
@@ -1877,7 +1901,9 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         // Started here so the walk and the cache load hide it.
         let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
         let mut manifests = start_manifests(&root, no_manifests, &scope);
-        let rep = detect::collect_files_in_scope(Path::new(&root), workers, &scope).map_err(msg)?;
+        let mut rep =
+            detect::collect_files_in_scope(Path::new(&root), workers, &scope).map_err(msg)?;
+        settle_google(&out_dir, google_env(), &mut rep.docs);
         let files = &rep.files;
         // A tree of documents only is updated when there is a layer to keep. With a graph and a
         // complete walk, an empty tree empties it; the shrink guard still decides.

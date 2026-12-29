@@ -579,6 +579,8 @@ pub struct Result {
     /// What [`super::solidity::bind`] reads of a Solidity file, split by tabs: `n` the facts of a
     /// node, `u` a `using` directive, `t` an edge to a type by name and `c` a call.
     pub sol_refs: Vec<String>,
+    /// #976: what a Blade template names, `relation\tname`, for [`super::blade::bind`].
+    pub blade_refs: Vec<String>,
     /// What a VB.NET file binds across files (`vbnet.rs`), split by tabs: `i ns..` its imports,
     /// `t id kind name namespace nested..` a type, `m id kind type owner name fewest,most` a
     /// method, `d type name` a field, property or event, and
@@ -645,6 +647,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     jl_base => "JlBase" omitempty,
     ex_refs => "ExRefs" omitempty,
     sol_refs => "SolRefs" omitempty,
+    blade_refs => "BladeRefs" omitempty,
     vb_refs => "VbRefs" omitempty,
     path_refs => "PathRefs" omitempty,
     json_refs => "JsonRefs" omitempty,
@@ -881,6 +884,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         out.error_line = line;
     }
     out.sh_script = by_shebang && ext == ".sh";
+    // #976: a Blade template is PHP too, and only its name tells.
+    if gostd::strings::to_lower(rel).ends_with(".blade.php") {
+        super::blade::add_blade(&mut out, src);
+    }
     Some(out)
 }
 

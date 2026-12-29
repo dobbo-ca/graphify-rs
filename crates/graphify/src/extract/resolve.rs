@@ -3367,6 +3367,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     super::vbnet::resolve(results, &mut nodes, &mut edges);
     super::commonlisp::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);
+    // After every pass that binds a name (D-542).
+    super::blade::bind(results, &mut nodes, &mut edges);
     // D-201: a Java type an explicit import names that no file of the corpus holds.
     super::java_fqn::rewire(results, &mut nodes, &mut edges);
     // D-193: the `uses` units, base classes and inherited calls of Pascal files, and form handlers.

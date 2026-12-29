@@ -164,6 +164,11 @@ pub(crate) fn enrich_each(
         }
 
         let Some(body) = body(note) else {
+            // D-465: the last extraction of a note that cannot be read stands.
+            if let Some(Ok(e)) = lookup.get(note).map(|e| valid(checked(note, &e))) {
+                new_cache.insert(note.id.clone(), e.clone());
+                entries.push(e);
+            }
             continue;
         };
         let hash = note_hash(&prompt, &body);
