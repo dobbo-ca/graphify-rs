@@ -93,3 +93,72 @@ fn blood_manifest_names_the_package_and_its_deps() {
     let want = ["mylib imports std", "package.blood contains mylib"];
     assert_eq!(got, want);
 }
+
+#[test]
+fn blood_endless_raw_strings_are_not_parsed() {
+    let src = format!("fn a() {{\n{}}}\n", "f(r#\")\n".repeat(20_000));
+    assert!(crate::extract::blood::extract_blood("a.blood", src.as_bytes()).is_none());
+    let closed = format!("fn a() {{\n{}}}\n", "f(r#\"x\"#)\n".repeat(20_000));
+    let got = crate::extract::blood::extract_blood("a.blood", closed.as_bytes());
+    assert!(got.is_some_and(|r| r.nodes.len() == 2));
+}
+
+/// D-540: a trait no file declares and a dependency take no id of another language.
+#[test]
+fn blood_stubs_take_no_foreign_id() {
+    let py = [
+        ("r.py", "import random\n\ndef go():\n    random.random()\n"),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"a\"\n[dependencies]\nserde = \"1\"\n",
+        ),
+    ];
+    let blood = [
+        ("x.blood", "impl Random for X { fn roll(self) {} }\n"),
+        (
+            "package.blood",
+            "Package { name: \"b\", deps: [ { name: \"serde\" } ] }\n",
+        ),
+    ];
+    let alone = edges(&py);
+    let both = edges(&[py, blood].concat());
+    for e in &alone {
+        assert!(both.contains(e), "{e}: {both:#?}");
+    }
+    assert!(
+        both.contains(&"X implements Random".to_string()),
+        "{both:#?}"
+    );
+    let new = both.iter().filter(|e| !alone.contains(e));
+    assert!(new.clone().all(|e| !e.starts_with("go() ")), "{both:#?}");
+}
+
+#[test]
+fn blood_manifest_keeps_the_items_after_it_and_a_shebang() {
+    let got = edges(&[(
+        "package.blood",
+        "#!/usr/bin/env blood\nPackage { name: \"b\" }\nfn main() { help() }\nfn help() {}\n",
+    )]);
+    for want in [
+        "package.blood contains b",
+        "package.blood contains main()",
+        "main() calls help()",
+    ] {
+        assert!(got.iter().any(|e| e == want), "{want}: {got:#?}");
+    }
+}
+
+#[test]
+fn blood_qualified_call_keeps_to_its_namespace() {
+    let got = edges(&[
+        (
+            "b.blood",
+            "namespace std.b\nstruct Cart {}\nfn Cart.new() {}\n",
+        ),
+        ("c.blood", "fn run() { std.a.Cart.new() }\n"),
+    ]);
+    assert!(
+        !got.iter().any(|e| e.starts_with("run() calls")),
+        "{got:#?}"
+    );
+}

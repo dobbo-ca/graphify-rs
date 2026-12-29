@@ -1,4 +1,4 @@
-//! #975: upstream 0.9.137 `extractors/blood_ts.py` and `blood_dispatch.py`: namespaces,
+//! #975: upstream 0.9.138 `extractors/blood_ts.py` and `blood_dispatch.py`: namespaces,
 //! functions and methods, types with their variants, `impl`, `test`/`prop`, the manifest of
 //! `package.blood`, same-file calls and type references. The grammar is in the binary, so
 //! upstream's regex fallback is not ported; only its manifest reader is, which upstream uses
@@ -14,7 +14,7 @@ use gostd::regexp::Regexp;
 use super::builder::{Builder, line, node_text, parse_root};
 use super::extract::{Def, Result};
 use crate::fasthash::{HashMap, HashSet};
-use crate::idutil::make_id;
+use crate::idutil::{make_id, salt_id};
 use crate::model::{
     Confidence, Edge, Loc, Node as GraphNode, Relation, file_of, line as at_line, rel,
 };
@@ -97,11 +97,93 @@ regexps! {
     NAME_FIELD = r#"\bname\s*:\s*"([^"\n]+)""#;
 }
 
+/// The scanner of the grammar reads from a `r#"` that nothing closes to the end of the file:
+/// 448 KB of such lines takes 83 s (D-543). True when it would read more than 2^28 bytes so.
+// ponytail: an estimate (a `r"` in a comment counts too); a scanner in arborist-rs that
+// remembers where it found no end needs none
+fn endless_raw_strings(src: &[u8]) -> bool {
+    let hashes = |from: usize| src[from..].iter().take_while(|&&c| c == b'#').count();
+    // From the end: `closed` is the most `#` after a `"` further on, and `later` is that
+    // without the nearest quote, which at an opener is its own.
+    let (mut cost, mut later, mut closed) = (0usize, None, None);
+    for i in (0..src.len()).rev() {
+        match src[i] {
+            b'"' => (later, closed) = (closed, closed.max(Some(hashes(i + 1)))),
+            b'r' if i == 0 || !(src[i - 1].is_ascii_alphanumeric() || src[i - 1] == b'_') => {
+                let n = hashes(i + 1);
+                if src.get(i + 1 + n) == Some(&b'"') && later < Some(n) {
+                    cost = cost.saturating_add(src.len() - i);
+                }
+            }
+            _ => {}
+        }
+    }
+    cost > 1 << 28
+}
+
+/// Spaces for `src[range]`, but for the line breaks.
+fn blank(src: &mut [u8], range: std::ops::Range<usize>) {
+    for b in &mut src[range] {
+        if *b != b'\n' {
+            *b = b' ';
+        }
+    }
+}
+
+/// The `Capitalized { .. }` that opens a manifest.
+struct Manifest {
+    /// The file with its comments and literals blank.
+    blanked: String,
+    /// The head word, the `{` and its `}`.
+    head: (usize, usize),
+    open: usize,
+    end: usize,
+}
+
+fn manifest_span(src: &[u8]) -> Option<Manifest> {
+    let text = crate::detect::go_lossy(src);
+    let mut blanked = text.clone().into_bytes();
+    for m in BLANK.find_all_string_index(&text, -1) {
+        blank(&mut blanked, m.0..m.1);
+    }
+    // Whole tokens are blank, so the text stays UTF-8 and its offsets hold.
+    let blanked = crate::detect::go_lossy(&blanked);
+    let found = MANIFEST_HEAD.find_submatch_index(blanked.as_bytes())?;
+    let (Some((_, head_end)), Some(head)) = (found[0], found[1]) else {
+        return None;
+    };
+    let open = head_end - 1;
+    let end = closing(&blanked, open, b'{', b'}');
+    Some(Manifest {
+        blanked,
+        head,
+        open,
+        end,
+    })
+}
+
+/// `None` when the parse budget stops the parse (see `builder`), or [`endless_raw_strings`].
 pub(crate) fn extract_blood(rel_path: &str, src: &[u8]) -> Option<Result> {
-    parse_root(src, arborist_grammars::blood::language(), |root| {
+    if crate::ts::budget() != 0 && endless_raw_strings(src) {
+        return None;
+    }
+    let mut code = src.to_vec();
+    // A `#![..]` is an attribute of the grammar.
+    if code.starts_with(b"#!") && !code.starts_with(b"#![") {
+        let line_end = code.iter().position(|&c| c == b'\n').unwrap_or(code.len());
+        blank(&mut code, 0..line_end);
+    }
+    let start = code.clone();
+    let manifest = manifest_span(&code);
+    // The grammar takes the items after a manifest into it.
+    if let Some(m) = &manifest {
+        let end = (m.end + 1).min(code.len());
+        blank(&mut code, m.head.0..end);
+    }
+    parse_root(&code, arborist_grammars::blood::language(), |root| {
         let mut c = Ctx {
             b: Builder::new(rel_path),
-            src,
+            src: &code,
             edges: HashSet::default(),
             free_fns: HashMap::default(),
             types: HashMap::default(),
@@ -109,7 +191,7 @@ pub(crate) fn extract_blood(rel_path: &str, src: &[u8]) -> Option<Result> {
             type_sites: Vec::new(),
             module: String::new(),
         };
-        c.extract(root);
+        c.extract(root, &start, manifest.as_ref());
         c.b.res
     })
 }
@@ -236,19 +318,20 @@ impl<'t> Ctx<'t> {
         parts.join(".")
     }
 
-    fn extract(&mut self, root: Node<'t>) {
+    /// `start` is the file with its manifest.
+    fn extract(&mut self, root: Node<'t>, start: &[u8], manifest: Option<&Manifest>) {
         let file_id = self.b.file_id.clone();
         let mut top = Vec::new();
         root.named_children(&mut top);
         self.module = file_id;
         if let Some(&ns) = top.iter().find(|n| n.kind() == "namespace_item")
-            && !self.src[..ns.start_byte() as usize].contains(&b'{')
+            && !start[..ns.start_byte() as usize].contains(&b'{')
         {
             let name = self.namespace_name(ns);
             self.module = self.b.id(&["namespace", &name]);
         }
-        if top.iter().any(|n| n.kind() == "manifest_item") {
-            self.manifest();
+        if let Some(m) = manifest {
+            self.manifest(start, m);
         }
         let module = self.module.clone();
         for it in top {
@@ -317,7 +400,9 @@ impl<'t> Ctx<'t> {
                     if !name.is_empty() {
                         let mut trait_id = self.b.id(&[&name]);
                         if !self.b.seen.contains(&trait_id) {
-                            trait_id = make_id(&[&name]);
+                            // Salted: the plain id is that of a file or of another
+                            // language's symbol (D-540).
+                            trait_id = salt_id(&make_id(&[&name]), "blood");
                             self.b.add_node(&trait_id, &name, loc);
                         }
                         self.edge(&id, &trait_id, Relation::IMPLEMENTS, loc, "impl");
@@ -560,27 +645,11 @@ impl<'t> Ctx<'t> {
 
     /// Upstream's manifest reader: a node for the `Capitalized {` that opens the file, labelled
     /// by the package name, and an `imports` edge for each entry of its `deps`.
-    fn manifest(&mut self) {
-        let text = crate::detect::go_lossy(self.src);
-        let mut blanked = text.clone().into_bytes();
-        for m in BLANK.find_all_string_index(&text, -1) {
-            for b in &mut blanked[m.0..m.1] {
-                if *b != b'\n' {
-                    *b = b' ';
-                }
-            }
-        }
-        // Whole tokens are blanked, so the text stays UTF-8 and its offsets hold.
-        let blanked = crate::detect::go_lossy(&blanked);
-        let Some(found) = MANIFEST_HEAD.find_submatch_index(blanked.as_bytes()) else {
-            return;
-        };
-        let (Some((_, head_end)), Some((start, stop))) = (found[0], found[1]) else {
-            return;
-        };
-        let open = head_end - 1;
+    fn manifest(&mut self, src: &[u8], m: &Manifest) {
+        let text = crate::detect::go_lossy(src);
+        let (blanked, open, end) = (&m.blanked, m.open, m.end);
+        let (start, stop) = m.head;
         let line_of = |at: usize| at_line(1 + text[..at].matches('\n').count() as i64);
-        let end = closing(&blanked, open, b'{', b'}');
         let loc = line_of(start);
         let head = &blanked[start..stop];
         let package = NAME_FIELD
@@ -603,7 +672,9 @@ impl<'t> Ctx<'t> {
                 continue;
             };
             let dep = &list[a..b];
-            let (dep_id, loc) = (make_id(&["pkg", dep]), line_of(from + at));
+            // Salted: a Cargo or npm package of the name is another package (D-540).
+            let dep_id = salt_id(&make_id(&["pkg", dep]), "blood");
+            let loc = line_of(from + at);
             self.b.add_node(&dep_id, dep, loc);
             self.edge(&id, &dep_id, Relation::IMPORTS, loc, "dependency");
         }
@@ -721,7 +792,14 @@ pub(crate) fn bind(
             let receiver = segments[segments.len() - 2];
             let mut target = None;
             if receiver.starts_with(|c: char| gostd::unicode::is_upper(c)) {
+                // `std.a.Cart.new` is of the `Cart` that the namespace `std.a` holds.
+                let namespace = segments[..segments.len() - 2].join(".");
                 let candidates: Vec<&str> = (bare.get(receiver).into_iter().flatten())
+                    .filter(|&&t| {
+                        namespace.is_empty()
+                            || container.get(t).and_then(|c| label.get(c))
+                                == Some(&namespace.as_str())
+                    })
                     .filter_map(|&t| methods.get(&(t, callee)))
                     .flatten()
                     .copied()
