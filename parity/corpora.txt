@@ -1,0 +1,7 @@
+graphify https://github.com/Graphify-Labs/graphify 6478eb71237c86ee5fb6a35c702835e987ca445d
+redis https://github.com/redis/redis 940a4d72fc7caaed6f853b65b39920ff3fb9ac1f
+curl https://github.com/curl/curl 2874cc647b0b46686c1b5b36bb927a5cb70d13fc
+opencv https://github.com/opencv/opencv 73a26a423163d0284a41e997717b00933978b256
+typescript https://github.com/microsoft/TypeScript c0ca4744c917430282a7de06c3e8f22d2cb87353
+kubernetes https://github.com/kubernetes/kubernetes ab4fb775cf6e34ac1b1c8101ab53ac4b4444b54c
+vscode https://github.com/microsoft/vscode 636f81174f3e112484c93b6a1ce611e21131d707
