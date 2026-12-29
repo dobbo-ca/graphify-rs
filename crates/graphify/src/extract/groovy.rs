@@ -206,7 +206,9 @@ impl G<'_> {
     }
 
     fn text(&self, a: usize, z: usize) -> String {
-        crate::detect::go_lossy(&self.m[a..z.min(self.m.len())])
+        // An open bracket with no close can give an end before the start.
+        let z = z.min(self.m.len());
+        crate::detect::go_lossy(&self.m[a.min(z)..z])
     }
 
     /// The index after the bracket that closes the one at `i`.
@@ -304,7 +306,7 @@ impl G<'_> {
             let mut anns: Vec<(String, i64)> = Vec::new();
             let mut mods: Vec<&str> = Vec::new();
             loop {
-                if self.m[i] == b'@' && self.word(i + 1) != "interface" {
+                if self.m.get(i) == Some(&b'@') && self.word(i + 1) != "interface" {
                     let Some(e) = self.qualified(i + 1) else {
                         break;
                     };
@@ -319,6 +321,10 @@ impl G<'_> {
                 } else {
                     break;
                 }
+            }
+            // Modifiers or annotations can be the last thing in the file.
+            if i >= self.m.len() {
+                break;
             }
             let kw = self.word(i);
             if owner.is_none() && mods.is_empty() && anns.is_empty() && kw == "import" {
@@ -887,4 +893,21 @@ pub(super) fn text_lines(s: &str) -> Vec<&str> {
         out.push(&s[from..]);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_cut_off_file_does_not_panic() {
+        for src in [
+            "static",
+            "@A\n",
+            "public @A(",
+            "def f(",
+            "class C { void m(",
+            "record R(",
+        ] {
+            let _ = super::extract_groovy("a.groovy", src.as_bytes());
+        }
+    }
 }
