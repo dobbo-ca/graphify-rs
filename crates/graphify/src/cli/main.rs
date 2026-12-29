@@ -31,6 +31,7 @@ use super::outfp::{
 };
 use super::semantic::{
     Hyper, SemanticOpts, enrich, export_google, google_env, has_layer, keep as semantic_keep,
+    settle_google,
 };
 use super::{Error, Out, msg, path_error, querylog};
 use crate::cache::{self, Cache, Entry, Hashes, Output, StatEntry, StatIndex};
@@ -1372,10 +1373,12 @@ pub(crate) fn cmd_build_with(
     // Held to the end: the notes of the shortcuts are read from it.
     let _exports = if opts.semantic {
         let google = opts.google_workspace || google_env();
-        let exports = export_google(root, google, &mut rep.docs, &mut rep.raw, stderr)?;
+        let (docs, raw) = (&mut rep.docs, &mut rep.raw);
+        let exports = export_google(root, &out_dir, google, docs, raw, stderr)?;
         rep.count_docs_as_read();
         exports
     } else {
+        settle_google(&out_dir, google_env(), &mut rep.docs);
         None
     };
     let files = &rep.files;
@@ -1896,7 +1899,9 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         // Started here so the walk and the cache load hide it.
         let check = start_stat_check(&root, !cargo && !force && !env_force(), workers);
         let mut manifests = start_manifests(&root, no_manifests, &scope);
-        let rep = detect::collect_files_in_scope(Path::new(&root), workers, &scope).map_err(msg)?;
+        let mut rep =
+            detect::collect_files_in_scope(Path::new(&root), workers, &scope).map_err(msg)?;
+        settle_google(&out_dir, google_env(), &mut rep.docs);
         let files = &rep.files;
         // A tree of documents only is updated when there is a layer to keep. With a graph and a
         // complete walk, an empty tree empties it; the shrink guard still decides.

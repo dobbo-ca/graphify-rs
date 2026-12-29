@@ -18,6 +18,7 @@ use super::main::{
     activate_languages, cache_stamp, cmd_update, env_force, out_dir_for, read_scope, update_root,
 };
 use super::outfp::sig_of;
+use super::semantic::{google_env, settle_google};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy, hardened_git, output_within};
@@ -1000,7 +1001,8 @@ fn watch_tick(
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let out = out_dir_for(&s(root));
     activate_languages(&s(root), stderr)?;
-    let rep = detect::collect_files_in_scope(root, workers, &read_scope(&out)).map_err(msg)?;
+    let mut rep = detect::collect_files_in_scope(root, workers, &read_scope(&out)).map_err(msg)?;
+    settle_google(&out, google_env(), &mut rep.docs);
     let files = &rep.files;
     let prev = cache::load(
         Path::new(&join(&[&out, cache::FILE_NAME])),

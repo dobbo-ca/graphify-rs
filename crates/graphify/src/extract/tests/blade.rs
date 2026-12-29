@@ -44,3 +44,26 @@ fn blade_extends_include_livewire_and_wire_click() {
         ]
     );
 }
+
+/// D-542: the PHP of the file is read, no target takes the id of a page, and a name with no word
+/// character is no node.
+#[test]
+fn blade_keeps_the_php_and_takes_no_id() {
+    let src = "<?php\nuse App\\Models\\User;\nclass Volt { function save() {} }\n?>\n@include('contact')\n@include('...')\n<livewire:---/>\n";
+    let r = file_from_bytes("a.blade.php", src.as_bytes());
+    let labels: Vec<&str> = r.nodes.iter().map(|n| n.label.as_str()).collect();
+    assert!(labels.contains(&"Volt"), "{labels:?}");
+    assert!(labels.contains(&"contact"), "{labels:?}");
+    assert!(
+        r.nodes
+            .iter()
+            .all(|n| !n.id.is_empty() && n.id != "contact")
+    );
+    assert_eq!(
+        r.edges
+            .iter()
+            .filter(|e| e.relation.as_str() == "includes")
+            .count(),
+        1
+    );
+}
