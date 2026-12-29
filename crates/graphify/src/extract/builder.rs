@@ -540,7 +540,10 @@ pub(crate) fn parse_root<R>(
     f: impl FnOnce(Node<'_>) -> R,
 ) -> Option<R> {
     crate::ts::parse(src, lang, |root| {
-        super::type_context::note(root, src);
+        // No JSON kind is a name or a declaration: there is nothing to note.
+        if !std::ptr::eq(lang, arborist_grammars::json::language()) {
+            super::type_context::note(root, src);
+        }
         let out = f(root);
         // After `f`: the file's own parse is the last one to end.
         SYNTAX_ERROR.set(syntax_error(root));
