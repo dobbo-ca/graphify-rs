@@ -90,35 +90,8 @@ regexps! {
     TYPE_TOK = r"(?:r#)?[A-Za-z_]\w*(?:\.(?:r#)?[A-Za-z_]\w*)*";
     TYPE_NAME = r"^\s*(?:r#)?[A-Za-z_][\w.#]*";
     TEST_NAME = r#"^\s*"((?:\\.|[^"\\\n])*)""#;
-    // Comments and string and char literals, which the manifest reader blanks.
-    BLANK = r#"//[^\n]*|"""(?:\\(?s:.)|[^\\])*?"""|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])'"#;
-    MANIFEST_HEAD = r"^\s*([A-Z]\w*)\s*\{";
     DEPS = r"\bdeps\s*:\s*\[";
     NAME_FIELD = r#"\bname\s*:\s*"([^"\n]+)""#;
-}
-
-/// The scanner of the grammar reads from a `r#"` that nothing closes to the end of the file:
-/// 448 KB of such lines takes 83 s (D-543). True when it would read more than 2^28 bytes so.
-// ponytail: an estimate (a `r"` in a comment counts too); a scanner in arborist-rs that
-// remembers where it found no end needs none
-fn endless_raw_strings(src: &[u8]) -> bool {
-    let hashes = |from: usize| src[from..].iter().take_while(|&&c| c == b'#').count();
-    // From the end: `closed` is the most `#` after a `"` further on, and `later` is that
-    // without the nearest quote, which at an opener is its own.
-    let (mut cost, mut later, mut closed) = (0usize, None, None);
-    for i in (0..src.len()).rev() {
-        match src[i] {
-            b'"' => (later, closed) = (closed, closed.max(Some(hashes(i + 1)))),
-            b'r' if i == 0 || !(src[i - 1].is_ascii_alphanumeric() || src[i - 1] == b'_') => {
-                let n = hashes(i + 1);
-                if src.get(i + 1 + n) == Some(&b'"') && later < Some(n) {
-                    cost = cost.saturating_add(src.len() - i);
-                }
-            }
-            _ => {}
-        }
-    }
-    cost > 1 << 28
 }
 
 /// Spaces for `src[range]`, but for the line breaks.
@@ -133,27 +106,157 @@ fn blank(src: &mut [u8], range: std::ops::Range<usize>) {
 /// The `Capitalized { .. }` that opens a manifest.
 struct Manifest {
     /// The file with its comments and literals blank.
-    blanked: String,
-    /// The head word, the `{` and its `}`.
+    blanked: Vec<u8>,
+    /// The head word, the `{` and the `}` that closes it (or where the items start).
     head: (usize, usize),
     open: usize,
     end: usize,
 }
 
-fn manifest_span(src: &[u8]) -> Option<Manifest> {
-    let text = crate::detect::go_lossy(src);
-    let mut blanked = text.clone().into_bytes();
-    for m in BLANK.find_all_string_index(&text, -1) {
-        blank(&mut blanked, m.0..m.1);
+fn is_word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// The first byte at or after `i` that is no white space and in no `//` comment.
+fn skip_trivia(src: &[u8], mut i: usize) -> usize {
+    loop {
+        match src.get(i..) {
+            Some([c, ..]) if c.is_ascii_whitespace() => i += 1,
+            Some([b'/', b'/', ..]) => i += src[i..].iter().take_while(|&&c| c != b'\n').count(),
+            _ => return i,
+        }
     }
-    // Whole tokens are blank, so the text stays UTF-8 and its offsets hold.
-    let blanked = crate::detect::go_lossy(&blanked);
-    let found = MANIFEST_HEAD.find_submatch_index(blanked.as_bytes())?;
-    let (Some((_, head_end)), Some(head)) = (found[0], found[1]) else {
+}
+
+/// The head word and the `{` of a file that opens with `Capitalized {`.
+fn manifest_head(src: &[u8]) -> Option<((usize, usize), usize)> {
+    let start = skip_trivia(src, 0);
+    if !src.get(start)?.is_ascii_uppercase() {
         return None;
-    };
-    let open = head_end - 1;
-    let end = closing(&blanked, open, b'{', b'}');
+    }
+    let stop = start + src[start..].iter().take_while(|&&c| is_word(c)).count();
+    let open = skip_trivia(src, stop);
+    (src.get(open) == Some(&b'{')).then_some(((start, stop), open))
+}
+
+/// `src` with its comments, strings and char literals blank, in one pass. Upstream's pattern,
+/// and raw strings. What no quote closes stays.
+fn blank_literals(src: &[u8]) -> Vec<u8> {
+    let mut out = src.to_vec();
+    let count = |from: usize, c: u8| src[from..].iter().take_while(|&&b| b == c).count();
+    // What an earlier search showed: no `"""` closes, no `"` closes before `open_line`, and
+    // no raw string of `open_raw` `#` or more closes.
+    let (mut no_triple, mut open_line, mut open_raw) = (false, 0, usize::MAX);
+    let mut i = 0;
+    while i < src.len() {
+        let mut end = None;
+        match src[i] {
+            b'/' if src.get(i + 1) == Some(&b'/') => {
+                end = Some(i + src[i..].iter().take_while(|&&c| c != b'\n').count());
+            }
+            b'r' if i == 0 || !is_word(src[i - 1]) => {
+                let hashes = count(i + 1, b'#');
+                let quote = i + 1 + hashes;
+                if src.get(quote) == Some(&b'"') && hashes < open_raw {
+                    let mut j = quote + 1;
+                    while j < src.len() && end.is_none() {
+                        if src[j] == b'"' && count(j + 1, b'#') >= hashes {
+                            end = Some(j + 1 + hashes);
+                        }
+                        j += 1;
+                    }
+                    if end.is_none() {
+                        open_raw = hashes;
+                    }
+                }
+            }
+            b'"' => {
+                if !no_triple && src[i..].starts_with(b"\"\"\"") {
+                    let mut j = i + 3;
+                    while j < src.len() && !src[j..].starts_with(b"\"\"\"") {
+                        j += if src[j] == b'\\' { 2 } else { 1 };
+                    }
+                    end = (j < src.len()).then_some(j + 3);
+                    no_triple = end.is_none();
+                }
+                if end.is_none() && i >= open_line {
+                    let mut j = i + 1;
+                    while j < src.len() && !matches!(src[j], b'"' | b'\n') {
+                        // A `\` takes the next byte, but for a line break.
+                        let escape = src[j] == b'\\' && src.get(j + 1) != Some(&b'\n');
+                        j += if escape { 2 } else { 1 };
+                    }
+                    if src.get(j) == Some(&b'"') {
+                        end = Some(j + 1);
+                    } else {
+                        open_line = j;
+                    }
+                }
+            }
+            b'\'' => {
+                // One char or one escape.
+                let escape = src.get(i + 1) == Some(&b'\\');
+                let first = i + 1 + usize::from(escape);
+                if src
+                    .get(first)
+                    .is_some_and(|&c| c != b'\n' && (escape || c != b'\''))
+                {
+                    let mut close = first + 1;
+                    while src.get(close).is_some_and(|&c| c & 0xC0 == 0x80) {
+                        close += 1;
+                    }
+                    end = (src.get(close) == Some(&b'\'')).then_some(close + 1);
+                }
+            }
+            _ => {}
+        }
+        match end {
+            Some(end) => {
+                let end = end.min(src.len());
+                blank(&mut out, i..end);
+                i = end;
+            }
+            None => i += 1,
+        }
+    }
+    out
+}
+
+/// Where the first line after `from` that starts an item is, else the end of `src`.
+fn first_item(src: &[u8], from: usize) -> usize {
+    const ITEMS: &[&[u8]] = &[
+        b"fn",
+        b"pub",
+        b"struct",
+        b"enum",
+        b"trait",
+        b"impl",
+        b"service",
+        b"layer",
+        b"bundle",
+        b"const",
+        b"type",
+        b"test",
+        b"prop",
+        b"namespace",
+    ];
+    (from + 1..src.len())
+        .filter(|&i| src[i - 1] == b'\n')
+        .find(|&i| {
+            let word = src[i..].iter().take_while(|&&c| is_word(c)).count();
+            src[i] == b'@' || ITEMS.contains(&&src[i..i + word])
+        })
+        .map_or(src.len(), |i| i - 1)
+}
+
+fn manifest_span(src: &[u8]) -> Option<Manifest> {
+    let (head, open) = manifest_head(src)?;
+    let blanked = blank_literals(src);
+    let mut end = closing(&blanked, open, b'{', b'}');
+    // A `{` that nothing closes must not take the items.
+    if end == blanked.len() {
+        end = first_item(&blanked, open);
+    }
     Some(Manifest {
         blanked,
         head,
@@ -162,11 +265,8 @@ fn manifest_span(src: &[u8]) -> Option<Manifest> {
     })
 }
 
-/// `None` when the parse budget stops the parse (see `builder`), or [`endless_raw_strings`].
+/// `None` when the parse budget stops the parse (see `builder`).
 pub(crate) fn extract_blood(rel_path: &str, src: &[u8]) -> Option<Result> {
-    if crate::ts::budget() != 0 && endless_raw_strings(src) {
-        return None;
-    }
     let mut code = src.to_vec();
     // A `#![..]` is an attribute of the grammar.
     if code.starts_with(b"#!") && !code.starts_with(b"#![") {
@@ -190,6 +290,7 @@ pub(crate) fn extract_blood(rel_path: &str, src: &[u8]) -> Option<Result> {
             bodies: Vec::new(),
             type_sites: Vec::new(),
             module: String::new(),
+            namespace: String::new(),
         };
         c.extract(root, &start, manifest.as_ref());
         c.b.res
@@ -209,6 +310,8 @@ struct Ctx<'t> {
     type_sites: Vec<(String, usize, usize, Loc, &'static str)>,
     /// The first top-level namespace, else the file: the container of the items.
     module: String,
+    /// The name of that namespace; empty for the file.
+    namespace: String,
 }
 
 /// Identifier without its `r#` escapes.
@@ -329,6 +432,7 @@ impl<'t> Ctx<'t> {
         {
             let name = self.namespace_name(ns);
             self.module = self.b.id(&["namespace", &name]);
+            self.namespace = name;
         }
         if let Some(m) = manifest {
             self.manifest(start, m);
@@ -339,6 +443,16 @@ impl<'t> Ctx<'t> {
         }
         self.calls();
         self.type_refs();
+    }
+
+    /// The fact that the type of an `impl` or of `fn Cart.new` is of this file's namespace,
+    /// which may declare it in another file: [`bind`] reads it.
+    fn owner_namespace(&mut self, id: &str) {
+        if !self.namespace.is_empty() {
+            // The `.` keeps `idsalt` from a namespace that reads as an id.
+            let fact = format!("\t{id}\t.{}", self.namespace);
+            self.b.res.blood_refs.push(fact);
+        }
     }
 
     fn item(&mut self, it: Node<'t>, container: &str) {
@@ -395,6 +509,7 @@ impl<'t> Ctx<'t> {
                 let id = self.b.id(&[&name]);
                 self.def(&id, &name, &name, loc);
                 self.reg_type(&name, &id);
+                self.owner_namespace(&id);
                 if let Some(t) = it.child_by_field_name("trait") {
                     let name = simple_type_name(&self.text(t));
                     if !name.is_empty() {
@@ -469,6 +584,7 @@ impl<'t> Ctx<'t> {
                     let id = self.b.id(&[owner]);
                     self.def(&id, owner, owner, loc);
                     self.reg_type(owner, &id);
+                    self.owner_namespace(&id);
                     id
                 }
                 None => container.into(),
@@ -646,36 +762,42 @@ impl<'t> Ctx<'t> {
     /// Upstream's manifest reader: a node for the `Capitalized {` that opens the file, labelled
     /// by the package name, and an `imports` edge for each entry of its `deps`.
     fn manifest(&mut self, src: &[u8], m: &Manifest) {
-        let text = crate::detect::go_lossy(src);
         let (blanked, open, end) = (&m.blanked, m.open, m.end);
         let (start, stop) = m.head;
-        let line_of = |at: usize| at_line(1 + text[..at].matches('\n').count() as i64);
+        let breaks =
+            |range: std::ops::Range<usize>| src[range].iter().filter(|&&c| c == b'\n').count();
+        let line_of = |at: usize| at_line(1 + breaks(0..at) as i64);
+        let text = |a: usize, b: usize| crate::detect::go_lossy(&src[a..b]);
         let loc = line_of(start);
-        let head = &blanked[start..stop];
+        let head = text(start, stop);
         let package = NAME_FIELD
-            .find_submatch_index(&text.as_bytes()[open..end])
+            .find_submatch_index(&src[open..end])
             .filter(|_| head == "Package")
             .and_then(|m| m[1])
-            .map(|(a, b)| &text[open + a..open + b]);
-        let id = self.b.id(&[head]);
-        self.b.add_node(&id, package.unwrap_or(head), loc);
+            .map(|(a, b)| text(open + a, open + b));
+        let id = self.b.id(&[&head]);
+        self.b.add_node(&id, package.as_ref().unwrap_or(&head), loc);
         let file_id = self.b.file_id.clone();
         self.edge(&file_id, &id, Relation::CONTAINS, loc, "");
-        let Some(deps) = DEPS.find_string_index(&blanked[open..end]) else {
+        let found = DEPS.find_submatch_index(&blanked[open..end]);
+        let Some(deps) = found.and_then(|m| m[0]) else {
             return;
         };
         let from = open + deps.1 - 1;
         let to = closing(&blanked[..end], from, b'[', b']');
-        let list = &text[from..to];
-        for m in NAME_FIELD.find_all_submatch_index(list.as_bytes(), -1) {
+        // The line of the last dependency, counted on from there.
+        let (mut at_byte, mut at_number) = (from, 1 + breaks(0..from));
+        for m in NAME_FIELD.find_all_submatch_index(&src[from..to], -1) {
             let (Some((at, _)), Some((a, b))) = (m[0], m[1]) else {
                 continue;
             };
-            let dep = &list[a..b];
+            let dep = text(from + a, from + b);
+            at_number += breaks(at_byte..from + at);
+            at_byte = from + at;
             // Salted: a Cargo or npm package of the name is another package (D-540).
-            let dep_id = salt_id(&make_id(&["pkg", dep]), "blood");
-            let loc = line_of(from + at);
-            self.b.add_node(&dep_id, dep, loc);
+            let dep_id = salt_id(&make_id(&["pkg", &dep]), "blood");
+            let loc = at_line(at_number as i64);
+            self.b.add_node(&dep_id, &dep, loc);
             self.edge(&id, &dep_id, Relation::IMPORTS, loc, "dependency");
         }
     }
@@ -688,9 +810,9 @@ fn quoted(s: &str) -> Option<&str> {
 }
 
 /// The index of the bracket that closes the one at `at`, or the end of `s`.
-fn closing(s: &str, at: usize, open: u8, close: u8) -> usize {
+fn closing(s: &[u8], at: usize, open: u8, close: u8) -> usize {
     let mut depth = 0usize;
-    for (i, &c) in s.as_bytes().iter().enumerate().skip(at) {
+    for (i, &c) in s.iter().enumerate().skip(at) {
         if c == open {
             depth += 1;
         } else if c == close {
@@ -746,7 +868,14 @@ pub(crate) fn bind(
     }
     let mut methods: HashMap<(&str, &str), Vec<&str>> = HashMap::default();
     let mut container: HashMap<&str, &str> = HashMap::default();
+    // The namespace of a type that only an `impl` or a `fn Cart.new` of the file names.
+    let mut owned: HashMap<&str, &str> = HashMap::default();
     let mut existing: HashSet<(&str, &str)> = HashSet::default();
+    for fact in results.iter().flat_map(|r| &r.blood_refs) {
+        if let Some((id, namespace)) = fact.strip_prefix('\t').and_then(|f| f.split_once("\t.")) {
+            owned.insert(id, namespace);
+        }
+    }
     for e in edges.iter().flatten() {
         let (from, to) = (e.source.as_str(), e.target.as_str());
         if e.relation == Relation::METHOD && file.contains_key(from) {
@@ -797,7 +926,8 @@ pub(crate) fn bind(
                 let candidates: Vec<&str> = (bare.get(receiver).into_iter().flatten())
                     .filter(|&&t| {
                         namespace.is_empty()
-                            || container.get(t).and_then(|c| label.get(c))
+                            || (container.get(t).and_then(|c| label.get(c)))
+                                .or_else(|| owned.get(t))
                                 == Some(&namespace.as_str())
                     })
                     .filter_map(|&t| methods.get(&(t, callee)))

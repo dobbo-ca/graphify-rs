@@ -94,13 +94,51 @@ fn blood_manifest_names_the_package_and_its_deps() {
     assert_eq!(got, want);
 }
 
+/// The manifest reader takes linear time: these took minutes, or grew as the square.
 #[test]
-fn blood_endless_raw_strings_are_not_parsed() {
-    let src = format!("fn a() {{\n{}}}\n", "f(r#\")\n".repeat(20_000));
-    assert!(crate::extract::blood::extract_blood("a.blood", src.as_bytes()).is_none());
-    let closed = format!("fn a() {{\n{}}}\n", "f(r#\"x\"#)\n".repeat(20_000));
-    let got = crate::extract::blood::extract_blood("a.blood", closed.as_bytes());
-    assert!(got.is_some_and(|r| r.nodes.len() == 2));
+fn blood_manifest_time() {
+    let n = 1 << 16;
+    let units = ["\"\"\"\n\\", "\\\"", "r#\"", "{ name: \"a\" },\n"];
+    for unit in units {
+        let src = format!("Package {{ deps: [\n{}", unit.repeat(n / unit.len()));
+        let start = std::time::Instant::now();
+        crate::extract::blood::extract_blood("package.blood", src.as_bytes());
+        let took = start.elapsed();
+        assert!(took.as_secs() < 20, "{unit:?} took {took:?}");
+    }
+}
+
+#[test]
+fn blood_manifest_braces_keep_the_items_after_it() {
+    for manifest in [
+        "Package { name: \"b\", x: { }",
+        "Package { name: \"b\", x: r#\"a \" { \"# }",
+        "Package { name: \"b\", x: '{' } // {",
+    ] {
+        let src = format!("{manifest}\nfn main() {{ help() }}\nfn help() {{}}\n");
+        let got = edges(&[("package.blood", &src)]);
+        for want in ["package.blood contains b", "main() calls help()"] {
+            assert!(got.iter().any(|e| e == want), "{manifest}: {got:#?}");
+        }
+    }
+}
+
+#[test]
+fn blood_qualified_call_finds_the_type_of_another_file() {
+    for of_cart in [
+        "fn Cart.new() {}\n",
+        "impl Priced for Cart { fn new() {} }\n",
+    ] {
+        let got = edges(&[
+            ("a.blood", "namespace std.a\nstruct Cart {}\n"),
+            ("b.blood", &format!("namespace std.a\n{of_cart}")),
+            ("c.blood", "fn run() { std.a.Cart.new() }\n"),
+        ]);
+        assert!(
+            got.contains(&"run() calls .new()".to_string()),
+            "{of_cart}: {got:#?}"
+        );
+    }
 }
 
 /// D-540: a trait no file declares and a dependency take no id of another language.
