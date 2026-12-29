@@ -188,3 +188,52 @@ fn dotfile_shell_sources_and_calls() {
         ext.edges
     );
 }
+
+/// #977: a dotfile with a declared language keeps that language's imports, and no name of
+/// another language binds into a shell script without an extension.
+#[test]
+fn declared_dotfile_imports_and_no_bind_into_scripts() {
+    use crate::extract::extract::file_from_bytes;
+    // Process-wide: no other test names these two.
+    crate::langfamily::set_declared(vec![
+        (".pythonrc".to_string(), ".py"),
+        (".zshrc".to_string(), ".sh"),
+    ]);
+    let files = [
+        ("p/.pythonrc", "from helpers import greet\n"),
+        ("p/helpers.py", "def greet():\n    pass\n"),
+        ("z/.zshrc", "source /lib/x.sh\n"),
+        ("lib/x.sh", "a() { :; }\n"),
+        ("bin/tool", "#!/bin/sh\ndeploy() { :; }\n"),
+        ("src/a.py", "def main():\n    deploy()\n"),
+    ];
+    let results: Vec<_> = files
+        .iter()
+        .map(|(rel, src)| file_from_bytes(rel, src.as_bytes()))
+        .collect();
+    let rels: Vec<String> = files.iter().map(|f| f.0.to_string()).collect();
+    let ext = crate::extract::resolve::resolve(&results, &rels, 1);
+    let file = |id: &str| {
+        let n = ext.nodes.iter().find(|n| n.id == id);
+        n.map_or("", |n| n.source_file.as_str())
+    };
+    let imports: Vec<(&str, &str)> = (ext.edges.iter())
+        .filter(|e| e.relation.as_str() == "imports_from")
+        .map(|e| (file(&e.source), file(&e.target)))
+        .collect();
+    assert!(
+        imports.contains(&("p/.pythonrc", "p/helpers.py")),
+        "{:?}",
+        ext.edges
+    );
+    assert!(
+        !imports.contains(&("z/.zshrc", "lib/x.sh")),
+        "{:?}",
+        ext.edges
+    );
+    assert!(
+        !(ext.edges.iter()).any(|e| file(&e.source) == "src/a.py" && file(&e.target) == "bin/tool"),
+        "{:?}",
+        ext.edges
+    );
+}

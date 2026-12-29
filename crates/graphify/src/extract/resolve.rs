@@ -97,14 +97,18 @@ impl FromIterator<String> for Corpus {
 
 impl Corpus {
     /// The extension the resolvers read `file` as: `.sh` for a shell script its path does not
-    /// tell, `""` for any other dotfile (upstream's `Path.suffix`), else [`lang_ext`].
+    /// tell, `""` for any other dotfile (upstream's `Path.suffix`) that no `.graphifyrc` line
+    /// declares, else [`lang_ext`].
     fn ext_of<'f>(&self, file: &'f str) -> &'f str {
+        let ext = lang_ext(file);
         if self.shell.contains(file) {
             ".sh"
-        } else if crate::detect::is_dotfile(file) {
+        } else if crate::detect::is_dotfile(file)
+            && !crate::detect::SUPPORTED_EXTENSIONS.contains(&to_lower(ext).as_str())
+        {
             ""
         } else {
-            lang_ext(file)
+            ext
         }
     }
 
@@ -1063,7 +1067,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                         jvm_hit.insert(k2(&r.file, &im.spec));
                         continue;
                     }
-                    ([(f, id)], _) if !langfamily::cross(f, &r.file) => Some((*id).to_string()),
+                    ([(f, id)], _) if !corpus.cross(f, &r.file) => Some((*id).to_string()),
                     (_, [(id, d, at)])
                         if d.type_refs.iter().any(|t| t.name == name && t.loc < *at) =>
                     {
@@ -2189,7 +2193,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 tgt = if let [(one, file)] = all {
                     // Another language family's lone node is no such type: a stub stays. The
                     // node's own file says so, for a node with no definition.
-                    if langfamily::cross(&t.file, file) {
+                    if corpus.cross(&t.file, file) {
                         String::new()
                     } else {
                         (*one).to_string()
@@ -2208,7 +2212,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 };
                 // Upstream rewires a stub within one language family: a type that only another
                 // family declares leaves the reference on its stub.
-                if !tgt.is_empty() && langfamily::cross(&t.file, text(&id_file, &tgt)) {
+                if !tgt.is_empty() && corpus.cross(&t.file, text(&id_file, &tgt)) {
                     tgt.clear();
                 }
             }
@@ -2376,10 +2380,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 out.cs_bases.insert(written, tgt.as_str().into());
             }
             let mut bound = false;
-            if tgt.is_empty()
-                || tgt == t.from_id
-                || langfamily::cross(&t.file, text(&id_file, &tgt))
-            {
+            if tgt.is_empty() || tgt == t.from_id || corpus.cross(&t.file, text(&id_file, &tgt)) {
                 if t.relation == "inherits" {
                     out.open_super.insert(t.from_id.to_string());
                     // Upstream draws no edge to a builtin.
@@ -7624,7 +7625,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                                 let f = text(id_file, id);
                                 // A package's `__init__.py` is the module its directory names.
                                 text(owner, id).is_empty()
-                                    && !langfamily::cross(&r.file, f)
+                                    && !self.py.corpus.cross(&r.file, f)
                                     && (stem_name(f) == stem
                                         || stem_name(f) == "__init__"
                                             && path::base(&path::dir(f)) == stem)
@@ -11112,7 +11113,7 @@ fn resolve_import_guided(
                 continue;
             }
             // Import evidence still must not bind a call across language families.
-            if langfamily::cross(&r.file, text(id_file, &found[0])) {
+            if py.corpus.cross(&r.file, text(id_file, &found[0])) {
                 continue;
             }
             // D-101: a dotted module names its whole path, not its last segment.
