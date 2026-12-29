@@ -7,6 +7,7 @@
 //! never reaches the output: every map below is only looked up (`jm.bound` is ranged over into a
 //! set).
 
+use crate::cli::lookup::is_test_path;
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::{Borrow, Cow};
 use std::cell::{LazyCell, OnceCell, Ref, RefCell};
@@ -1271,6 +1272,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         }
     }
     let cs_decls: OnceLock<CsDecls> = OnceLock::new();
+    let scala_packages: OnceLock<HashMap<&str, Vec<&str>>> = OnceLock::new();
     // Markdown reads nothing the import edges write: beside them.
     let (md_edges, (imp_nodes, imp_edges)) = std::thread::scope(|s| {
         let md = spawn(s, || {
@@ -2216,7 +2218,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                         unique(&all, |_| true)
                     }
                 } else if let Some((all, s)) = top {
-                    s.nearest(all, &t.file, &id_file, &imported, true)
+                    s.nearest(all, &t.file, &imported)
                 } else {
                     disambiguate(&all, &t.file, &id_file, &imported)
                 };
@@ -2309,6 +2311,18 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 && !classes.contains(tgt.as_str())
             {
                 tgt.clear();
+            }
+            // #938: a Scala nested type names a type of its own file or package only.
+            if t.scoped && matches!(lang_ext(&t.file), ".scala" | ".sc") && !tgt.is_empty() {
+                let file = text(&id_file, &tgt);
+                if file != t.file {
+                    let of = scala_packages.get_or_init(|| scala_packages_of(results));
+                    // Two files with no `package` clause are no evidence.
+                    let own = of.get(t.file.as_str());
+                    if own.is_none() || of.get(file) != own {
+                        tgt.clear();
+                    }
+                }
             }
             // D-564: a class with only secondary constructors names its superclass without `()`.
             let superclass;
@@ -5881,7 +5895,6 @@ fn anon_ids<'a>(results: &'a [Cow<'_, Result>]) -> HashSet<&'a str> {
 struct Namesakes<'a> {
     file: HashMap<&'a str, Vec<u32>>,
     dir: HashMap<String, Vec<u32>>,
-    family: HashMap<&'static str, Vec<u32>>,
     /// [`QualSet::own`].
     own: HashMap<&'a str, Vec<u32>>,
     /// The owner id, "" for a free function.
@@ -5906,8 +5919,6 @@ impl<'a> Namesakes<'a> {
         }
         for (f, at) in &s.file {
             s.dir.entry(path::dir(f)).or_default().extend(at);
-            let family = s.family.entry(langfamily::of(f)).or_default();
-            family.extend(at);
         }
         s
     }
@@ -5925,31 +5936,19 @@ impl<'a> Namesakes<'a> {
         in_order(self.own.get(q).into_iter().chain(files))
     }
 
-    /// [`disambiguate`] of the candidates `ids`; without `foreign`, of those that are not of
-    /// another language family.
-    fn nearest(
-        &self,
-        ids: &[Text],
-        caller_file: &str,
-        id_file: &HashMap<Text, Text>,
-        imported: &ImportedSet<'_>,
-        foreign: bool,
-    ) -> String {
-        let known = |f: &str| foreign || !langfamily::cross(caller_file, f);
-        let mut at = (self.family.values())
-            .filter(|at| known(text(id_file, &ids[at[0] as usize])))
-            .flatten();
-        match (at.next(), at.next()) {
-            (None, _) => return String::new(),
-            (Some(&i), None) => return ids[i as usize].to_string(),
+    /// [`disambiguate`] of the candidates `ids`.
+    fn nearest(&self, ids: &[Text], caller_file: &str, imported: &ImportedSet<'_>) -> String {
+        match ids {
+            [] => return String::new(),
+            [id] => return id.to_string(),
             _ => {}
         }
         let files = imported.of(caller_file);
-        let at = files.iter().flat_map(|s| s.iter()).filter(|f| known(f));
+        let at = files.iter().flat_map(|s| s.iter());
         lone(ids, at.filter_map(|f| self.file.get(f.as_str())).flatten())
             .or_else(|| {
                 let at = self.dir.get(&path::dir(caller_file)).into_iter().flatten();
-                lone(ids, at.filter(|&&i| known(text(id_file, &ids[i as usize]))))
+                lone(ids, at)
             })
             .unwrap_or_default()
     }
@@ -5986,8 +5985,6 @@ fn lone<'p>(ids: &[Text], mut at: impl Iterator<Item = &'p u32>) -> Option<Strin
 struct RsNamed<'a> {
     /// Those that no trait declares.
     ids: Vec<Text>,
-    /// The index of `ids`, built when a call asks.
-    namesakes: OnceCell<Namesakes<'a>>,
     /// The free functions, each contained by its file node, by file. A type that shares its id
     /// with a function is not one.
     free: HashMap<&'a str, Vec<u32>>,
@@ -6287,7 +6284,6 @@ impl<'a, 'j> Binder<'a, 'j> {
     fn rs_named(&self, all: &[Text]) -> RsNamed<'a> {
         let mut s = RsNamed {
             ids: keep(all, |id| !self.rs_trait_method.contains(id)),
-            namesakes: OnceCell::new(),
             free: HashMap::default(),
             parts: HashMap::default(),
         };
@@ -8624,27 +8620,19 @@ impl<'a, 'j> Binder<'a, 'j> {
                         if tgt.is_empty() {
                             tgt = unique(&all, |id| imported.has(&r.file, text(self.new_file, id)));
                         }
-                    } else if tgt.is_empty()
-                        && c.recv.is_empty()
-                        && let Some(s) = self.namesakes(&c.callee, &all).or_else(|| {
-                            let rs = rs_bare.filter(|rs| std::ptr::eq(&rs.ids[..], &*all))?;
-                            let new = || Namesakes::new(&rs.ids, id_file, self.quals, owner);
-                            (rs.ids.len() >= 8).then(|| rs.namesakes.get_or_init(new))
-                        })
-                    {
-                        tgt = s.nearest(&all, &r.file, id_file, &imported, fam == "jsts");
-                    } else if tgt.is_empty()
-                        && fam == "rust"
-                        && let Cow::Borrowed(ids @ [_, _, ..]) = all
-                    {
-                        let near = || {
-                            let ids = keep(ids, |id| !foreign(id));
-                            disambiguate(&ids, &r.file, id_file, &imported)
+                    } else if tgt.is_empty() && c.recv.is_empty() {
+                        let pick = || {
+                            let ids = keep(&all, |id| !foreign(id));
+                            disambiguate_call(&ids, &r.file, id_file, &imported)
                         };
-                        let near = nearest
-                            .entry((ids.as_ptr(), ids.len()))
-                            .or_insert_with(near);
-                        tgt.clone_from(near);
+                        // A shared list is looked at once per file.
+                        tgt = match &all {
+                            Cow::Borrowed(ids) => nearest
+                                .entry((ids.as_ptr(), ids.len()))
+                                .or_insert_with(pick)
+                                .clone(),
+                            Cow::Owned(_) => pick(),
+                        };
                     } else if tgt.is_empty() {
                         let n = all.len();
                         all = Cow::Owned(keep(&all, |id| !foreign(id)));
@@ -11197,6 +11185,72 @@ fn disambiguate(
     nearby(ids, caller_file, id_file, imported)
 }
 
+/// [`disambiguate`] for a bare call (#943): the one candidate in a file the caller imports, else
+/// [`nearest_by_path`].
+// ponytail: looks at each candidate, once per file and name; index by directory if a corpus of
+// thousands of namesakes makes it slow.
+fn disambiguate_call(
+    ids: &[Text],
+    caller_file: &str,
+    id_file: &HashMap<Text, Text>,
+    imported: &ImportedSet<'_>,
+) -> String {
+    if ids.len() < 2 {
+        return disambiguate(ids, caller_file, id_file, imported);
+    }
+    let id = unique(ids, |id| imported.has(caller_file, text(id_file, id)));
+    if !id.is_empty() {
+        return id;
+    }
+    let filed: Vec<(&str, &str)> = (ids.iter())
+        .map(|id| (id.as_str(), text(id_file, id)))
+        .collect();
+    nearest_by_path(caller_file, &filed).map_or_else(String::new, str::to_string)
+}
+
+/// Upstream `paths.disambiguate_ambiguous_candidates`: of several `(id, file)`, those on the
+/// caller's side of the test rule, then the nearest by path.
+pub(super) fn nearest_by_path<'a>(from: &str, ids: &[(&'a str, &str)]) -> Option<&'a str> {
+    let test = is_test_path(from);
+    let mut left: Vec<(&str, &str)> = ids
+        .iter()
+        .copied()
+        .filter(|(_, f)| is_test_path(f) == test)
+        .collect();
+    if test {
+        let here: Vec<_> = left.iter().filter(|(_, f)| *f == from).collect();
+        if let [one] = here.as_slice() {
+            return Some(one.0);
+        }
+        if left.is_empty() {
+            left = ids.to_vec();
+        }
+    }
+    let dirs = |f: &str| -> Vec<String> {
+        let dir = f.rsplit_once('/').map_or("", |(d, _)| d);
+        dir.split('/')
+            .filter(|p| !p.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let at = dirs(from);
+    // Same file, same directory, then the longest common prefix.
+    let score = |f: &str| {
+        let d = dirs(f);
+        let common = at.iter().zip(&d).take_while(|(a, b)| a == b).count();
+        (f == from, d == at, common)
+    };
+    if left.len() == 1 {
+        return Some(left[0].0);
+    }
+    let best = left.iter().map(|(_, f)| score(f)).max()?;
+    let mut top = left.iter().filter(|(_, f)| score(f) == best);
+    match (top.next(), top.next()) {
+        (Some(one), None) if best != (false, false, 0) => Some(one.0),
+        _ => None,
+    }
+}
+
 /// The one candidate in a file the caller imports, else the one in its directory.
 fn nearby(
     ids: &[Text],
@@ -12549,6 +12603,18 @@ fn jvm_fqn(r: &Result, name: &str) -> String {
     } else {
         format!("{}.{name}", r.go_pkg)
     }
+}
+
+/// The `package` clauses of each Scala file that has one.
+fn scala_packages_of<'a>(results: &'a [Cow<'_, Result>]) -> HashMap<&'a str, Vec<&'a str>> {
+    let scala = |r: &&Cow<'_, Result>| matches!(lang_ext(&r.file), ".scala" | ".sc");
+    (results.iter().filter(scala))
+        .map(|r| {
+            let tags = r.java_ovl.iter().filter_map(|s| s.strip_prefix("p "));
+            (r.file.as_str(), tags.collect())
+        })
+        .filter(|(_, tags): &(_, Vec<_>)| !tags.is_empty())
+        .collect()
 }
 
 /// A Java or Kotlin file (graphify-rs-0gc.24).

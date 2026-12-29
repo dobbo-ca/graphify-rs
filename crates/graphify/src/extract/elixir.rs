@@ -15,8 +15,7 @@ use gostd::unicode::{is_letter, is_number};
 
 use super::builder::{Builder, line, node_text, parse_root};
 use super::extract::{Def, Result};
-use super::resolve::MD_BUILTIN_GLOBALS;
-use crate::cli::lookup::is_test_path;
+use super::resolve::{MD_BUILTIN_GLOBALS, nearest_by_path};
 use crate::idutil::{make_id, normalize_id, salt_id};
 use crate::langfamily;
 use crate::model::{self, Confidence, Edge, Loc, Relation};
@@ -646,48 +645,6 @@ fn calls(b: &mut Builder, f: &mut File, bodies: Vec<(String, Node<'_>)>, src: &[
     }
 }
 
-/// Of several functions of one name: by upstream's test rule, then the nearest by path.
-fn nearest<'a>(from: &str, ids: &[(&'a str, &str)]) -> Option<&'a str> {
-    let test = is_test_path(from);
-    let mut left: Vec<(&str, &str)> = ids
-        .iter()
-        .copied()
-        .filter(|(_, f)| is_test_path(f) == test)
-        .collect();
-    if test {
-        let here: Vec<_> = left.iter().filter(|(_, f)| *f == from).collect();
-        if let [one] = here.as_slice() {
-            return Some(one.0);
-        }
-        if left.is_empty() {
-            left = ids.to_vec();
-        }
-    }
-    let dirs = |f: &str| -> Vec<String> {
-        let dir = f.rsplit_once('/').map_or("", |(d, _)| d);
-        dir.split('/')
-            .filter(|p| !p.is_empty())
-            .map(str::to_string)
-            .collect()
-    };
-    let at = dirs(from);
-    // Same file, same directory, then the longest common prefix.
-    let score = |f: &str| {
-        let d = dirs(f);
-        let common = at.iter().zip(&d).take_while(|(a, b)| a == b).count();
-        (f == from, d == at, common)
-    };
-    if left.len() == 1 {
-        return Some(left[0].0);
-    }
-    let best = left.iter().map(|(_, f)| score(f)).max()?;
-    let mut top = left.iter().filter(|(_, f)| score(f) == best);
-    match (top.next(), top.next()) {
-        (Some(one), None) if best != (false, false, 0) => Some(one.0),
-        _ => None,
-    }
-}
-
 /// The imports and the calls into other files, and the nodes of the modules no file declares.
 ///
 /// An import ends on the one top-level module of its name in another file. `Mod.fun()` needs that
@@ -825,7 +782,7 @@ pub(super) fn resolve(
                             .collect();
                         let found = match in_scope.as_slice() {
                             [one] => Some(one.0),
-                            _ => nearest(&r.file, &in_scope),
+                            _ => nearest_by_path(&r.file, &in_scope),
                         };
                         if let Some(t) = found
                             && t != caller

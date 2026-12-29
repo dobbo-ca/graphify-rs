@@ -31,6 +31,7 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
             }
         }
         b.flush_nested_calls();
+        scala_drop_imported(&mut b.res, root, &local, src);
         b.res
     })
 }
@@ -218,6 +219,10 @@ impl Builder {
         let Some(body) = body else {
             return;
         };
+        // #938: what a nested type must not look up, and whether a base can bring it a name.
+        let mut hidden = skip.clone();
+        hidden.extend(scala_aliases(body, src));
+        let open = scala_brings_names(n, body);
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             self.nested.scope = name.clone();
@@ -256,11 +261,45 @@ impl Builder {
                     | "enum_definition"
                     | "given_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &name, &skip, src);
+                self.scala_nested_type(m, &type_id, &name, &hidden, open, src);
                 continue;
             }
             self.scala_member(&type_id, &name, m, &skip, false, src);
         }
+    }
+
+    /// #938: the bases and class-parameter types of a nested type, marked `scoped`: the name
+    /// alone is no evidence, so the resolver binds it only in the file or package of the type.
+    /// No qualified name and no name in `skip` is looked up.
+    fn scala_nested_refs(&mut self, id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
+        let at = self.res.type_refs.len();
+        self.scala_bases(id, n, src);
+        self.scala_class_refs(id, n, skip, src);
+        let mut qualified = HashSet::default();
+        let derives = child_by_kind(n, "derives_clause");
+        let mut stack: Vec<Node<'_>> = n
+            .child_by_field_name("extend")
+            .into_iter()
+            .chain(derives)
+            .collect();
+        while let Some(c) = stack.pop() {
+            if matches!(c.kind(), "stable_type_identifier" | "field_expression") {
+                let last = c.named_child_count().checked_sub(1);
+                if let Some(last) = last.and_then(|i| c.named_child(i)) {
+                    qualified.insert(node_text(last, src).into_owned());
+                }
+            } else if c.kind() != "arguments" {
+                push_named_rev(&mut stack, c);
+            }
+        }
+        let refs = self.res.type_refs.split_off(at);
+        let refs = refs
+            .into_iter()
+            .filter(|r| !skip.contains(&*r.name) && !qualified.contains(&*r.name));
+        self.res.type_refs.extend(refs.map(|mut r| {
+            r.scoped = true;
+            r
+        }));
     }
 
     /// Upstream `_scala_extra_walk` (`engine.py:7937-7955`): a node per `simple_enum_case` /
@@ -295,6 +334,7 @@ impl Builder {
         outer_id: &str,
         outer_path: &str,
         outer: &HashSet<String>,
+        open: bool,
         src: &[u8],
     ) {
         let name = scala_type_name(n, src);
@@ -320,7 +360,13 @@ impl Builder {
         known.extend(outer.iter().cloned());
         known.insert(name.clone());
         let skip = scala_type_params(n, &known, src);
+        if !open {
+            self.scala_nested_refs(&type_id, n, &skip, src);
+        }
         let Some(body) = body else { return };
+        let mut hidden = skip.clone();
+        hidden.extend(scala_aliases(body, src));
+        let open = open || scala_brings_names(n, body);
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
             self.nested.scope = path.clone();
@@ -336,7 +382,7 @@ impl Builder {
                     | "enum_definition"
                     | "given_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &path, &skip, src);
+                self.scala_nested_type(m, &type_id, &path, &hidden, open, src);
             } else {
                 self.scala_member(&type_id, &name, m, &skip, true, src);
             }
@@ -872,6 +918,49 @@ fn scala_receiver_table(
         stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
     }
     table
+}
+
+/// Whether the members of the type `n` can see names that its body does not declare.
+fn scala_brings_names(n: Node<'_>, body: Node<'_>) -> bool {
+    n.child_by_field_name("extend").is_some() || child_by_kind(body, "self_type").is_some()
+}
+
+/// The names of the `type` members of a template body.
+fn scala_aliases<'a>(body: Node<'a>, src: &'a [u8]) -> impl Iterator<Item = String> + 'a {
+    (0..body.named_child_count())
+        .filter_map(move |i| body.named_child(i))
+        .filter(|c| c.kind() == "type_definition")
+        .map(|c| field_text(c, "name", src))
+}
+
+/// #938: drops the `scoped` references that an import of the file can give another meaning: a
+/// name that it writes, and, after a wildcard, a name that the file does not declare.
+fn scala_drop_imported(res: &mut Result, root: Node<'_>, local: &HashSet<String>, src: &[u8]) {
+    if !res.type_refs.iter().any(|t| t.scoped) {
+        return;
+    }
+    let (mut names, mut wildcard) = (HashSet::default(), false);
+    let mut stack = vec![(root, false)];
+    while let Some((n, imported)) = stack.pop() {
+        let imported = imported || n.kind() == "import_declaration";
+        if imported {
+            match n.kind() {
+                "identifier" | "type_identifier" => {
+                    names.insert(node_text(n, src).into_owned());
+                }
+                "namespace_wildcard" => wildcard = true,
+                _ => {}
+            }
+        }
+        stack.extend(
+            (0..n.named_child_count())
+                .filter_map(|i| n.named_child(i))
+                .map(|c| (c, imported)),
+        );
+    }
+    res.type_refs.retain(|t| {
+        !t.scoped || !names.contains(&*t.name) && (!wildcard || local.contains(&*t.name))
+    });
 }
 
 /// Go `scalaNested` returns the names of the types nested in the template body. They have no

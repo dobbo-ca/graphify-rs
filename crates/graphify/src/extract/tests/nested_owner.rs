@@ -1527,3 +1527,65 @@ fn java_type_nested_out_of_scope_does_not_hide_the_top_level_one() {
     let want = ("X.c()@A.java".to_string(), "Conf@Conf.java".to_string());
     assert_eq!(pairs(&nodes, &edges, "references"), BTreeSet::from([want]));
 }
+
+/// The `from -rel-> to@file` edges, `to@` for a stub.
+fn scala_type_edges(srcs: &[(&str, &str)]) -> BTreeSet<String> {
+    let (nodes, edges) = run(srcs);
+    let node = |id| nodes.iter().find(|n| n.id == id);
+    edges
+        .iter()
+        .filter(|e| matches!(e.relation.as_str(), "inherits" | "mixes_in" | "references"))
+        .filter_map(|e| {
+            let (from, to) = (node(e.source)?, node(e.target)?);
+            let rel = e.relation.as_str();
+            Some(format!(
+                "{} {rel} {}@{}",
+                from.label, to.label, to.source_file
+            ))
+        })
+        .collect()
+}
+
+/// #938: a Scala type nested in another has its bases and the types of its class parameters.
+#[test]
+fn test_scala_nested_type_has_bases_and_class_parameter_types() {
+    let got = scala_type_edges(&[(
+        "A.scala",
+        "class Point\nobject Ops {\n  class In(p: Point) extends Shape\n}\n",
+    )]);
+    let want = ["In inherits Shape@", "In references Point@A.scala"];
+    assert_eq!(got, want.map(str::to_string).into());
+}
+
+/// #938: no namesake where the name can come from elsewhere: an import, a base of the type
+/// around it, a qualified name, a type alias or another package.
+#[test]
+fn test_scala_nested_type_takes_no_namesake() {
+    let namesake = ("x/Shape.scala", "package x\ntrait Shape\n");
+    for src in [
+        "import ext.Shape\nobject Ops { class In extends Shape }\n",
+        "import ext.{Shape => S, Other}\nobject Ops { class In extends Shape }\n",
+        "import ext._\nobject Ops { class In extends Shape }\n",
+        "object Ops extends Lib { class In extends Shape }\n",
+        "object Ops { self: Lib => class In extends Shape }\n",
+        "object Ops { class In extends ext.Shape }\n",
+        "object Ops { case class In() derives ext.Shape }\n",
+        "object Ops { type Shape = Int; class In(s: Shape) }\n",
+        "package y\nobject Ops { class In extends Shape }\n",
+    ] {
+        let got = scala_type_edges(&[namesake, ("A.scala", src)]);
+        let bound = got
+            .iter()
+            .any(|e| e.starts_with("In ") && e.ends_with("x/Shape.scala"));
+        assert!(!bound, "{src}: {got:?}");
+    }
+    // Nor where neither file declares a package.
+    let got = scala_type_edges(&[
+        ("x/Shape.scala", "trait Shape\n"),
+        ("x/A.scala", "object Ops { class In extends Shape }\n"),
+    ]);
+    assert!(got.contains("In inherits Shape@"), "{got:?}");
+    let src = "package x\nobject Ops { class In extends Shape }\n";
+    let got = scala_type_edges(&[namesake, ("x/A.scala", src)]);
+    assert!(got.contains("In inherits Shape@x/Shape.scala"), "{got:?}");
+}
