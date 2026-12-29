@@ -75,6 +75,8 @@ pub(crate) struct Corpus {
     scripts: OnceLock<HashMap<String, Vec<String>>>,
     dirs: std::sync::OnceLock<HashSet<String>>,
     pub(super) workspaces: Workspaces,
+    /// #977: the scripts that only their shebang makes shell (no extension, or a dotfile).
+    shell: HashSet<String>,
 }
 
 impl std::ops::Deref for Corpus {
@@ -94,6 +96,33 @@ impl FromIterator<String> for Corpus {
 }
 
 impl Corpus {
+    /// The extension the resolvers read `file` as: `.sh` for a shell script its path does not
+    /// tell, `""` for any other dotfile (upstream's `Path.suffix`), else [`lang_ext`].
+    fn ext_of<'f>(&self, file: &'f str) -> &'f str {
+        if self.shell.contains(file) {
+            ".sh"
+        } else if crate::detect::is_dotfile(file) {
+            ""
+        } else {
+            lang_ext(file)
+        }
+    }
+
+    /// [`langfamily::of`], with the shell scripts of the corpus.
+    fn family(&self, file: &str) -> &'static str {
+        if self.shell.contains(file) {
+            "shell"
+        } else {
+            langfamily::of(file)
+        }
+    }
+
+    /// [`langfamily::cross`], with the shell scripts of the corpus.
+    fn cross(&self, a: &str, b: &str) -> bool {
+        let (a, b) = (self.family(a), self.family(b));
+        !a.is_empty() && !b.is_empty() && a != b
+    }
+
     /// Dotted module path (as `a/b`) -> the files claiming it, flagged true when the file is a
     /// PEP 420 namespace module under a `src/` root (no `__init__.py` beside it, nearest `src`)
     /// and false when it is a regular package copy (its whole `__init__.py` chain spells the
@@ -193,7 +222,7 @@ impl Corpus {
         let segs: Vec<&str> = exact.unwrap_or(pat).split('/').collect();
         let dirs = self.scripts.get_or_init(|| {
             let mut idx: HashMap<String, Vec<String>> = HashMap::default();
-            for f in self.files.iter().filter(|f| langfamily::of(f) == "shell") {
+            for f in self.files.iter().filter(|f| self.family(f) == "shell") {
                 let dir = f.rsplit('/').nth(1).unwrap_or("");
                 idx.entry(dir.to_string()).or_default().push(f.clone());
             }
@@ -692,6 +721,11 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     for line in results.iter().flat_map(|r| &r.js_workspaces) {
         corpus.workspaces.add(line);
     }
+    corpus.shell = results
+        .iter()
+        .filter(|r| r.sh_script)
+        .map(|r| r.file.clone())
+        .collect();
     let rs_crates = RsCrates::new(results, &corpus);
     let fids = FileIds::new(results);
 
@@ -1126,7 +1160,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 t.clone()
             };
             external.insert(k2(&im.file, &im.spec), te.is_empty());
-            if langfamily::of(&r.file) == "shell" {
+            if corpus.family(&r.file) == "shell" {
                 let pat = im.spec.strip_prefix("$/").unwrap_or("");
                 // A `$` in it: one of these files, and which is not known.
                 let of = if pat.contains('$') {
@@ -1144,8 +1178,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 } else if t.is_empty() {
                     // `. "$ROOT/lib/api.sh"`: the one script of that name, or of that path.
                     let named = corpus.named(&path::base(&im.spec)).iter();
-                    let mut named: Vec<_> =
-                        named.filter(|f| langfamily::of(f) == "shell").collect();
+                    let mut named: Vec<_> = named.filter(|f| corpus.family(f) == "shell").collect();
                     if let (2.., Some((_, tail))) = (named.len(), im.spec.split_once('/')) {
                         named.retain(|f| {
                             (f.strip_suffix(tail)).is_some_and(|d| d.is_empty() || d.ends_with('/'))
@@ -3708,7 +3741,7 @@ fn import_edges<'r>(
             // D-107: an absolute bash `source /x.sh` stays external, but its node id must not be
             // the id of the in-root file of the same relative path.
             if im.spec.starts_with('/')
-                && matches!(lang_ext(&im.file), ".sh" | ".bash")
+                && corpus.family(&im.file) == "shell"
                 && file_ids.contains(&dep)
             {
                 continue;
@@ -3814,7 +3847,7 @@ fn upstream_imports(
             vec![(id, relation)]
         }
     };
-    let ext = to_lower(lang_ext(&im.file));
+    let ext = to_lower(corpus.ext_of(&im.file));
     // An extractor that read the modules itself (Rust `use`, C# `using`, Lua `require`).
     let named = |relation: Relation| {
         let mut out = Vec::new();
@@ -3830,10 +3863,10 @@ fn upstream_imports(
     // A bare Bash `source lib.sh` (`bash.py:786-798`) carries its spec; the script may have no
     // extension (a shebang).
     if !im.up.is_empty()
-        && (matches!(
+        && matches!(
             ext.as_str(),
             ".rs" | ".cs" | ".lua" | ".luau" | ".toc" | ".sh" | ".bash" | ""
-        ) || crate::detect::is_dotfile(&im.file))
+        )
     {
         return Some(named(relation));
     }
@@ -8026,9 +8059,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 } else {
                     // D-360 (#427): another language family's definition is no candidate. JS/TS
                     // keeps it, so that it is no unimported guess of one of its own.
-                    let fam = langfamily::of(&r.file);
+                    let corpus = self.py.corpus;
+                    let fam = corpus.family(&r.file);
                     let foreign =
-                        |id: &str| fam != "jsts" && langfamily::cross(&r.file, text(id_file, id));
+                        |id: &str| fam != "jsts" && corpus.cross(&r.file, text(id_file, id));
                     let lkey = k2(&r.file, &c.callee);
                     let mut here: Cow<'_, [Text]> =
                         Cow::Borrowed(ids2(self.local_c, &r.file, &c.callee));
@@ -8751,7 +8785,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                             .get(&k2(&r.file, &c.callee))
                             .is_some_and(|a| *a == tgt));
                 if !tgt.is_empty()
-                    && langfamily::cross(&r.file, text(id_file, &tgt))
+                    && self.py.corpus.cross(&r.file, text(id_file, &tgt))
                     && !component_alias
                 {
                     tgt.clear();
@@ -12197,7 +12231,7 @@ pub(crate) fn import_targets(
             out.push(t);
         }
     };
-    match lang_ext(from) {
+    match corpus.ext_of(from) {
         ".py" => {
             add(&mut out, resolve_py_module(from, &im.spec, corpus));
             let spec = im.spec.strip_suffix('.').unwrap_or(&im.spec);

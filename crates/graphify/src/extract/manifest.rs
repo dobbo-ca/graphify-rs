@@ -155,12 +155,18 @@ pub fn introspect_manifests(root: &Path, files: &[String]) -> Result {
                 // that was kept when a name had one.
                 Some(holders) => {
                     let at = format!(".Q\t{}\t", dep.replace('-', "_"));
-                    let toml = res.rs_mods.iter().find_map(|l| {
+                    let path_dir = res.rs_mods.iter().find_map(|l| {
                         let (dir, rel) = l.strip_prefix(&at)?.split_once('\t')?;
-                        (rel == m.rel).then(|| gostd::filepath::join(&[dir, "Cargo.toml"]))
+                        (rel == m.rel).then_some(dir)
                     });
-                    let named =
-                        toml.and_then(|t| holders.iter().find(|h| h.rel.eq_ignore_ascii_case(&t)));
+                    // Only the file name may differ in case: `a/Foo` is not `a/foo`.
+                    let named = path_dir.and_then(|dir| {
+                        holders.iter().find(|h| {
+                            let base = gostd::filepath::base(&h.rel);
+                            base.eq_ignore_ascii_case("Cargo.toml")
+                                && gostd::filepath::join(&[dir, &base]) == h.rel
+                        })
+                    });
                     named.unwrap_or(&holders[holders.len() - 1]).pkg_id.clone()
                 }
             };

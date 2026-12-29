@@ -542,6 +542,8 @@ pub struct Result {
     pub plain_c: bool,
     /// An R file, also one that only its shebang tells.
     pub r_lang: bool,
+    /// A shell script that only its shebang tells (#977).
+    pub sh_script: bool,
     /// The ids of the nodes upstream has no kind for (a Rust struct field, a Go package `var` or
     /// `const`, a C++ namespace or file-scope variable, a Ruby constant or `attr_*`): no C-family
     /// reference binds to them.
@@ -634,6 +636,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     error_line => "ErrorLine" omitempty,
     plain_c => "PlainC" omitempty,
     r_lang => "RLang" omitempty,
+    sh_script => "ShScript" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
     rs_mods => "RsMods" omitempty,
@@ -763,10 +766,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         return Some(super::mcpconfig::extract_mcp_config(rel, src));
     }
     let mut ext = gostd::strings::to_lower(lang_ext(rel));
-    if ext.is_empty()
+    let by_shebang = ext.is_empty()
         || crate::detect::is_dotfile(rel)
-            && !crate::detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str())
-    {
+            && !crate::detect::SUPPORTED_EXTENSIONS.contains(&ext.as_str());
+    if by_shebang {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use arborist_grammars::{javascript, tsx, typescript};
@@ -877,6 +880,7 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
     {
         out.error_line = line;
     }
+    out.sh_script = by_shebang && ext == ".sh";
     Some(out)
 }
 
