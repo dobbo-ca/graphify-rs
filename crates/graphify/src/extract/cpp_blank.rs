@@ -53,14 +53,28 @@ fn number_end(s: &[u8], i: usize) -> usize {
     j
 }
 
+/// The first place of `needle`, which is not empty, in `hay`. `windows(n).position` calls
+/// `memcmp` at every byte when the length is not a constant: this looks for the first byte alone.
+pub(crate) fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    loop {
+        i += hay[i..].iter().position(|&b| b == needle[0])?;
+        if hay[i..].starts_with(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+}
+
 /// `(?:u8|u|U|L)?R"delim(` at `i`: where the body starts and the delimiter.
 fn raw_open(s: &[u8], i: usize) -> Option<(usize, Range<usize>)> {
     let rest = &s[i..];
-    let skip = [&b"u8R\""[..], b"uR\"", b"UR\"", b"LR\"", b"R\""]
-        .iter()
-        .find(|p| rest.starts_with(p))?
-        .len();
-    let d0 = i + skip;
+    // a prefix ends at the first quote
+    let quote = rest.iter().take(4).position(|&c| c == b'"')?;
+    if !matches!(&rest[..quote], b"R" | b"u8R" | b"uR" | b"UR" | b"LR") {
+        return None;
+    }
+    let d0 = i + quote + 1;
     let d1 = d0
         + s[d0..]
             .iter()
@@ -663,4 +677,29 @@ pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<(Vec<u8>, Vec<usize>)>> {
             })
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_and_raw_open_give_the_first_match() {
+        for (hay, needle) in [
+            ("classclass", "class"),
+            ("clas class", "class"),
+            ("ccclass", "class"),
+            ("clas", "class"),
+            ("", "c"),
+        ] {
+            assert_eq!(find(hay.as_bytes(), needle.as_bytes()), hay.find(needle));
+        }
+        for open in ["R\"(", "u8R\"(", "uR\"(", "UR\"(", "LR\"("] {
+            let at = raw_open(open.as_bytes(), 0).map(|(body, _)| body);
+            assert_eq!(at, Some(open.len()), "{open}");
+        }
+        for no in ["\"(", "u8\"(", "xR\"(", "u8LR\"(", "R(\"", "R"] {
+            assert!(raw_open(no.as_bytes(), 0).is_none(), "{no}");
+        }
+    }
 }

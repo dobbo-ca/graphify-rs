@@ -732,11 +732,44 @@ pub(crate) fn two_pass(rel: &str, run: impl Fn() -> Option<Result>) -> Option<Re
             }
         })
         .collect();
-    if prefer.is_empty() {
+    // Each spelling that already holds its plain id is the preferred one: the claims of a second
+    // run would give the same ids. Go's late claims are not recorded, so a Go file runs again.
+    let settled = !go
+        && recorded
+            .iter()
+            .all(|(plain, raw, id)| id != plain || prefer.get(plain).is_none_or(|one| one == raw));
+    if prefer.is_empty() || settled {
         return first;
     }
     SCAN.with(|s| s.borrow_mut().prefer = prefer);
     let second = run();
     SCAN.with(|s| *s.borrow_mut() = Scan::default());
     second
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extract::builder::Builder;
+
+    /// The second run of [`two_pass`] is only for a plain id that went to another spelling than
+    /// the preferred one, and the preferred one has it either way.
+    #[test]
+    fn two_pass_runs_again_only_to_move_a_plain_id() {
+        for (first, second, runs) in [("run", "_run", 1), ("_run", "run", 2)] {
+            let count = Cell::new(0);
+            let ids = std::cell::RefCell::new(Vec::new());
+            two_pass("a.py", || {
+                count.set(count.get() + 1);
+                let b = Builder::new("a.py");
+                *ids.borrow_mut() = [first, second].map(|n| (n, b.id(&[n]))).to_vec();
+                Some(b.res)
+            });
+            assert_eq!(count.get(), runs, "{first} then {second}");
+            let plain = Builder::new("a.py").plain_id(&["run"]);
+            for (name, id) in ids.borrow().iter() {
+                assert_eq!(*id == plain, *name == "run", "{name} {id}");
+            }
+        }
+    }
 }

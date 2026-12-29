@@ -5,7 +5,7 @@
 use crate::fasthash::HashMap;
 use std::cell::RefCell;
 
-use arborist::Node;
+use arborist::{Language, Node};
 
 use super::builder::{line, node_text};
 use super::extract::TypeRef;
@@ -23,10 +23,15 @@ const TYPE: usize = 0;
 const METHOD: usize = 1;
 const CLOSURE: usize = 2;
 
+/// `classify` by symbol for one language: a tree has many nodes of few kinds.
+type Kinds = (&'static Language, Box<[u32; 1024]>);
+
 thread_local! {
     static NAMES: RefCell<Names> = RefCell::default();
     /// The context of a name by the line of a declaration that starts before the name's line.
     static LATER: RefCell<HashMap<(Loc, String), &'static str>> = RefCell::default();
+    /// Kept from file to file, one for each language seen on this thread.
+    static KINDS: RefCell<Vec<Kinds>> = RefCell::default();
 }
 
 /// What `note` asks of the name of a node kind, one bit for each question.
@@ -328,14 +333,17 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
     let mut stack: Vec<Open> = Vec::new();
     // The byte ranges that hold a function's return type.
     let mut returns: Vec<(u32, u32)> = Vec::new();
-    // `classify` by symbol: a tree has many nodes of few kinds.
-    let mut kinds = [0u32; 1024];
+    let lang = root.language();
+    let fields = ["return_type", "result", "returns", "type"].map(|f| lang.field_id_for_name(f));
+    let (_, mut kinds) = KINDS
+        .with_borrow_mut(|all| {
+            let at = all.iter().position(|(l, _)| std::ptr::eq(*l, lang));
+            at.map(|i| all.swap_remove(i))
+        })
+        .unwrap_or_else(|| (lang, Box::new([0; 1024])));
     // the node after an `=` is the value or the default of a declaration
     let mut after_equals = false;
     root.preorder(|n| {
-        while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
-            stack.pop();
-        }
         let kind = match kinds.get_mut(n.symbol() as usize) {
             Some(k) => {
                 if *k == 0 {
@@ -345,6 +353,15 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             }
             None => classify(n.kind()),
         };
+        let leaf = n.child_count() == 0;
+        // A leaf encloses nothing: it matters as an `=` or as a name.
+        if leaf && kind & (is::NAME | is::EQUALS) == 0 {
+            after_equals &= kind & is::VALUE != 0 || n.is_extra();
+            return true;
+        }
+        while stack.last().is_some_and(|o| n.start_byte() >= o.end) {
+            stack.pop();
+        }
         if kind & is::LATER != 0 {
             note_later(n, src);
         }
@@ -385,7 +402,10 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             || kind & is::PARAMETER_LIST != 0 && parent & is::TYPE_DECLARATION != 0
         {
             ctx = COMPONENTS;
-        } else if returns.contains(&(n.start_byte(), n.end_byte())) {
+        } else if returns
+            .iter()
+            .any(|r| r.0 == n.start_byte() && r.1 == n.end_byte())
+        {
             ctx = "return_type";
         } else if matches!(ctx, "" | "field") && kind & is::PARAMETER != 0 {
             ctx = "parameter_type";
@@ -406,8 +426,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         if !frozen && kind & is::FUNCTION != 0 {
             // starts only grow: a range that ends before this node matches no later one
             returns.retain(|r| r.1 >= n.start_byte());
-            for field in ["return_type", "result", "returns", "type"] {
-                if let Some(t) = n.child_by_field_name(field) {
+            for field in fields {
+                if let Some(t) = n.child_by_field_id(field) {
                     returns.push((t.start_byte(), t.end_byte()));
                 }
             }
@@ -429,7 +449,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             func = func.or_else(|| Some(line(n)));
         }
         // The next node starts at the end of a leaf or after it, so a leaf never encloses.
-        if n.child_count() > 0 {
+        if !leaf {
             stack.push(Open {
                 end: n.end_byte(),
                 ctx,
@@ -445,8 +465,8 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
             let ctx = if ctx == COMPONENTS { "field" } else { ctx };
             NAMES.with_borrow_mut(|m| {
                 // a name of a signature over many lines is also found on the function's line
-                let mut put = |at| {
-                    let seen = m.entry((at, name.clone())).or_default();
+                let mut put = |at, name| {
+                    let seen = m.entry((at, name)).or_default();
                     for (i, old) in seen.iter_mut().enumerate() {
                         if (i == source || closure && i == CLOSURE)
                             && old.is_none_or(|old| depth <= old.1)
@@ -456,13 +476,14 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
                     }
                 };
                 if let Some(at) = func.filter(|at| *at != line(n)) {
-                    put(at);
+                    put(at, name.clone());
                 }
-                put(line(n));
+                put(line(n), name);
             });
         }
         true
     });
+    KINDS.with_borrow_mut(|all| all.push((lang, kinds)));
 }
 
 /// The context of the name `name` on the line `loc` of the file in work, "" for none: for a
@@ -584,6 +605,18 @@ mod tests {
             ("(", 0),
         ] {
             assert_eq!(classify(kind), is::SEEN | bits, "{kind}");
+        }
+    }
+
+    /// `parse_root` does not run `note` on JSON: no kind of the grammar gives it anything.
+    #[test]
+    fn json_has_no_kind_to_note() {
+        let lang = arborist_grammars::json::language();
+        for symbol in 0..u16::MAX {
+            let Some(kind) = lang.symbol_name(symbol) else {
+                continue;
+            };
+            assert_eq!(classify(kind) & (is::NAME | is::LATER), 0, "{kind}");
         }
     }
 }

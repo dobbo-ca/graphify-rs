@@ -13,6 +13,7 @@ use gostd::regexp::Regexp;
 use gostd::strings::{to_lower, trim_space};
 
 use super::builder::{Builder, line, node_text, parse_root, take_syntax_error};
+use super::cpp_blank::find;
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
 use crate::langfamily::{self, lang_ext};
@@ -38,7 +39,7 @@ fn head(src: &[u8]) -> &[u8] {
 }
 
 fn has(hay: &[u8], needle: &[u8]) -> bool {
-    hay.windows(needle.len()).any(|w| w == needle)
+    find(hay, needle).is_some()
 }
 
 /// Upstream `_is_objc_header` and `_is_objc_source`: a `.h` that is not C or C++, a `.m` that is
