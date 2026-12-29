@@ -773,6 +773,10 @@ pub(crate) fn file_from_bytes_inner(rel: &str, src: &[u8]) -> Option<Result> {
         ext = crate::detect::shebang_ext(src).to_string();
     }
     use arborist_grammars::{javascript, tsx, typescript};
+    // #976: a Blade template is not PHP, and only its name tells.
+    if gostd::strings::to_lower(rel).ends_with(".blade.php") {
+        return Some(super::blade::extract_blade(rel, src));
+    }
     let mut out = super::idsalt::two_pass(rel, || match ext.as_str() {
         ".go" => super::golang::extract_go(rel, src),
         ".js" | ".jsx" | ".mjs" | ".cjs" => {

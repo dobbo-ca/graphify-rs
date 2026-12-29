@@ -6,6 +6,7 @@
 
 mod apex;
 mod bash;
+mod blade;
 pub(crate) mod builder;
 mod c;
 mod cargo;

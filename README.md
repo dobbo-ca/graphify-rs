@@ -16,6 +16,8 @@ This conflicts with `graphify-go`: both install a `graphify` binary. Or download
 
 `graphify build --exclude <pattern>` (repeatable, `.gitignore` syntax) leaves files out, and `--no-gitignore` does not read git's ignore files. Both are kept in `graphify-out/.graphify_build.json` for `update`, `watch` and the hooks: a new `--exclude` list replaces the old one, and deleting the file resets both. `.graphifyignore` always applies. `--out <dir>` writes `<dir>/graphify-out`; to update that graph, run the same `build` again or set `GRAPHIFY_OUT`.
 
+`build --semantic --backend bedrock --google-workspace` (or `GRAPHIFY_GOOGLE_WORKSPACE=1`) also reads Google Drive's `.gdoc`, `.gsheet` and `.gslides` shortcuts. It exports each one with the [`gws` CLI](https://github.com/googleworkspace/cli), which you install and sign in to (`gws auth login -s drive`); `GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT` sets the seconds per file (120).
+
 A line such as `language.inc=php` in the project's `.graphifyrc` reads `.inc` files as PHP. The value is a language or an extension (`.php`).
 
 ## Git hooks

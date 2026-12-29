@@ -3,6 +3,8 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use gostd::filepath::join;
 use gostd::json::Value;
@@ -343,6 +345,174 @@ pub(crate) fn add_doc_nodes(ext: &mut Extraction, docs: &[String]) {
             ..Node::default()
         });
     }
+}
+
+/// Google Drive's shortcut files. Each is a pointer in JSON, not the document.
+const GOOGLE_EXTS: [&str; 3] = [".gdoc", ".gsheet", ".gslides"];
+
+/// Upstream `google_workspace_enabled`, of `GRAPHIFY_GOOGLE_WORKSPACE`.
+pub(crate) fn google_env() -> bool {
+    let v = std::env::var("GRAPHIFY_GOOGLE_WORKSPACE").unwrap_or_default();
+    matches!(
+        gostd::strings::trim_space(&v).to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// The directory of the exported texts, removed on drop.
+pub(crate) struct Exports(PathBuf);
+
+impl Drop for Exports {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Upstream `convert_google_workspace_file` (D-541): under `--google-workspace` each shortcut in
+/// `docs` is exported with the `gws` CLI, and `raw` points its note at the text. The shortcuts
+/// leave `docs` when the export is off. A failed export leaves the node with no layer.
+pub(crate) fn export_google(
+    root: &str,
+    enabled: bool,
+    docs: &mut Vec<String>,
+    raw: &mut HashMap<String, PathBuf>,
+    stderr: Out<'_>,
+) -> Result<Option<Exports>, Error> {
+    let is_google = |d: &String| GOOGLE_EXTS.contains(&lower_ext(d).as_str());
+    if !docs.iter().any(is_google) {
+        return Ok(None);
+    }
+    if !enabled {
+        docs.retain(|d| !is_google(d));
+        w!(
+            stderr,
+            "  Google Workspace shortcuts skipped: pass --google-workspace or set GRAPHIFY_GOOGLE_WORKSPACE=1\n"
+        )?;
+        return Ok(None);
+    }
+    let dir = std::env::temp_dir().join(format!("graphify-gws-{}", std::process::id()));
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&dir)
+        .map_err(msg)?;
+    let exports = Exports(dir);
+    for (i, rel) in docs.iter().filter(|d| is_google(d)).enumerate() {
+        let shortcut = note_path(root, raw, rel);
+        let text = exports.0.join(format!("{i}.txt"));
+        let done = export_one(&shortcut, &lower_ext(rel), &exports.0, i)
+            .and_then(|body| std::fs::write(&text, body).map_err(|e| e.to_string()));
+        if let Err(why) = done {
+            w!(stderr, "  Google Workspace export of {rel} failed: {why}\n")?;
+        }
+        // Also on failure: the JSON of the shortcut is never sent as the document.
+        raw.insert(rel.clone(), text);
+    }
+    Ok(Some(exports))
+}
+
+/// The Drive file id a shortcut names (upstream `read_google_shortcut`).
+pub(crate) fn drive_file_id(data: &[u8]) -> Option<String> {
+    let v: Value = gostd::json::unmarshal(data).ok()?;
+    let Value::Object(m) = &v else {
+        return None;
+    };
+    let get = |k: &str| match m.get(k) {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        _ => None,
+    };
+    if let Some(id) = ["doc_id", "file_id", "fileId", "id"]
+        .into_iter()
+        .find_map(get)
+    {
+        return Some(id.to_string());
+    }
+    let url = get("url").unwrap_or_default();
+    let url = url.split('#').next().unwrap_or_default();
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let from_url = (query.split('&'))
+        .find_map(|p| p.strip_prefix("id="))
+        .or_else(|| {
+            ["document", "spreadsheets", "presentation", "file"]
+                .iter()
+                .find_map(|kind| path.split_once(&format!("/{kind}/d/")))
+                .and_then(|(_, rest)| rest.split('/').next())
+        })
+        .filter(|id| !id.is_empty());
+    from_url
+        .or_else(|| get("resource_id")?.split_once(':').map(|(_, id)| id))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// The text of the shortcut at `path`, exported into `dir`.
+fn export_one(path: &Path, ext: &str, dir: &Path, i: usize) -> Result<String, String> {
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_NOTE_BYTES as u64).read_to_end(&mut data))
+        .map_err(|e| e.to_string())?;
+    let id = drive_file_id(&data).ok_or("no Drive file ID in the shortcut")?;
+    let mime = match ext {
+        ".gdoc" => "text/markdown",
+        ".gslides" => "text/plain",
+        _ => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    };
+    let params = Value::Object(
+        [("fileId", id), ("mimeType", mime.to_string())]
+            .map(|(k, v)| (k.to_string(), Value::String(v)))
+            .into(),
+    );
+    let params = gostd::json::marshal(&params).map_err(|e| e.to_string())?;
+    let name = format!("{i}.export");
+    let out = dir.join(&name);
+    run_gws(&go_lossy(&params), &name, dir)?;
+    let meta = std::fs::metadata(&out).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_OFFICE_BYTES {
+        return Err("the export is over the size limit".into());
+    }
+    let body = std::fs::read(&out).map_err(|e| e.to_string())?;
+    if ext == ".gsheet" {
+        office_text(&body, true).ok_or_else(|| "the export is not a readable .xlsx".into())
+    } else {
+        Ok(go_lossy(&body))
+    }
+}
+
+/// `gws drive files export` with `dir` as the working directory, stopped after
+/// `GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT` seconds (120).
+fn run_gws(params: &str, name: &str, dir: &Path) -> Result<(), String> {
+    let secs = std::env::var("GRAPHIFY_GOOGLE_WORKSPACE_TIMEOUT")
+        .ok()
+        .and_then(|v| gostd::strings::trim_space(&v).parse().ok())
+        .unwrap_or(120);
+    let log = dir.join("gws.log");
+    let file = std::fs::File::create(&log).map_err(|e| e.to_string())?;
+    let mut child = Command::new("gws")
+        .args(["drive", "files", "export", "--params", params, "-o", name])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(file.try_clone().map_err(|e| e.to_string())?)
+        .stderr(file)
+        .spawn()
+        .map_err(|e| {
+            format!("gws is required ({e}). Install it from https://github.com/googleworkspace/cli and run `gws auth login -s drive`")
+        })?;
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("gws did not finish in {secs} s"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    if status.success() {
+        return Ok(());
+    }
+    let mut head = Vec::new();
+    let _ = std::fs::File::open(&log).and_then(|f| f.take(1200).read_to_end(&mut head));
+    Err(gostd::strings::trim_space(&go_lossy(&head)).to_string())
 }
 
 /// The on-disk path of `rel`; `raw` gives it for a non-UTF-8 name (D-008).

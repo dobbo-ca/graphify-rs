@@ -90,3 +90,43 @@ fn the_semantic_cache_is_not_written_through_a_link() {
     assert_eq!(common::read(&victim), "PRECIOUS=1");
     assert!(cache.symlink_metadata().expect("cache").is_file());
 }
+
+/// D-541: under `--google-workspace` the text `gws` exports is the note of the shortcut.
+#[test]
+fn a_google_shortcut_is_exported_with_gws() {
+    let t = TempDir::new();
+    t.write(
+        "plan.gdoc",
+        r#"{"url":"https://docs.google.com/document/d/abc123/edit"}"#,
+    );
+    // A fake `gws`: the text is its own arguments, so the request shows them.
+    let gws = t.write(
+        "bin/gws",
+        "#!/bin/sh\nfor a; do out=$a; done\necho \"EXPORTED $5\" > \"$out\"\n",
+    );
+    std::fs::set_permissions(&gws, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    let server = std::thread::spawn(move || serve_one(&listener));
+    let path = format!("{}:/bin:/usr/bin", t.join("bin").display());
+    let out = graphify(&[
+        "build",
+        ".",
+        "--semantic",
+        "--backend",
+        "bedrock",
+        "--google-workspace",
+    ])
+    .current_dir(t.path())
+    .env("PATH", path)
+    .env("AWS_BEARER_TOKEN_BEDROCK", "dummy")
+    .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", url)
+    .env("NO_PROXY", "127.0.0.1")
+    .output()
+    .expect("run graphify");
+    assert!(out.status.success(), "{out:?}");
+    let body = server.join().expect("server");
+    assert!(body.contains("EXPORTED"), "{body}");
+    assert!(body.contains("abc123"), "{body}");
+}

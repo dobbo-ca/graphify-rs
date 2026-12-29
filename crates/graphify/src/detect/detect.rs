@@ -303,6 +303,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     // D-484: Robot Framework suites and resource files.
     ".robot",
     ".resource",
+    // #975
 ];
 
 /// Go `skipDirs`.
@@ -1187,10 +1188,11 @@ pub(crate) fn parse_language(value: &str) -> Result<&'static str, String> {
 /// (D-485).
 const TEXT_DOC_EXTS: &[&str] = &[".txt", ".rst", ".html", ".j2", ".jinja", ".jinja2", ".tpl"];
 
-/// Upstream `IMAGE_EXTENSIONS`, `OFFICE_EXTENSIONS` and `PAPER_EXTENSIONS`: also read only under
-/// `--semantic` (D-486).
+/// Upstream `IMAGE_EXTENSIONS`, `OFFICE_EXTENSIONS`, `PAPER_EXTENSIONS` and
+/// `GOOGLE_WORKSPACE_EXTENSIONS`: also read only under `--semantic` (D-486, D-541).
 const MEDIA_DOC_EXTS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".docx", ".xlsx", ".pdf",
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".docx", ".xlsx", ".pdf", ".gdoc", ".gsheet",
+    ".gslides",
 ];
 
 /// Upstream `_ASSET_DIR_MARKERS`: a PDF in an Xcode asset catalog is a vector icon, not a paper.
