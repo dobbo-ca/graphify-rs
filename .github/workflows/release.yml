@@ -51,8 +51,14 @@ jobs:
             graphify-rs-*.tar.gz.sha256
           if-no-files-found: error
 
+  # No release if this commit is slower or larger than the last one (parity/regress.sh).
+  bench:
+    if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
+    uses: ./.github/workflows/bench.yml
+    with: { gate_only: true }
+
   release:
-    needs: build
+    needs: [build, bench]
     if: ${{ github.ref_type == 'tag' && inputs.dry_run != true }}
     runs-on: ubuntu-24.04
     permissions:

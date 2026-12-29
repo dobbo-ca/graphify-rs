@@ -5,6 +5,15 @@ on:
       base:
         description: Commit or tag the gate compares against (empty = the last release)
         default: ''
+  # release.yml runs the gate alone before it publishes.
+  workflow_call:
+    inputs:
+      gate_only:
+        type: boolean
+        default: false
+      base:
+        type: string
+        default: ''
 permissions:
   contents: read
 # A new run waits for the one before it; it does not cancel it.
@@ -53,6 +62,7 @@ jobs:
   # Report only, not a gate. The Go and Rust workloads run in one container, so the ratio compares the same
   # machine. The target is Rust within 1.10x of Go (spec section 7).
   bench:
+    if: ${{ !inputs.gate_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
