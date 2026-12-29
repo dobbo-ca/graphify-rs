@@ -3364,6 +3364,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     super::r::bind(results, &mut nodes, &mut edges);
     super::fortran::bind(results, &mut nodes, &mut edges);
     super::solidity::bind(results, &mut nodes, &mut edges);
+    super::blood::bind(results, &nodes, &mut edges);
     super::vbnet::resolve(results, &mut nodes, &mut edges);
     super::commonlisp::bind(results, &mut nodes, &mut edges);
     super::razor::rewire_injects(&mut nodes, &mut edges);

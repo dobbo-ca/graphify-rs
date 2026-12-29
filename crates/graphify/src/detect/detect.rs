@@ -304,6 +304,7 @@ pub static SUPPORTED_EXTENSIONS: &[&str] = &[
     ".robot",
     ".resource",
     // #975
+    ".blood",
 ];
 
 /// Go `skipDirs`.

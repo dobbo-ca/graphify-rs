@@ -5,12 +5,12 @@ version = 4
 [[package]]
 name = "arborist"
 version = "0.2.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=fce6a09d6ce029b2165f14965c0a28318f0cc41e#fce6a09d6ce029b2165f14965c0a28318f0cc41e"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=314aac1edef7f476aa92e49c29f8ef083cd30884#314aac1edef7f476aa92e49c29f8ef083cd30884"
 
 [[package]]
 name = "arborist-grammars"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=fce6a09d6ce029b2165f14965c0a28318f0cc41e#fce6a09d6ce029b2165f14965c0a28318f0cc41e"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=314aac1edef7f476aa92e49c29f8ef083cd30884#314aac1edef7f476aa92e49c29f8ef083cd30884"
 dependencies = [
  "arborist",
 ]

@@ -7,6 +7,7 @@
 mod apex;
 mod bash;
 mod blade;
+mod blood;
 pub(crate) mod builder;
 mod c;
 mod cargo;

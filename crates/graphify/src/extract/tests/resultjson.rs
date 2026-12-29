@@ -245,6 +245,7 @@ fn full() -> Result {
         ex_refs: vec!["m\ta_ex_m\tM".to_string()],
         sol_refs: vec!["t\ta\tb\tC".to_string()],
         blade_refs: vec!["includes\ta".to_string()],
+        blood_refs: vec!["a\t1\tnew\tT\tnew".to_string()],
         path_refs: vec!["a.sh".to_string()],
         json_refs: vec!["b\tsrc".into()],
         razor_injects: vec!["1 Svc App.Data".to_string()],

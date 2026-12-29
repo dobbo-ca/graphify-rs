@@ -97,6 +97,8 @@ fn by_ext(e: &str) -> &'static str {
         ".liquid" => "liquid",
         ".r" => "r",
         ".sol" => "solidity",
+        // D-540: upstream has no family for Blood
+        ".blood" => "blood",
         ".erl" | ".hrl" | ".escript" => "erlang",
         ".ex" | ".exs" => "elixir",
         // D-1061: upstream has no family for Common Lisp
