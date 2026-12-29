@@ -2317,7 +2317,9 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 let file = text(&id_file, &tgt);
                 if file != t.file {
                     let of = scala_packages.get_or_init(|| scala_packages_of(results));
-                    if of.get(file) != of.get(t.file.as_str()) {
+                    // Two files with no `package` clause are no evidence.
+                    let own = of.get(t.file.as_str());
+                    if own.is_none() || of.get(file) != own {
                         tgt.clear();
                     }
                 }

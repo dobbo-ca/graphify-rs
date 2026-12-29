@@ -1579,6 +1579,12 @@ fn test_scala_nested_type_takes_no_namesake() {
             .any(|e| e.starts_with("In ") && e.ends_with("x/Shape.scala"));
         assert!(!bound, "{src}: {got:?}");
     }
+    // Nor where neither file declares a package.
+    let got = scala_type_edges(&[
+        ("x/Shape.scala", "trait Shape\n"),
+        ("x/A.scala", "object Ops { class In extends Shape }\n"),
+    ]);
+    assert!(got.contains("In inherits Shape@"), "{got:?}");
     let src = "package x\nobject Ops { class In extends Shape }\n";
     let got = scala_type_edges(&[namesake, ("x/A.scala", src)]);
     assert!(got.contains("In inherits Shape@x/Shape.scala"), "{got:?}");
