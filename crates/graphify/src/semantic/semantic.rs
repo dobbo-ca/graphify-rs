@@ -4,7 +4,9 @@ use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::sync::mpsc;
 
 use gostd::json::Value;
 
@@ -80,8 +82,9 @@ pub struct Fragments {
     pub hyperedges: Vec<Value>,
 }
 
-/// Go `Backend` interface: an LLM concept-extraction provider.
-pub trait Backend {
+/// Go `Backend` interface: an LLM concept-extraction provider. `Sync`: [`enrich_each`] sends
+/// several notes at once.
+pub trait Backend: Sync {
     /// Go `Name`: identifies the backend (e.g. "bedrock"), for diagnostics.
     fn name(&self) -> &str;
     /// What the backend asks besides the note. It is part of the cache key (upstream
@@ -131,59 +134,43 @@ pub fn enrich(
     notes: &[Note],
     prev: Cache,
 ) -> Result<(Extraction, Cache), Error> {
-    enrich_each(cfg, base, &names(notes), notes, prev)
+    enrich_each(cfg, base, &names(notes), notes, prev, 1, &mut |_| {})
 }
 
 /// [`enrich`] over notes that are read one at a time; `names` is the id and file of them all.
-pub(crate) fn enrich_each(
+/// Up to `workers` requests are in flight, so no more than that many notes and one are held.
+/// After each paid answer `checkpoint` gets `prev` with every answer so far, so that a stopped
+/// run does not pay again. The result is merged in note order.
+pub(crate) fn enrich_each<N: Borrow<Note> + Send>(
     cfg: &Config,
     base: Extraction,
     names: &[(String, String)],
-    notes: impl IntoIterator<Item = impl Borrow<Note>>,
+    notes: impl IntoIterator<Item = N>,
     prev: Cache,
+    workers: usize,
+    checkpoint: &mut dyn FnMut(&Cache),
 ) -> Result<(Extraction, Cache), Error> {
     let Some(backend) = cfg.backend else {
         return Err(Error::NoBackend);
     };
 
-    let mut new_cache = Cache::new();
-    let mut entries = Vec::new();
     let prompt = backend.prompt();
     let lookup = Lookup::new(
         &prev,
         names.iter().map(|(id, file)| (id.as_str(), file.as_str())),
     );
+    // By note number: the answers come in any order.
+    let mut done: BTreeMap<usize, (String, Entry)> = BTreeMap::new();
+    let mut saved: Option<Cache> = None;
 
-    for note in notes {
-        let note = note.borrow();
-        if is_sensitive(&note.file) {
-            continue;
-        }
-        if note.content.len() > MAX_NOTE_BYTES {
-            continue;
-        }
-
-        let Some(body) = body(note) else {
-            // D-465: the last extraction of a note that cannot be read stands.
-            if let Some(Ok(e)) = lookup.get(note).map(|e| valid(checked(note, &e))) {
-                new_cache.insert(note.id.clone(), e.clone());
-                entries.push(e);
-            }
-            continue;
-        };
-        let hash = note_hash(&prompt, &body);
-
-        let text_hash = hash_bytes(&body);
-        let last = lookup.get(note);
-        let last = last.as_deref();
-        let mut refused = false;
-        let answer = match last {
-            Some(e) if e.hash == hash => valid(Entry {
-                text_hash: text_hash.clone(),
-                ..checked(note, e)
-            }),
-            _ => backend
-                .extract(note)
+    std::thread::scope(|scope| {
+        let (tx, rx) = mpsc::channel::<(Job, N, std::thread::Result<Result<Fragments, Error>>)>();
+        let mut settle = |done: &mut BTreeMap<usize, (String, Entry)>| {
+            let (job, note, reply) = rx.recv().expect("a sender is held");
+            let note = note.borrow();
+            let reply: Result<Fragments, Error> = reply.unwrap_or_else(|p| resume_unwind(p));
+            let mut refused = false;
+            let answer = reply
                 .map_err(|e| {
                     refused = matches!(e, Error::Refused(_));
                     e.to_string()
@@ -191,43 +178,139 @@ pub(crate) fn enrich_each(
                 .and_then(|f| {
                     let (nodes, edges) = sanitize(note, f.nodes, f.edges);
                     valid(Entry {
-                        hash: hash.clone(),
+                        hash: job.hash.clone(),
                         file: note.file.clone(),
-                        text_hash: text_hash.clone(),
+                        text_hash: job.text_hash.clone(),
                         nodes,
                         edges,
                         hyperedges: sanitize_hyperedges(note, f.hyperedges),
                     })
-                }),
-        };
-        let entry = match answer {
-            Ok(entry) => entry,
-            Err(why) => {
-                skip(note, &why);
-                // D-465: the last extraction stands, under its old hash, so that the note is
-                // tried again. A refused file is not (D-486): what there is, if anything, is
-                // cached under the new hash.
-                let old = last.and_then(|e| valid(checked(note, e)).ok());
-                if refused {
-                    Entry {
-                        hash,
-                        file: note.file.clone(),
-                        text_hash,
-                        ..old.unwrap_or_default()
+                });
+            let (entry, paid) = match answer {
+                Ok(entry) => (entry, true),
+                Err(why) => {
+                    skip(note, &why);
+                    // D-465: the last extraction stands, under its old hash, so that the note is
+                    // tried again. A refused file is not (D-486): what there is, if anything, is
+                    // cached under the new hash.
+                    let old = job.last.and_then(|e| valid(checked(note, &e)).ok());
+                    if refused {
+                        let entry = Entry {
+                            hash: job.hash,
+                            file: note.file.clone(),
+                            text_hash: job.text_hash,
+                            ..old.unwrap_or_default()
+                        };
+                        (entry, true)
+                    } else {
+                        let Some(e) = old else {
+                            return;
+                        };
+                        (e, false)
                     }
-                } else {
-                    let Some(e) = old else {
-                        continue;
-                    };
-                    e
                 }
+            };
+            if paid {
+                let cache = saved.get_or_insert_with(|| {
+                    // The entries of this run that cost nothing, such as a renamed note's.
+                    let mut cache = prev.clone();
+                    for (id, e) in done.values() {
+                        put(&mut cache, id, e.clone());
+                    }
+                    cache
+                });
+                put(cache, &note.id, entry.clone());
+                // ponytail: the whole file after each answer; batch it if a large corpus shows it.
+                checkpoint(cache);
             }
+            done.insert(job.at, (note.id.clone(), entry));
         };
-        new_cache.insert(note.id.clone(), entry.clone());
+
+        let mut running = 0;
+        for (at, item) in notes.into_iter().enumerate() {
+            let note = item.borrow();
+            if is_sensitive(&note.file) || note.content.len() > MAX_NOTE_BYTES {
+                continue;
+            }
+            let Some(body) = body(note) else {
+                // D-465: the last extraction of a note that cannot be read stands.
+                if let Some(Ok(e)) = lookup.get(note).map(|e| valid(checked(note, &e))) {
+                    done.insert(at, (note.id.clone(), e));
+                }
+                continue;
+            };
+            let hash = note_hash(&prompt, &body);
+            let text_hash = hash_bytes(&body);
+            drop(body);
+            let last = lookup.get(note);
+            if let Some(e) = last.as_deref().filter(|e| e.hash == hash) {
+                match valid(Entry {
+                    text_hash,
+                    ..checked(note, e)
+                }) {
+                    Ok(e) => {
+                        done.insert(at, (note.id.clone(), e));
+                    }
+                    Err(why) => skip(note, &why),
+                }
+                continue;
+            }
+            if running >= workers.max(1) {
+                settle(&mut done);
+                running -= 1;
+            }
+            let job = Job {
+                at,
+                hash,
+                text_hash,
+                last,
+            };
+            let tx = tx.clone();
+            scope.spawn(move || {
+                // A panic is sent too: with no reply the run has no end.
+                let reply = catch_unwind(AssertUnwindSafe(|| backend.extract(item.borrow())));
+                // The receiver is gone only when the run is over.
+                let _ = tx.send((job, item, reply));
+            });
+            running += 1;
+        }
+        for _ in 0..running {
+            settle(&mut done);
+        }
+    });
+
+    let mut new_cache = Cache::new();
+    let mut entries = Vec::new();
+    for (id, entry) in done.into_values() {
+        new_cache.insert(id, entry.clone());
         entries.push(entry);
     }
-
     Ok((merge(base, entries), new_cache))
+}
+
+/// What a request of [`enrich_each`] keeps for its answer.
+struct Job<'a> {
+    /// The number of the note.
+    at: usize,
+    hash: String,
+    text_hash: String,
+    last: Option<Cow<'a, Entry>>,
+}
+
+/// Adds `entry` to a checkpoint. The entry of another file under `id` can be of a note that is
+/// still to come (#826), so it stays under another key.
+fn put(cache: &mut Cache, id: &str, entry: Entry) {
+    let file = entry.file.clone();
+    if let Some(old) = cache.insert(id.to_string(), entry)
+        && !old.file.is_empty()
+        && old.file != file
+    {
+        let mut key = format!("{id}\0");
+        while cache.contains_key(&key) {
+            key.push('\0');
+        }
+        cache.insert(key, old);
+    }
 }
 
 fn note_hash(prompt: &str, body: &[u8]) -> String {

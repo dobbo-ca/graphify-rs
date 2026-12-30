@@ -2,11 +2,14 @@
 //! for graphify-go v0.12.0.
 
 use std::collections::BTreeSet;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use super::{FakeBackend, base_extraction, edge, node, notes};
 use crate::model::{Confidence, Edge, File, Loc, Relation, file_of, line, rel};
 use crate::semantic::{
-    Backend, Cache, Config, Error, Fragments, MAX_NOTE_BYTES, Media, Note, complete, enrich, replay,
+    Backend, Cache, Config, Error, Fragments, MAX_NOTE_BYTES, Media, Note, complete, enrich,
+    enrich_each, replay,
 };
 use crate::testutil::TempDir;
 
@@ -217,7 +220,7 @@ fn test_enrich_skips_sensitive_and_oversized_notes() {
     ];
     let cfg = Config { backend: Some(&be) };
     enrich(&cfg, base, &ns, Cache::new()).expect("Enrich");
-    let calls = be.calls.borrow();
+    let calls = be.calls.lock().unwrap();
     assert!(
         calls.len() == 1 && calls[0] == "ok",
         "sensitive/oversized notes were sent to the backend: calls={calls:?}"
@@ -355,7 +358,7 @@ fn test_enrich_continues_after_note_failure() {
         cache.keys().map(String::as_str).collect::<Vec<_>>(),
         ["f0", "f2", "f3"]
     );
-    assert_eq!(*be.calls.borrow(), ["f0", "f1", "f2", "f3"]);
+    assert_eq!(*be.calls.lock().unwrap(), ["f0", "f1", "f2", "f3"]);
 }
 
 // Upstream #5099 (a slice that fails must not leave its parent cached as complete): Go extracts a
@@ -392,7 +395,7 @@ fn test_enrich_failed_note_is_retried_not_cached() {
         cache,
     )
     .expect("Enrich");
-    assert_eq!(*ok.calls.borrow(), ["f1"]);
+    assert_eq!(*ok.calls.lock().unwrap(), ["f1"]);
 }
 
 /// D-465: a failed extraction must not delete the last good one.
@@ -536,7 +539,11 @@ fn test_salted_page_takes_the_cache_entry_of_its_plain_id() {
     let salted = [note("x_0123456789ab", "x.md")];
     let (kept, used) = replay(base.clone(), &salted, &cache);
     let (again, new_cache) = enrich(&cfg, base.clone(), &salted, cache.clone()).expect("Enrich");
-    assert_eq!(be.calls.borrow().len(), 1, "the salted page was read again");
+    assert_eq!(
+        be.calls.lock().unwrap().len(),
+        1,
+        "the salted page was read again"
+    );
     for out in [&kept, &again] {
         assert!(
             out.edges
@@ -680,13 +687,13 @@ fn test_renamed_media_is_known_by_its_bytes() {
 // D-486: a media file the backend refuses is cached as empty, so it is not sent on every build.
 #[test]
 fn test_enrich_refused_media_is_not_sent_again() {
-    struct Refuse(std::cell::Cell<usize>);
+    struct Refuse(AtomicUsize);
     impl Backend for Refuse {
         fn name(&self) -> &str {
             "refuse"
         }
         fn extract(&self, _: &Note) -> Result<Fragments, Error> {
-            self.0.set(self.0.get() + 1);
+            self.0.fetch_add(1, SeqCst);
             Err(Error::Refused("400".to_string()))
         }
     }
@@ -702,11 +709,11 @@ fn test_enrich_refused_media_is_not_sent_again() {
         }),
         ..Note::default()
     }];
-    let be = Refuse(std::cell::Cell::new(0));
+    let be = Refuse(AtomicUsize::new(0));
     let cfg = Config { backend: Some(&be) };
     let (_, cache) = enrich(&cfg, base_extraction(), &ns, Cache::new()).expect("Enrich");
     let (_, mut cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
-    assert_eq!(be.0.get(), 1);
+    assert_eq!(be.0.load(SeqCst), 1);
 
     // New bytes, refused again: once more, then not until they change.
     std::fs::write(
@@ -723,7 +730,7 @@ fn test_enrich_refused_media_is_not_sent_again() {
         let out;
         (out, cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
         assert!(out.nodes.iter().any(|n| n.id == "concept_old"));
-        assert_eq!(be.0.get(), 2);
+        assert_eq!(be.0.load(SeqCst), 2);
     }
     // And with no earlier extraction.
     cache.get_mut("t").expect("entry").nodes.clear();
@@ -734,6 +741,116 @@ fn test_enrich_refused_media_is_not_sent_again() {
     .expect("write");
     for _ in 0..2 {
         (_, cache) = enrich(&cfg, base_extraction(), &ns, cache).expect("Enrich");
-        assert_eq!(be.0.get(), 3);
+        assert_eq!(be.0.load(SeqCst), 3);
     }
+}
+
+/// Answers with one concept per note, the later the note the sooner; panics on `stop_at`.
+#[derive(Default)]
+struct Slow {
+    stop_at: &'static str,
+    calls: AtomicUsize,
+    running: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Backend for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn extract(&self, n: &Note) -> Result<Fragments, Error> {
+        assert_ne!(n.id, self.stop_at, "stopped");
+        self.calls.fetch_add(1, SeqCst);
+        self.peak
+            .fetch_max(self.running.fetch_add(1, SeqCst) + 1, SeqCst);
+        let at: u64 = n.id[1..].parse().expect("number");
+        std::thread::sleep(std::time::Duration::from_millis(10 * (8 - at)));
+        self.running.fetch_sub(1, SeqCst);
+        Ok(Fragments {
+            nodes: vec![node(&format!("concept_{}", n.id), &n.id, "concept")],
+            edges: vec![edge(
+                &n.id,
+                &format!("concept_{}", n.id),
+                rel("cites"),
+                Confidence::INFERRED,
+            )],
+            ..Fragments::default()
+        })
+    }
+}
+
+fn run(
+    be: &Slow,
+    prev: Cache,
+    workers: usize,
+    saved: &mut Cache,
+) -> Result<(crate::model::Extraction, Cache), Error> {
+    let notes: Vec<Note> = (0..8)
+        .map(|i| Note {
+            id: format!("n{i}"),
+            file: format!("n{i}.md"),
+            content: format!("text {i}"),
+            media: None,
+        })
+        .collect();
+    let names: Vec<(String, String)> = notes
+        .iter()
+        .map(|n| (n.id.clone(), n.file.clone()))
+        .collect();
+    let cfg = Config { backend: Some(be) };
+    enrich_each(
+        &cfg,
+        base_extraction(),
+        &names,
+        &notes,
+        prev,
+        workers,
+        &mut |c| saved.clone_from(c),
+    )
+}
+
+#[test]
+fn test_enrich_concurrent_merges_in_note_order() {
+    let (serial, parallel) = (Slow::default(), Slow::default());
+    let one = run(&serial, Cache::new(), 1, &mut Cache::new()).expect("serial");
+    let four = run(&parallel, Cache::new(), 4, &mut Cache::new()).expect("parallel");
+    assert_eq!(four.0.nodes, one.0.nodes);
+    assert_eq!(four.0.edges, one.0.edges);
+    assert_eq!(four.1, one.1);
+    assert_eq!(serial.peak.load(SeqCst), 1);
+    assert!((2..=4).contains(&parallel.peak.load(SeqCst)));
+}
+
+#[test]
+fn test_enrich_stopped_run_keeps_the_paid_answers() {
+    let stop = Slow {
+        stop_at: "n5",
+        ..Slow::default()
+    };
+    // An entry of an earlier run, of a note that this run does not reach.
+    let old = crate::semantic::Entry {
+        hash: "old".to_string(),
+        file: "n7.md".to_string(),
+        ..Default::default()
+    };
+    // Another file's entry under an id of this run: it can be of a note still to come.
+    let moved = crate::semantic::Entry {
+        file: "later.md".to_string(),
+        ..old.clone()
+    };
+    let prev: Cache = [
+        ("n7".to_string(), old.clone()),
+        ("n0".to_string(), moved.clone()),
+    ]
+    .into();
+    let mut saved = Cache::new();
+    let stopped = catch_unwind(AssertUnwindSafe(|| run(&stop, prev, 1, &mut saved)));
+    assert!(stopped.is_err());
+    assert_eq!(saved.len(), 7, "five answers and both earlier entries");
+    assert_eq!(saved["n7"], old);
+    assert_eq!(saved["n0\0"], moved);
+
+    let next = Slow::default();
+    run(&next, saved, 4, &mut Cache::new()).expect("second run");
+    assert_eq!(next.calls.load(SeqCst), 3, "only the rest is asked for");
 }

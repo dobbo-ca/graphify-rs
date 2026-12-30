@@ -1,7 +1,7 @@
 //! Shared helpers (Go: the test files of package semantic share one namespace).
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 
 use crate::model::{Confidence, Edge, Extraction, Node, Relation};
 use crate::semantic::{Backend, Error, Fragments, Note};
@@ -9,21 +9,23 @@ use crate::semantic::{Backend, Error, Fragments, Note};
 mod bedrock;
 mod semantic;
 
-type ResultFn = Box<dyn Fn(&Note) -> (Vec<Node>, Vec<Edge>)>;
+type ResultFn = Box<dyn Fn(&Note) -> (Vec<Node>, Vec<Edge>) + Send + Sync>;
 
 /// Go `fakeBackend`: records the notes it is asked to extract from and returns a canned set of
 /// nodes/edges per note, so the enrichment plumbing can be tested without a network call.
 #[derive(Default)]
 struct FakeBackend {
     /// Note IDs passed to `extract`, in order (Go `calls`; Go's `callCnt` is its length).
-    calls: RefCell<Vec<String>>,
+    calls: Mutex<Vec<String>>,
     result: Option<ResultFn>,
     fail_on: BTreeSet<String>,
     prompt: &'static str,
 }
 
 impl FakeBackend {
-    fn with(result: impl Fn(&Note) -> (Vec<Node>, Vec<Edge>) + 'static) -> FakeBackend {
+    fn with(
+        result: impl Fn(&Note) -> (Vec<Node>, Vec<Edge>) + Send + Sync + 'static,
+    ) -> FakeBackend {
         FakeBackend {
             result: Some(Box::new(result)),
             ..FakeBackend::default()
@@ -31,7 +33,7 @@ impl FakeBackend {
     }
 
     fn call_cnt(&self) -> usize {
-        self.calls.borrow().len()
+        self.calls.lock().unwrap().len()
     }
 }
 
@@ -45,7 +47,7 @@ impl Backend for FakeBackend {
     }
 
     fn extract(&self, n: &Note) -> Result<Fragments, Error> {
-        self.calls.borrow_mut().push(n.id.clone());
+        self.calls.lock().unwrap().push(n.id.clone());
         if self.fail_on.contains(&n.id) {
             return Err(Error::Msg("boom".to_string()));
         }

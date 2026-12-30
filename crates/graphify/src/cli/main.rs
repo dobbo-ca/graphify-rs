@@ -1454,6 +1454,8 @@ pub(crate) struct BuildOpts {
     pub no_manifests: bool,
     pub semantic: bool,
     pub backend: String,
+    /// `--max-concurrency`, for `--semantic`.
+    pub max_concurrency: Option<usize>,
     /// `--google-workspace`: the `.gdoc`, `.gsheet` and `.gslides` shortcuts are exported.
     pub google_workspace: bool,
     pub force: bool,
@@ -1528,6 +1530,7 @@ impl BuildOpts {
             keep: false,
             no_dedup: self.no_dedup,
             out: self.out.clone(),
+            max_concurrency: self.max_concurrency,
         }
     }
 }
@@ -1570,6 +1573,21 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
             "--no-dedup" => opts.no_dedup = true,
             "--semantic" => opts.semantic = true,
             "--google-workspace" => opts.google_workspace = true,
+            _ if a == "--max-concurrency" || a.starts_with("--max-concurrency=") => {
+                let v = match a.split_once('=') {
+                    Some((_, v)) => Some(v),
+                    None => {
+                        i += 1;
+                        args.get(i).map(String::as_str)
+                    }
+                };
+                // Upstream `max(1, n)`.
+                let Some(n) = v.and_then(|v| v.parse::<i64>().ok()) else {
+                    let e = "--max-concurrency requires an integer (e.g. --max-concurrency 4)";
+                    return (opts, Some(Error::Msg(e.to_string())));
+                };
+                opts.max_concurrency = Some(n.max(1) as usize);
+            }
             "--backend" => {
                 let Some(v) = args.get(i + 1) else {
                     let e = "--backend requires a value (e.g. --backend bedrock)";
@@ -1842,6 +1860,8 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
             | "--semantic" => {}
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
+            "--max-concurrency" if cmd != "update" => i += 1,
+            _ if cmd != "update" && a.starts_with("--max-concurrency=") => {}
             _ if a.starts_with('-') => {
                 // D-664: the scope flags are for `build`, as upstream.
                 let hint = match a.split('=').next().unwrap_or_default() {
