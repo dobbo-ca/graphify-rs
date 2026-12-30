@@ -934,6 +934,14 @@ fn partial_notes(v: &View<'_>, files: &BTreeSet<&str>, stderr: Out<'_>) -> Resul
     Ok(())
 }
 
+/// The constructors that the class `id` writes.
+fn constructors<'a>(v: &View<'a>, id: &str) -> Vec<&'a str> {
+    (v.g.links.iter())
+        .filter(|l| l.source == id && l.is_constructor())
+        .map(|l| l.target.as_str())
+        .collect()
+}
+
 /// `(file, line, other end's label, other end's id)` of every call edge into (`incoming`) or out
 /// of `id`, sorted and unique.
 fn call_rows(v: &View<'_>, id: &str, incoming: bool) -> Vec<(String, Option<u32>, String, String)> {
@@ -946,10 +954,19 @@ fn call_rows_if(
     incoming: bool,
     tests: bool,
 ) -> Vec<(String, Option<u32>, String, String)> {
+    // D-1270: a construction of a class is a call of its constructor.
+    let ctors = if incoming {
+        constructors(v, id)
+    } else {
+        Vec::new()
+    };
     let mut rows: Vec<_> =
         v.g.links
             .iter()
-            .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
+            .filter(|l| {
+                let end = if incoming { &l.target } else { &l.source };
+                is_call(l) && (end == id || ctors.contains(&end.as_str()))
+            })
             .filter(|l| tests || !is_test_path(&l.source_file))
             .flat_map(|l| {
                 let other = if incoming { &l.source } else { &l.target };
@@ -1084,7 +1101,13 @@ fn chain(
     if goals.is_empty() {
         return not_found(v, stderr, to);
     }
-    let goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
+    // D-1270: a chain to a class ends at its constructor.
+    let mut goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
+    let ctors: Vec<&str> = (v.g.links.iter())
+        .filter(|l| l.is_constructor() && goal.contains(l.source.as_str()))
+        .map(|l| l.target.as_str())
+        .collect();
+    goal.extend(ctors);
     let mut start: Vec<&str> = starts.iter().map(|n| n.id.as_str()).collect();
     start.sort();
     let mut adj: HashMap<&str, Vec<&Link>> = HashMap::new();
@@ -1934,27 +1957,31 @@ fn rg_misses(
     // A line the graph resolved to a call edge into some node of this name belongs to that
     // callee already (a same-named method elsewhere); a line whose edges go to other names
     // may still hold a call to this one. A node of this name defines on its own line.
-    let known: HashSet<(&str, u32)> =
-        v.g.links
-            .iter()
-            .filter(|l| is_call(l))
-            .filter(|l| {
-                v.by_id
-                    .get(l.target.as_str())
-                    .is_some_and(|t| simple(symbol(&t.label)) == name)
-            })
-            .flat_map(|l| {
-                (l.locations()).filter_map(move |at| Some((l.source_file.as_str(), line_of(at)?)))
-            })
-            .chain(
-                v.g.nodes
-                    .iter()
-                    // `size = size()` in a class body still calls `size` (D-265)
-                    .filter(|n| !n.is_value() && simple(symbol(&n.label)) == name)
-                    .flat_map(sites)
-                    .filter_map(|(f, l)| l.map(|l| (f, l))),
-            )
-            .collect();
+    // D-1270: a call of a constructor is a call of the name of its class too.
+    let class_of = v.g.constructor_classes();
+    let named = |id: &str| {
+        v.by_id
+            .get(id)
+            .is_some_and(|t| simple(symbol(&t.label)) == name)
+    };
+    let known: HashSet<(&str, u32)> = v
+        .g
+        .links
+        .iter()
+        .filter(|l| is_call(l))
+        .filter(|l| named(&l.target) || class_of.get(l.target.as_str()).is_some_and(|c| named(c)))
+        .flat_map(|l| {
+            (l.locations()).filter_map(move |at| Some((l.source_file.as_str(), line_of(at)?)))
+        })
+        .chain(
+            v.g.nodes
+                .iter()
+                // `size = size()` in a class body still calls `size` (D-265)
+                .filter(|n| !n.is_value() && simple(symbol(&n.label)) == name)
+                .flat_map(sites)
+                .filter_map(|(f, l)| l.map(|l| (f, l))),
+        )
+        .collect();
     // A bare `len(x)` in Go is the builtin, never the method `T.len()` (#563).
     let builtin = ext == "go" && symbol(&target.label).contains('.') && GO_BUILTINS.contains(&name);
     let selected = format!(".{name}(");

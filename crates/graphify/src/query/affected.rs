@@ -72,11 +72,14 @@ pub fn affected_seeds(
     // Reverse dependency adjacency: for "A depends on B" (A->B), record B->A so a changed B
     // reaches its dependent A.
     let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
+    // D-1270: who depends on a constructor depends on its class too.
+    let class_of = g.constructor_classes();
     for l in &g.links {
         if l.matches(|r| rel_set.contains(r)) {
-            rev.entry(l.target.as_str())
-                .or_default()
-                .push(l.source.as_str());
+            let class = class_of.get(l.target.as_str()).copied();
+            for target in std::iter::once(l.target.as_str()).chain(class) {
+                rev.entry(target).or_default().push(l.source.as_str());
+            }
         }
     }
 

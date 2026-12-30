@@ -299,6 +299,11 @@ impl Link {
             .chain(self.also_seen.iter().map(|s| s.source_location.as_str()))
     }
 
+    /// The `method` edge from a class to the constructor it writes (D-1270).
+    pub(crate) fn is_constructor(&self) -> bool {
+        self.relation == "method" && self.context.as_str() == "constructor"
+    }
+
     pub(crate) fn is_call(&self) -> bool {
         is_call(&self.relation, &self.context)
     }
@@ -857,6 +862,17 @@ pub fn query_where(
     Ok(out)
 }
 
+impl Graph {
+    /// D-1270: constructor id -> the class that writes it. A query on the class counts the calls
+    /// of its constructor.
+    pub(crate) fn constructor_classes(&self) -> HashMap<&str, &str> {
+        (self.links.iter())
+            .filter(|l| l.is_constructor())
+            .map(|l| (l.target.as_str(), l.source.as_str()))
+            .collect()
+    }
+}
+
 /// Go `Neighbor`: an adjacent node in one direction; `degree` is the neighbour's own undirected
 /// degree and `file` its source file.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -923,11 +939,14 @@ pub fn explain(g: &Graph, id: &str) -> Result<Explanation, Error> {
     };
     let ruby = g.ruby_members();
     let is_value = |id: &str| ruby.contains(id) || g.node(id).is_some_and(Node::is_value);
+    let class_of = g.constructor_classes();
+    let constructs =
+        |l: &Link| l.is_call() && class_of.get(l.target.as_str()) == Some(&n.id.as_str());
     let mut nbrs = Vec::new();
     for l in &g.links {
         let (other, dir) = if n.id == l.source {
             (&l.target, "->")
-        } else if n.id == l.target {
+        } else if n.id == l.target || constructs(l) {
             (&l.source, "<-")
         } else {
             continue;
