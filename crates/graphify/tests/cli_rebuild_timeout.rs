@@ -96,3 +96,15 @@ fn a_wait_for_another_writer_is_not_counted() {
     release.join().unwrap();
     assert_eq!(r.code, Some(0), "{}", r.stderr);
 }
+
+/// D-1250: an `update` removes the temp file that a killed write left.
+#[test]
+fn an_update_removes_a_left_temp_file() {
+    let d = TempDir::new();
+    d.write("a.go", "package a\nfunc A() {}\n");
+    assert_eq!(run_in(d.path(), &["build", "."], &[]).code, Some(0));
+    d.write("graphify-out/.gfy-4242", "left");
+    let r = run_in(d.path(), &["update", "."], &[]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(!d.join("graphify-out/.gfy-4242").exists());
+}

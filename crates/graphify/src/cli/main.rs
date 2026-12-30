@@ -847,6 +847,7 @@ pub(super) fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File
         let _ = dir.lock();
         WAITING.store(false, Ordering::Relaxed);
     }
+    fsutil::remove_stale_temps(Path::new(out_dir));
     Ok(Some(dir))
 }
 
@@ -855,7 +856,10 @@ fn try_lock_out(out_dir: &str) -> Option<fs::File> {
     let dir = fs::File::open(out_dir).ok()?;
     match dir.try_lock() {
         Err(fs::TryLockError::WouldBlock) => None,
-        _ => Some(dir),
+        _ => {
+            fsutil::remove_stale_temps(Path::new(out_dir));
+            Some(dir)
+        }
     }
 }
 

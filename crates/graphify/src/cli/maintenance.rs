@@ -477,6 +477,8 @@ pub(super) fn rebuild_watchdog(
             }
             thread::sleep(Duration::from_millis(50));
         }
+        // D-1250: the exit runs no destructor of the write it stops
+        let _held = crate::fsutil::abandon_temps();
         std::process::exit(1);
     });
     Some(guard)
