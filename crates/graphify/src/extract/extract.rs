@@ -464,6 +464,7 @@ pub struct Result {
     /// Go `Default`: the local name a JS/TS file exports as its default.
     pub default: String,
     /// graphify-rs-0gc.41: the node ids of the methods of an anonymous `export default {..}`.
+    /// D-1280: in an OCaml file, the node ids that only an `open struct` declares.
     pub default_members: Vec<String>,
     pub exports: Vec<String>,
     pub java_rets: Vec<String>,
