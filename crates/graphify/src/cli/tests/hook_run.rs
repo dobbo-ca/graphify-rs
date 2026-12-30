@@ -531,3 +531,39 @@ fn hook_install_warns_when_hooks_path_points_elsewhere() {
     hook_install(&r.root, &mut out, &mut err).unwrap();
     assert!(text(err).contains("so these hooks are inactive"));
 }
+
+// D-1112, D-1113: the rebuild runs at low priority and with a time limit, and a failed one (as
+// the watchdog's exit) leaves no lock.
+#[test]
+fn the_rebuild_is_niced_limited_and_frees_its_lock() {
+    let r = Repo::new();
+    let stub = r.tmp.join("stub.sh");
+    write_exec(
+        &stub,
+        b"#!/bin/sh\necho \"$GRAPHIFY_REBUILD_TIMEOUT\" >>\"$0.out\"\nexit 1\n",
+    );
+    let block = hook_script("post-commit", stub.to_str().unwrap(), "");
+    write_exec(
+        &r.root.join(".git/hooks/post-commit"),
+        format!("#!/bin/sh\n{block}").as_bytes(),
+    );
+    assert!(block.contains("nice -n 10 \"$g\" update"), "{block}");
+    r.graph_dir(&r.root);
+    assert_eq!(r.commit_file("a", "1"), 1);
+    assert_eq!(r.recorded(), "600\n");
+    wait(|| !r.root.join("graphify-out/.hook-lock").exists());
+    // a value that is not a number counts as unset
+    std::fs::remove_file(r.tmp.join("stub.sh.out")).unwrap();
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&r.root)
+        .args(["commit", "--allow-empty", "-qm", "b"])
+        .env("GRAPHIFY_REBUILD_LOG", r.tmp.join("log"))
+        .env("GRAPHIFY_REBUILD_TIMEOUT", "10m")
+        .env_remove("GRAPHIFY_OUT")
+        .output()
+        .expect("run git");
+    assert!(out.status.success());
+    assert_eq!(r.recorded(), "600\n");
+    wait(|| !r.root.join("graphify-out/.hook-lock").exists());
+}

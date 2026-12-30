@@ -469,7 +469,9 @@ fn suggested_commands_run() {
         let c = context(&guard(dir.path(), &grep(pattern)));
         // Every `graphify ...` between backticks; `ask` gets a real question.
         for cmd in c.split('`').skip(1).step_by(2) {
-            let cmd = cmd.replace("<question>", "where is parseConfig called?");
+            let cmd = cmd
+                .replace("<question>", "where is parseConfig called?")
+                .replace("<name>", "parseConfig");
             let args: Vec<&str> = cmd
                 .strip_prefix("graphify ")
                 .and_then(|r| r.split_once(' '))
@@ -479,7 +481,7 @@ fn suggested_commands_run() {
             seen.push(args[0].to_string());
         }
     }
-    for sub in ["ask", "explain", "query"] {
+    for sub in ["ask", "explain", "query", "def", "callers"] {
         assert!(
             seen.iter().any(|s| s == sub),
             "{sub} never suggested: {seen:?}"

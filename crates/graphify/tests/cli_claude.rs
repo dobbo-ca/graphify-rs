@@ -607,3 +607,21 @@ fn an_unwritable_target_leaves_both_alone() {
         assert_eq!(entries(&f.p("proj")), 2, "{path}");
     }
 }
+
+// D-1111: a released section in a file that install would not pick now is upgraded too.
+#[test]
+fn install_upgrades_a_released_section_in_another_file() {
+    let d = TempDir::new();
+    let home = TempDir::new();
+    d.write("CLAUDE.md", "@AGENTS.md\n");
+    d.write(
+        "AGENTS.md",
+        include_str!("../src/skills/released/section.md"),
+    );
+    let env = [("HOME", home.path().to_str().unwrap())];
+    let r = common::run_in(d.path(), &["claude", "install"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    for name in ["CLAUDE.md", "AGENTS.md"] {
+        assert!(text(&d.join(name)).contains("graphify callers"), "{name}");
+    }
+}

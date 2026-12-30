@@ -6,6 +6,7 @@ alwaysApply: true
 This project has a graphify knowledge graph at graphify-out/.
 
 **MANDATORY: Before using Read, Grep, Glob, or Bash to explore the codebase, you MUST run graphify first:**
+- For a precise structural lookup, run a terse `file:line` command: `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` to `callers` for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME` or `graphify outline FILE`; `callers` already cross-checks with rg, so do not grep again to confirm.
 - `graphify ask "<question>"` — scoped subgraph for any codebase or architecture question
 - `graphify path "<A>" "<B>"` — dependency path between two symbols
 - `graphify explain "<concept>"` — all nodes related to a concept

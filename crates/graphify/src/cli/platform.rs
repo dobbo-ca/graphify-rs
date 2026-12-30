@@ -18,7 +18,7 @@ enum Item {
     /// The `## graphify` section of an instructions file.
     Section(&'static str),
     /// A file that is wholly ours.
-    Own(&'static str, &'static str),
+    Own(&'static str, &'static str, &'static [&'static str]),
     /// Kilo's global `/graphify` command, under `$HOME`.
     Command,
     /// A hook in a settings file.
@@ -78,6 +78,7 @@ fn spec(name: &[u8]) -> Option<(Skill, &'static [Item])> {
                 Own(
                     ".opencode/plugins/graphify.js",
                     include_str!("../skills/platform/opencode-plugin.js"),
+                    &[],
                 ),
                 OpenCodeEntry,
             ],
@@ -112,10 +113,12 @@ fn spec(name: &[u8]) -> Option<(Skill, &'static [Item])> {
                 Own(
                     ".agents/rules/graphify.md",
                     include_str!("../skills/platform/antigravity-rules.md"),
+                    crate::skills::OLD_ANTIGRAVITY_RULES,
                 ),
                 Own(
                     ".agents/workflows/graphify.md",
                     include_str!("../skills/platform/antigravity-workflow.md"),
+                    &[],
                 ),
             ],
         ),
@@ -124,6 +127,7 @@ fn spec(name: &[u8]) -> Option<(Skill, &'static [Item])> {
             &[Own(
                 ".cursor/rules/graphify.mdc",
                 include_str!("../skills/platform/cursor.mdc"),
+                crate::skills::OLD_CURSOR,
             )],
         ),
         b"kiro" => (
@@ -131,6 +135,7 @@ fn spec(name: &[u8]) -> Option<(Skill, &'static [Item])> {
             &[Own(
                 ".kiro/steering/graphify.md",
                 include_str!("../skills/platform/kiro-steering.md"),
+                crate::skills::OLD_KIRO,
             )],
         ),
         _ => return None,
@@ -154,18 +159,19 @@ pub fn cmd_platform(name: &[u8], args: &[OsString], stdout: Out<'_>) -> Result<(
     )
 }
 
-/// The new content of a file that is wholly ours; one that differs from our text is the user's.
-// ponytail: only the current text is ours, and no release has shipped an earlier one; keep old
-// texts in a list once one changes.
+/// The new content of a file that is wholly ours; one that differs from our text, and from each
+/// released one in `old`, is the user's.
 fn edit_own(
     f: &File,
     text: &str,
+    old: &[&str],
     install: bool,
     stdout: Out<'_>,
 ) -> Result<Option<Option<Vec<u8>>>, Error> {
     Ok(match &f.data {
         None => install.then(|| Some(text.into())),
         Some(d) if d == text.as_bytes() => (!install).then_some(None),
+        Some(d) if old.iter().any(|o| d == o.as_bytes()) => Some(install.then(|| text.into())),
         Some(_) => {
             w!(
                 stdout,
@@ -236,9 +242,9 @@ fn platform_in(
                 let new = edit_section(&f, install, stdout)?;
                 add(f, new, false);
             }
-            Own(p, text) => {
+            Own(p, text, old) => {
                 let f = open(p)?;
-                let new = edit_own(&f, text, install, stdout)?;
+                let new = edit_own(&f, text, old, install, stdout)?;
                 add(f, new, false);
             }
             Command => {
@@ -246,7 +252,7 @@ fn platform_in(
                 let dir = real(&home.join(".config/kilo/command"))?;
                 let f = File::open(dir.join("graphify.md"), &dir, &configs)?;
                 let text = include_str!("../skills/platform/kilo-command.md");
-                let new = edit_own(&f, text, install, stdout)?;
+                let new = edit_own(&f, text, &[], install, stdout)?;
                 add(f, new, false);
             }
             Settings(p, hook) => {
@@ -335,7 +341,7 @@ fn platform_in(
                         )?;
                     }
                 }
-                let new = edit_own(&plugin, text, install, stdout)?;
+                let new = edit_own(&plugin, text, &[], install, stdout)?;
                 add(plugin, new, false);
             }
             OpenCodeEntry => {

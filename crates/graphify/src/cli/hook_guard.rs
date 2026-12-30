@@ -74,7 +74,8 @@ const DEFAULT_GRAPH: &str = "graphify-out/graph.json";
 const NUDGE: &str = "graphify: this project has a knowledge graph at graphify-out/graph.json. \
 `graphify ask \"<question>\"` returns the files and relations that matter for a question, \
 usually in far fewer tokens than grepping raw files. Finding where something lives is what the \
-graph answers; grep finds exact text in files the graph has already named.";
+graph answers; grep finds exact text in files the graph has already named. For one symbol, \
+`graphify def <name>` and `graphify callers <name>` print file:line.";
 const HINT_MAX_NODES: usize = 5;
 const HINT_GRAPH_MAX_BYTES: u64 = 24 << 20;
 

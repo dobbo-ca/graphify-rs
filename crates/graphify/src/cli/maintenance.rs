@@ -8,6 +8,9 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use gostd::filepath::{abs, base, dir, eval_symlinks, is_abs, join, rel};
@@ -97,7 +100,9 @@ const REWRITE_GUARDS: &str = "[ \"${1:-}\" = \"rebase\" ] || exit 0\n";
 
 /// D-320: the detached rebuild (`$1` graphify, `$2` the tree). One runs per output directory; a
 /// hook that fires meanwhile leaves `.hook-pending` and the running one goes again. A lock whose
-/// process is gone, or that is an hour old, is removed. Holds no single quote: it is a single-quoted `sh -c` argument.
+/// process is gone, or that is an hour old, is removed. The update runs at low priority and, D-1113,
+/// stops itself after `GRAPHIFY_REBUILD_TIMEOUT` seconds; the lock is removed then too. Holds no
+/// single quote: it is a single-quoted `sh -c` argument.
 const RUNNER: &str = "\
 g=$1
 if [ ! -x \"$g\" ]; then
@@ -117,7 +122,9 @@ while [ -e \"$o/.hook-pending\" ]; do
   fi
   echo $$ >\"$o/.hook-lock/pid\"
   rm -f \"$o/.hook-pending\"
-  \"$g\" update \"$2\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && \"$g\" reflect
+  t=${GRAPHIFY_REBUILD_TIMEOUT:-600}
+  case $t in *[!0-9]*) t=600 ;; esac
+  GRAPHIFY_REBUILD_TIMEOUT=$t nice -n 10 \"$g\" update \"$2\" && ls graphify-out/memory/*.md >/dev/null 2>&1 && \"$g\" reflect
   rm -rf \"$o/.hook-lock\"
 done
 ";
@@ -427,6 +434,54 @@ pub(super) fn cmd_check_update(
     Ok(())
 }
 
+/// Set while this process waits for another writer's lock: that time is not its rebuild's.
+pub(super) static WAITING: AtomicBool = AtomicBool::new(false);
+
+/// D-1113 (upstream `_rebuild_timeout`): ends the process with exit 1 after
+/// `GRAPHIFY_REBUILD_TIMEOUT` seconds of work (`default` when unset or not a number, 0 for no
+/// limit) unless the returned guard is dropped first; `on_stop` runs before the exit. A thread
+/// cannot be stopped from outside, so the process is; outputs are replaced atomically, so each is
+/// the old or the new one.
+pub(super) fn rebuild_watchdog(
+    default: u64,
+    on_stop: impl FnOnce() + Send + 'static,
+) -> Option<mpsc::Sender<()>> {
+    let mut left = std::env::var("GRAPHIFY_REBUILD_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default);
+    if left == 0 {
+        return None;
+    }
+    let secs = left;
+    let (guard, rx) = mpsc::channel::<()>();
+    thread::spawn(move || {
+        while left > 0 {
+            if rx.recv_timeout(Duration::from_secs(1)) != Err(mpsc::RecvTimeoutError::Timeout) {
+                return;
+            }
+            left -= u64::from(!WAITING.load(Ordering::Relaxed));
+        }
+        // On a thread of its own: a full stderr pipe must not keep the process alive.
+        let last = thread::spawn(move || {
+            // a closed stderr loses only the line
+            let _ = writeln!(
+                io::stderr(),
+                "graphify: rebuild exceeded {secs}s (GRAPHIFY_REBUILD_TIMEOUT); stopped"
+            );
+            on_stop();
+        });
+        for _ in 0..20 {
+            if last.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        std::process::exit(1);
+    });
+    Some(guard)
+}
+
 /// Go `cmdWatch`: `watch [path]` (`args[0]`, default `.`).
 pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     // #570, D-323: `watch` takes no option; Go watches a path named like one, or drops it.
@@ -473,7 +528,16 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
                 continue;
             }
         };
-        match cmd_update(&[OsString::from(&root)], stdout, stderr) {
+        let at = root.clone();
+        // a stopped rebuild must not lose the change that `notify_only` below records
+        let limit = rebuild_watchdog(600, move || {
+            if non_code {
+                let _ = notify_only(&at, &mut io::stderr());
+            }
+        });
+        let done = cmd_update(&[OsString::from(&root)], stdout, stderr);
+        drop(limit);
+        match done {
             Ok(()) | Err(Error::Exit(1)) => {}
             Err(Error::BrokenPipe) => return Err(Error::BrokenPipe),
             Err(e) => w!(stderr, "graphify: {e}\n")?,
