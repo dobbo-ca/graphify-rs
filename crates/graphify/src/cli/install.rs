@@ -163,14 +163,20 @@ pub(super) fn install_in(
     let path = join_raw(&skill_dir, Path::new("SKILL.md"));
     let shown = |p: &Path| go_lossy(p.as_os_str().as_encoded_bytes());
     let linked = fs::symlink_metadata(&skill_dir).is_ok_and(|m| m.is_symlink());
-    let skill = match name {
-        // the closing line of the frontmatter is the first `---` after a newline
-        "devin" => crate::skills::GRAPHIFY.replacen(
+    // the closing line of the frontmatter is the first `---` after a newline
+    let render = |base: &str| match name {
+        "devin" => base.replacen(
             "\n---\n",
             &format!("\n{}---\n", crate::skills::DEVIN_FRONTMATTER),
             1,
         ),
-        _ => crate::skills::GRAPHIFY.to_string(),
+        _ => base.to_string(),
+    };
+    let skill = render(crate::skills::GRAPHIFY);
+    let released = |data: &[u8]| {
+        crate::skills::OLD_GRAPHIFY
+            .iter()
+            .any(|old| data == render(old).as_bytes())
     };
     if uninstall {
         if linked {
@@ -178,7 +184,9 @@ pub(super) fn install_in(
         } else {
             // an edited SKILL.md stays, and what is beside it
             if fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
-                && fs::read(&path).map_err(msg)? != skill.as_bytes()
+                && let data = fs::read(&path).map_err(msg)?
+                && data != skill.as_bytes()
+                && !released(&data)
             {
                 return w!(
                     stdout,
@@ -215,7 +223,7 @@ pub(super) fn install_in(
     // never over an earlier one
     if let Some(m) = fs::symlink_metadata(&path).ok().filter(|m| m.is_file()) {
         let old = fs::read(&path).map_err(msg)?;
-        if old != skill.as_bytes() {
+        if old != skill.as_bytes() && !released(&old) {
             let mut bak = join_raw(&skill_dir, Path::new("SKILL.md.bak"));
             let mut n = 0;
             // the first name that is free or already holds this text. Only a regular file of

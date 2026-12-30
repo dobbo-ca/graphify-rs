@@ -22,9 +22,25 @@ This conflicts with `graphify-go`: both install a `graphify` binary. Or download
 
 A line such as `language.inc=php` in the project's `.graphifyrc` reads `.inc` files as PHP. The value is a language or an extension (`.php`).
 
+## Precise lookups
+
+For one symbol or file, these print `file:line` answers, far shorter than a `query`:
+
+| Command | Answer |
+|---|---|
+| `graphify def NAME` | where `NAME` is defined |
+| `graphify callers NAME [--depth N]` | call sites of `NAME`, cross-checked with `rg` |
+| `graphify callees NAME` | what `NAME` calls |
+| `graphify chain FROM TO` | the call chain from one symbol to another |
+| `graphify importers FILE` | what imports a file or module |
+| `graphify tests NAME` | the tests that reach `NAME` |
+| `graphify outline FILE` | a file's symbols in line order |
+
+Exit code 3 means the name is ambiguous (give `FILE:NAME`); 4 means no match.
+
 ## Git hooks
 
-`graphify hook install` adds post-commit, post-merge, post-checkout and post-rewrite hooks that update the graph in the background after `graphify build` made one (log: `~/.cache/graphify-rebuild.log`). A hook you already have keeps its commands. `GRAPHIFY_SKIP_HOOK=1` skips one git command; `graphify hook uninstall` removes graphify's part.
+`graphify hook install` adds post-commit, post-merge, post-checkout and post-rewrite hooks that update the graph in the background after `graphify build` made one (log: `~/.cache/graphify-rebuild.log`). A hook you already have keeps its commands. The update runs under `nice -n 10` and stops after `GRAPHIFY_REBUILD_TIMEOUT` seconds (600; 0 for no limit). `GRAPHIFY_SKIP_HOOK=1` skips one git command; `graphify hook uninstall` removes graphify's part.
 
 ## Other revisions
 

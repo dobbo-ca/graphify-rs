@@ -10,9 +10,24 @@ regenerated on every merge to `main`. It maps files, functions, types, and
 methods (nodes) and their `contains` / `calls` / `imports` relationships
 (edges). Querying it is faster and far cheaper than grepping.
 
-## Use it when you need to
+## Precise lookups
 
-- **Find a definition** → `graphify query <pattern>` (regex, case-insensitive)
+For a precise structural lookup, run a terse command. Each prints `file:line`:
+
+- `graphify def NAME`: where `NAME` is defined
+- `graphify callers NAME` / `graphify callees NAME`: call sites into and out of
+  `NAME` (add `--depth 3` to `callers` for callers of callers)
+- `graphify chain FROM TO`: the call chain from one symbol to another
+- `graphify importers FILE`: what imports a file or module
+- `graphify tests NAME`: the tests that reach `NAME`
+- `graphify outline FILE`: a file's symbols with line numbers
+
+`callers` already cross-checks with rg, so do not grep again to confirm. Exit 3
+means the name is ambiguous: give `FILE:NAME`. Exit 4 means no match.
+
+## Broader questions
+
+- **Search by name** → `graphify query <pattern>` (regex, case-insensitive)
 - **Understand one symbol** → `graphify explain <node>` — shows its source
   location plus every neighbour: what it `calls`, what `calls` it, what file
   `contains` it, what it `imports`.
@@ -51,6 +66,5 @@ graphify build .     # full rebuild
 graphify update .    # incremental — re-parses only changed files
 ```
 
-Supported languages: Go, JavaScript, TypeScript, Terraform/HCL, Python, Rust,
-C, C++, Java, C#, Ruby, PHP, Bash, Scala, Julia, Verilog/SystemVerilog, Kotlin,
-Lua, Zig. For files in other languages, fall back to reading the source directly.
+`graphify outline FILE` shows whether a file is in the graph. If it is not, read
+the source directly.

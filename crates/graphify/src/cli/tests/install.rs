@@ -270,3 +270,34 @@ fn test_install_help_lists_platforms() {
     );
     assert!(String::from_utf8(out).unwrap().contains("codex, opencode"));
 }
+
+/// D-1111: a released SKILL.md is ours: replaced with no backup, and uninstall removes it.
+#[test]
+fn test_install_upgrades_and_removes_a_released_skill() {
+    let devin = |s: &str| {
+        let keys = format!("\n{}---\n", crate::skills::DEVIN_FRONTMATTER);
+        s.replacen("\n---\n", &keys, 1)
+    };
+    let old = crate::skills::OLD_GRAPHIFY[0];
+    for (platform, dir, old) in [
+        ("claude", ".claude/skills/graphify", old.to_string()),
+        ("devin", ".config/devin/skills/graphify", devin(old)),
+    ] {
+        let home = TempDir::new();
+        let dir = home.join(dir);
+        let run = |a: &[&str]| {
+            let h = Some(home.path().as_os_str());
+            must("run", super::install_in(h, None, &args(a), &mut Vec::new()));
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), &old).unwrap();
+        run(&["--uninstall", "--platform", platform]);
+        assert!(!dir.exists(), "{platform}: the old skill stays");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), &old).unwrap();
+        run(&["--platform", platform]);
+        let new = std::fs::read_to_string(dir.join("SKILL.md")).unwrap();
+        assert!(new.contains("graphify callers"));
+        assert!(!dir.join("SKILL.md.bak").exists());
+    }
+}

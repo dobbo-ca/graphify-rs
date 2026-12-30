@@ -1,0 +1,68 @@
+//! D-1113: `GRAPHIFY_REBUILD_TIMEOUT` stops an `update` or a `watch` rebuild that hangs. The hang
+//! is made with the out directory's writer lock, which this test holds.
+
+mod common;
+
+use common::{TempDir, graphify, run_in};
+use std::fs;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+#[test]
+fn a_hung_update_stops_and_keeps_the_graph() {
+    let d = TempDir::new();
+    d.write("a.go", "package a\nfunc A() {}\n");
+    assert_eq!(run_in(d.path(), &["build", "."], &[]).code, Some(0));
+    let graph = fs::read(d.join("graphify-out/graph.json")).unwrap();
+    d.write("b.go", "package a\nfunc B() {}\n");
+    let held = fs::File::open(d.join("graphify-out")).unwrap();
+    held.lock().unwrap();
+    let r = run_in(
+        d.path(),
+        &["update", "."],
+        &[("GRAPHIFY_REBUILD_TIMEOUT", "1")],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(r.stderr.contains("rebuild exceeded 1s"), "{}", r.stderr);
+    assert_eq!(fs::read(d.join("graphify-out/graph.json")).unwrap(), graph);
+    // 0 is no limit
+    drop(held);
+    let r = run_in(
+        d.path(),
+        &["update", "."],
+        &[("GRAPHIFY_REBUILD_TIMEOUT", "0")],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+}
+
+#[test]
+fn a_hung_watch_rebuild_stops_the_watch() {
+    let d = TempDir::new();
+    d.write("a.go", "package a\nfunc A() {}\n");
+    let out = d.join("out.log");
+    let mut child = graphify(&["watch", "."])
+        .current_dir(d.path())
+        .env("GRAPHIFY_REBUILD_TIMEOUT", "1")
+        .stdout(Stdio::from(fs::File::create(&out).unwrap()))
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    let wait = || {
+        assert!(start.elapsed() < Duration::from_secs(60), "watch hangs");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    while !common::read(&out).contains("watching for changes") {
+        wait();
+    }
+    let held = fs::File::open(d.join("graphify-out")).unwrap();
+    held.lock().unwrap();
+    d.write("b.go", "package a\nfunc B() {}\n");
+    let status = loop {
+        match child.try_wait().unwrap() {
+            Some(status) => break status,
+            None => wait(),
+        }
+    };
+    assert_eq!(status.code(), Some(1));
+}

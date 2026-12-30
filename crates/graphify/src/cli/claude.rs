@@ -17,6 +17,7 @@ use gostd::strings::trim_space;
 use super::{Error, Out, msg, path_error};
 use crate::detect::go_lossy;
 use crate::fsutil;
+use crate::skills::OLD_SECTIONS;
 
 /// A settings hook of ours: the entry added under `events[0]`, and the `graphify` subcommand its
 /// command runs, which is how [`edit_settings`] knows it under any of `events`.
@@ -36,13 +37,13 @@ pub(super) const SEARCH_HOOK: Hook = Hook {
     other_members: false,
 };
 
-// ponytail: uninstall removes only this exact text; keep old texts in a list once it changes.
+// Uninstall removes only this text or a released one: add the old to `OLD_SECTIONS` on a change.
 const SECTION: &str = r#"## graphify
 
 This project has a knowledge graph at graphify-out/ with god nodes, community structure, and cross-file relationships.
 
 Rules:
-- When graphify-out/graph.json exists, run `graphify ask "<question>"` before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. Read raw files only for lines the graph or an earlier read already located. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<node>"` for one node; `graphify query "<regex>"` finds nodes by name. When the answer is under a Markdown heading, `graphify section "<heading>"` prints that section's text, so the .md need not be opened. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
+- When graphify-out/graph.json exists, use the graph before your first grep, search or source-file read for a codebase question, and put this rule in every subagent prompt that explores code. For a precise structural lookup, run a terse `file:line` command: `graphify def NAME`, `graphify callers NAME` / `graphify callees NAME` (add `--depth 3` to `callers` for callers of callers), `graphify chain FROM TO`, `graphify importers FILE`, `graphify tests NAME` or `graphify outline FILE`; `callers` already cross-checks with rg, so do not grep again to confirm. Run `graphify ask "<question>"` for a broad question about how a feature spans files. Read raw files only for lines the graph or an earlier read already located. Use `graphify path "<A>" "<B>"` for relationships and `graphify explain "<node>"` for one node; `graphify query "<regex>"` finds nodes by name. When the answer is under a Markdown heading, `graphify section "<heading>"` prints that section's text, so the .md need not be opened. These return a scoped subgraph, usually much smaller than GRAPH_REPORT.md or raw grep output.
 - Read graphify-out/GRAPH_REPORT.md only for broad architecture review or when ask/path/explain do not surface enough context.
 - After modifying code, run `graphify update .` to keep the graph current (AST-only, no API cost).
 - A committed graphify-out/graph.json is rewritten whole on every build, so a large diff to it in a pull request is expected. Do not flag it as churn or suggest skipping the graph rebuild or its hooks.
@@ -154,6 +155,10 @@ pub(super) fn edit_section(
 ) -> Result<Option<Option<Vec<u8>>>, Error> {
     let old = md.data.clone().unwrap_or_default();
     if install {
+        // a released section is ours: put the current one in its place
+        if let Some(new) = OLD_SECTIONS.iter().find_map(|s| upgrade_section(&old, s)) {
+            return Ok(Some(Some(new)));
+        }
         if has_section(&old) {
             w!(
                 stdout,
@@ -788,35 +793,61 @@ fn add_section(old: Option<&[u8]>) -> Vec<u8> {
     new
 }
 
-/// `data` without the section exactly as [`add_section`] wrote it, or `None`. Either line
-/// ending is tried: the file's own may have changed with what was added to it.
-fn remove_section(data: &[u8]) -> Option<Vec<u8>> {
+/// Where `data` holds `section` exactly as [`add_section`] wrote it, and the line ending it has
+/// there. Either ending is tried: the file's own may have changed with what was added to it. The
+/// range ends at the end of the file when the section was written without its final newline.
+fn find_section(data: &[u8], section: &str) -> Option<(Range<usize>, &'static str)> {
     let line_start = |at: usize| at == 0 || data[at - 1] == b'\n' || data[..at] == *BOM;
     for nl in ["\r\n", "\n"] {
-        let section = SECTION.replace('\n', nl);
+        let section = section.replace('\n', nl);
         let full = section.as_bytes();
         if let Some((at, _)) = data
             .windows(full.len())
             .enumerate()
             .find(|(at, w)| *w == full && line_start(*at))
         {
-            // The blank line before is ours when a whole line is left without it.
-            let keep = match data[..at].strip_suffix(nl.as_bytes()) {
-                Some(before) if before.ends_with(b"\n") => before.len(),
-                _ => at,
-            };
-            let mut new = data.to_vec();
-            new.drain(keep..at + full.len());
-            return Some(new);
+            return Some((at..at + full.len(), nl));
         }
-        if let Some(before) = data.strip_suffix(&full[..full.len() - nl.len()]) {
-            if before.is_empty() {
-                return Some(Vec::new());
-            }
-            if let Some(before) = before.strip_suffix(nl.repeat(2).as_bytes()) {
-                return Some(before.to_vec());
-            }
+        let short = &full[..full.len() - nl.len()];
+        if data.ends_with(short) && line_start(data.len() - short.len()) {
+            return Some((data.len() - short.len()..data.len(), nl));
         }
     }
     None
+}
+
+/// `data` with the released section `old` replaced by [`SECTION`], framed as `old` was.
+fn upgrade_section(data: &[u8], old: &str) -> Option<Vec<u8>> {
+    let (at, nl) = find_section(data, old)?;
+    let mut section = SECTION.replace('\n', nl);
+    if !data[at.clone()].ends_with(nl.as_bytes()) {
+        section.truncate(section.len() - nl.len());
+    }
+    let mut new = data.to_vec();
+    new.splice(at, section.bytes());
+    Some(new)
+}
+
+/// `data` without the section, current or released, or `None`.
+fn remove_section(data: &[u8]) -> Option<Vec<u8>> {
+    let (at, nl) = std::iter::once(&SECTION)
+        .chain(OLD_SECTIONS)
+        .find_map(|s| find_section(data, s))?;
+    if data[at.clone()].ends_with(nl.as_bytes()) {
+        // The blank line before is ours when a whole line is left without it.
+        let keep = match data[..at.start].strip_suffix(nl.as_bytes()) {
+            Some(before) if before.ends_with(b"\n") => before.len(),
+            _ => at.start,
+        };
+        let mut new = data.to_vec();
+        new.drain(keep..at.end);
+        return Some(new);
+    }
+    let before = &data[..at.start];
+    if before.is_empty() {
+        return Some(Vec::new());
+    }
+    before
+        .strip_suffix(nl.repeat(2).as_bytes())
+        .map(<[u8]>::to_vec)
 }

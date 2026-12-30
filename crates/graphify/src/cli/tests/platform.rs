@@ -313,3 +313,67 @@ fn test_platform_refuses_endless_entries() {
         hooks
     );
 }
+
+// D-1111: what v0.6.0 wrote is still ours: install replaces it, uninstall removes it.
+#[test]
+fn test_platform_upgrades_and_removes_the_released_texts() {
+    use crate::skills::{OLD_ANTIGRAVITY_RULES, OLD_CURSOR, OLD_KIRO, OLD_SECTIONS};
+    for (name, path, old) in [
+        (
+            "antigravity",
+            ".agents/rules/graphify.md",
+            OLD_ANTIGRAVITY_RULES,
+        ),
+        ("cursor", ".cursor/rules/graphify.mdc", OLD_CURSOR),
+        ("kiro", ".kiro/steering/graphify.md", OLD_KIRO),
+        ("codex", "AGENTS.md", OLD_SECTIONS),
+    ] {
+        let (project, home) = (TempDir::new(), TempDir::new());
+        let at = project.join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, old[0]).unwrap();
+        must("uninstall", run(&project, &home, name, "uninstall"));
+        assert!(!at.exists(), "{name}: the old text stays");
+        fs::write(&at, old[0]).unwrap();
+        must("install", run(&project, &home, name, "install"));
+        let new = fs::read_to_string(&at).unwrap();
+        assert!(new.contains("graphify callers"), "{name}: {new}");
+        must("uninstall", run(&project, &home, name, "uninstall"));
+        assert!(!at.exists(), "{name}: the new text stays");
+    }
+}
+
+// An old section between the user's lines, whatever the line endings and the final newline, is
+// upgraded in place, and uninstall gives the user's bytes back.
+#[test]
+fn test_platform_upgrades_an_old_section_in_place() {
+    let old = crate::skills::OLD_SECTIONS[0];
+    for (before, after) in [("# mine\n\n", "\n## more\n"), ("# mine\n\n", ""), ("", "")] {
+        for nl in ["\n", "\r\n"] {
+            let (project, home) = (TempDir::new(), TempDir::new());
+            let at = project.join("AGENTS.md");
+            let text = format!("{before}{old}{after}").replace('\n', nl);
+            // without its final newline when nothing follows
+            let text = match (before, after) {
+                ("# mine\n\n", "") => text.strip_suffix(nl).unwrap().to_string(),
+                _ => text,
+            };
+            fs::write(&at, &text).unwrap();
+            must("install", run(&project, &home, "codex", "install"));
+            let new = fs::read_to_string(&at).unwrap();
+            assert!(new.contains("graphify callers"), "{new}");
+            assert_eq!(new.matches("## graphify").count(), 1, "{new}");
+            assert!(new.starts_with(&before.replace('\n', nl)), "{new}");
+            assert!(new.ends_with(nl) == text.ends_with(nl), "{new:?}");
+            fs::write(&at, &text).unwrap();
+            must("uninstall", run(&project, &home, "codex", "uninstall"));
+            let left = fs::read_to_string(&at).unwrap_or_default();
+            let mine = match (before, after) {
+                ("", "") => String::new(),
+                (_, "") => "# mine".to_string(),
+                _ => format!("# mine\n{after}"),
+            };
+            assert_eq!(left, mine.replace('\n', nl));
+        }
+    }
+}
