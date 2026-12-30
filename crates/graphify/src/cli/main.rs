@@ -25,7 +25,7 @@ use gostd::strings::trim_space;
 
 use super::githead::{git_head, linked_common_dir};
 use super::lookup::Filter;
-use super::maintenance::needs_update_path;
+use super::maintenance::{WAITING, needs_update_path};
 use super::outfp::{
     move_commit, out_flags, out_fp, outputs_current, same_files, sig_of, start_stat_check,
 };
@@ -843,7 +843,9 @@ pub(super) fn lock_out(out_dir: &str, stderr: Out<'_>) -> Result<Option<fs::File
             stderr,
             "[graphify] waiting for another graphify process that is using {out_dir}\n"
         )?;
+        WAITING.store(true, Ordering::Relaxed);
         let _ = dir.lock();
+        WAITING.store(false, Ordering::Relaxed);
     }
     Ok(Some(dir))
 }

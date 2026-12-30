@@ -1,5 +1,5 @@
 //! D-1113: `GRAPHIFY_REBUILD_TIMEOUT` stops an `update` or a `watch` rebuild that hangs. The hang
-//! is made with the out directory's writer lock, which this test holds.
+//! is a FIFO in place of the root marker, which `update` reads and nobody writes.
 
 mod common;
 
@@ -8,6 +8,12 @@ use std::fs;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+fn hang(marker: &std::path::Path) {
+    fs::remove_file(marker).unwrap();
+    let made = std::process::Command::new("mkfifo").arg(marker).status();
+    assert!(made.unwrap().success());
+}
+
 #[test]
 fn a_hung_update_stops_and_keeps_the_graph() {
     let d = TempDir::new();
@@ -15,8 +21,9 @@ fn a_hung_update_stops_and_keeps_the_graph() {
     assert_eq!(run_in(d.path(), &["build", "."], &[]).code, Some(0));
     let graph = fs::read(d.join("graphify-out/graph.json")).unwrap();
     d.write("b.go", "package a\nfunc B() {}\n");
-    let held = fs::File::open(d.join("graphify-out")).unwrap();
-    held.lock().unwrap();
+    let marker = d.join("graphify-out/.graphify_root");
+    let root = fs::read(&marker).unwrap();
+    hang(&marker);
     let r = run_in(
         d.path(),
         &["update", "."],
@@ -26,7 +33,8 @@ fn a_hung_update_stops_and_keeps_the_graph() {
     assert!(r.stderr.contains("rebuild exceeded 1s"), "{}", r.stderr);
     assert_eq!(fs::read(d.join("graphify-out/graph.json")).unwrap(), graph);
     // 0 is no limit
-    drop(held);
+    fs::remove_file(&marker).unwrap();
+    fs::write(&marker, root).unwrap();
     let r = run_in(
         d.path(),
         &["update", "."],
@@ -55,9 +63,9 @@ fn a_hung_watch_rebuild_stops_the_watch() {
     while !common::read(&out).contains("watching for changes") {
         wait();
     }
-    let held = fs::File::open(d.join("graphify-out")).unwrap();
-    held.lock().unwrap();
+    hang(&d.join("graphify-out/.graphify_root"));
     d.write("b.go", "package a\nfunc B() {}\n");
+    d.write("notes.md", "# notes\n");
     let status = loop {
         match child.try_wait().unwrap() {
             Some(status) => break status,
@@ -65,4 +73,26 @@ fn a_hung_watch_rebuild_stops_the_watch() {
         }
     };
     assert_eq!(status.code(), Some(1));
+    assert!(d.join("graphify-out/needs_update").exists());
+}
+
+#[test]
+fn a_wait_for_another_writer_is_not_counted() {
+    let d = TempDir::new();
+    d.write("a.go", "package a\nfunc A() {}\n");
+    assert_eq!(run_in(d.path(), &["build", "."], &[]).code, Some(0));
+    d.write("b.go", "package a\nfunc B() {}\n");
+    let held = fs::File::open(d.join("graphify-out")).unwrap();
+    held.lock().unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(4));
+        drop(held);
+    });
+    let r = run_in(
+        d.path(),
+        &["update", "."],
+        &[("GRAPHIFY_REBUILD_TIMEOUT", "2")],
+    );
+    release.join().unwrap();
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
 }

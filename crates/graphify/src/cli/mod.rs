@@ -133,7 +133,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         // Go `startProf` around build and update: D-005 (`prof.rs`).
         b"build" => main::cmd_build(rest, stdout, stderr),
         b"update" => {
-            let _limit = maintenance::rebuild_watchdog(0);
+            let _limit = maintenance::rebuild_watchdog(0, || {});
             main::cmd_update(rest, stdout, stderr)
         }
         b"cluster-only" => main::cmd_cluster_only(rest, stdout, stderr),

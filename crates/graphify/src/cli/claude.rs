@@ -82,30 +82,47 @@ pub fn cmd_claude(args: &[OsString], stdout: Out<'_>) -> Result<(), Error> {
     let settings = File::open(claude_dir.join("settings.json"), &cwd, &configs)?;
     let new_settings = edit_settings(&settings, &SEARCH_HOOK, install)?;
 
-    let mut docs = Vec::new();
+    // every file Claude Code reads instructions from, or did
+    const CANDIDATES: [&str; 6] = [
+        "CLAUDE.md",
+        ".claude/CLAUDE.md",
+        "CLAUDE.local.md",
+        ".claude/CLAUDE.local.md",
+        "AGENTS.md",
+        ".claude/AGENTS.md",
+    ];
+    let mut docs: Vec<(File, Option<Vec<u8>>)> = Vec::new();
     if install {
         let md = File::open(instructions_file(&cwd, &configs), &cwd, &configs)?;
         if let Some(new) = edit_section(&md, true, stdout)? {
             docs.push((md, new));
         }
+        // D-1111: a released section in another of them is replaced too
+        let picked = instructions_file(&cwd, &configs);
+        for name in CANDIDATES.map(|n| cwd.join(n)) {
+            if !name.is_file()
+                || same(&name, &picked)
+                || docs.iter().any(|(d, _)| same(&d.real, &name))
+            {
+                continue;
+            }
+            // one that a link leads out of the project is not ours to edit
+            let Ok(md) = File::open(name, &cwd, &configs) else {
+                continue;
+            };
+            let old = md.data.as_deref().unwrap_or_default();
+            if let Some(new) = OLD_SECTIONS.iter().find_map(|s| upgrade_section(old, s)) {
+                docs.push((md, Some(new)));
+            }
+        }
     } else {
-        for name in [
-            "CLAUDE.md",
-            ".claude/CLAUDE.md",
-            "CLAUDE.local.md",
-            ".claude/CLAUDE.local.md",
-            "AGENTS.md",
-            ".claude/AGENTS.md",
-        ] {
+        for name in CANDIDATES {
             if !cwd.join(name).is_file() {
                 continue;
             }
             let md = File::open(cwd.join(name), &cwd, &configs)?;
             // Two names can be one file: the first one does the work.
-            if docs
-                .iter()
-                .any(|(d, _): &(File, _)| same(&d.real, &md.real))
-            {
+            if docs.iter().any(|(d, _)| same(&d.real, &md.real)) {
                 continue;
             }
             if let Some(new) = edit_section(&md, false, stdout)? {
