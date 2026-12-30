@@ -191,6 +191,16 @@ type Found = Option<Rc<str>>;
 /// cannot overflow the stack; an explicit stack if real code needs more.
 const MAX_HOPS: usize = 200;
 
+/// ponytail: D-1223, the limits of one search, which keep a hostile file linear: the modules that
+/// hold the caller, the `open`s it passes and the bindings of one name it passes. Past a limit the
+/// call gets no edge. An interval index of the visible `open`s if real code needs more.
+const MAX_SCOPES: usize = 64;
+const MAX_OPENS: usize = 1024;
+const MAX_BINDINGS: usize = 4096;
+
+/// D-1222: a longer id is replaced by a hash, so ids do not grow with the depth of the modules.
+const MAX_ID: usize = 512;
+
 struct Site<'t> {
     caller: Rc<str>,
     callee: String,
@@ -321,16 +331,28 @@ impl<'t> Scopes<'t> {
         src: &[u8],
     ) -> Found {
         let key = (space, container.clone(), name.to_string());
-        let own = self.bindings.get(&key).and_then(|list| {
-            list.iter()
-                .rposition(|b| b.from <= at && at <= b.until)
-                .map(|i| (i, list[i].from))
-        });
+        let mut own = None;
+        if let Some(list) = self.bindings.get(&key) {
+            let visible = |b: &Binding| b.from <= at && at <= b.until;
+            let near = list.iter().rev().take(MAX_BINDINGS);
+            own = match near.into_iter().position(visible) {
+                // A `val` of a sealing signature (`from` = END) is older than any `include`.
+                Some(back) => {
+                    let i = list.len() - 1 - back;
+                    Some((i, list[i].from % END))
+                }
+                None if list.len() > MAX_BINDINGS => return Some("".into()),
+                None => None,
+            };
+        }
         let count = self.opened.get(container).map_or(0, Vec::len);
-        for i in (0..count).rev() {
+        for (passed, i) in (0..count).rev().enumerate() {
             let open = self.opened[container][i];
             if own.is_some_and(|(_, from)| open.from <= from) {
                 break;
+            }
+            if passed == MAX_OPENS {
+                return Some("".into());
             }
             if open.from <= at && (open.include || at < open.until) {
                 let module = self.module(open.module, container, src);
@@ -359,14 +381,19 @@ impl<'t> Scopes<'t> {
         at: u32,
         src: &[u8],
     ) -> Found {
-        let mut scope = Some(container.clone());
-        while let Some(s) = scope {
-            if let Some(found) = self.find(space, &s, name, at, src) {
+        let mut scope = container.clone();
+        let mut opens = 0;
+        for _ in 0..MAX_SCOPES {
+            if let Some(found) = self.find(space, &scope, name, at, src) {
                 return Some(found);
             }
-            scope = self.parent.get(&s).cloned();
+            opens += self.opened.get(&scope).map_or(0, Vec::len);
+            if opens > MAX_OPENS {
+                break;
+            }
+            scope = self.parent.get(&scope)?.clone();
         }
-        None
+        Some("".into())
     }
 }
 
@@ -376,6 +403,8 @@ struct Ocaml<'t> {
     /// Node id -> what it stands for: (container id, kind, name).
     owners: HashMap<String, (Rc<str>, &'static str, String)>,
     declared: HashSet<String>,
+    /// The start of each signature that seals a module (`module M : sig .. end`).
+    sealing: HashSet<u32>,
 }
 
 impl<'t> Ocaml<'t> {
@@ -407,6 +436,9 @@ impl<'t> Ocaml<'t> {
         } else {
             make_id(&[owner, name])
         };
+        if id.len() > MAX_ID {
+            id = salt_id(&self.b.file_id, &format!("{owner} {name}"));
+        }
         let what = (owner.clone(), kind, name.to_string());
         // `id == owner`: a name of no letter or digit (`module _`).
         if *id == **owner || *self.owners.entry(id.clone()).or_insert(what.clone()) != what {
@@ -503,6 +535,8 @@ impl<'t> Ocaml<'t> {
                                 );
                             }
                         }
+                        let signature = child(node, "signature");
+                        self.sealing.extend(signature.map(|s| s.start_byte()));
                         push_children(&mut next, node, &id, &scope);
                     }
                 }
@@ -554,7 +588,7 @@ impl<'t> Ocaml<'t> {
                 // Upstream walks no other member (`inherit`, `initializer`).
                 (Role::Member(_), _) => {}
                 // D-1011: a `.mli` spells it `open_module_signature`.
-                (_, "open_module" | "open_module_signature") => {
+                (_, kind @ ("open_module" | "open_module_signature")) => {
                     let path =
                         child(node, "module_path").or_else(|| child(node, "extended_module_path"));
                     if let Some(path) = path
@@ -568,12 +602,21 @@ impl<'t> Ocaml<'t> {
                             Confidence::INFERRED,
                             at,
                         );
-                        self.scopes.opened.entry(owner).or_default().push(Open {
-                            from: node.end_byte(),
-                            until: visible_until(up),
-                            module: path,
-                            include: false,
-                        });
+                        // D-1221: it ends with its struct, also one that has no node
+                        // (`include struct .. end`); in a signature it opens no value.
+                        let until = if up.kind() == "compilation_unit" {
+                            END
+                        } else {
+                            up.end_byte()
+                        };
+                        if kind == "open_module" {
+                            self.scopes.opened.entry(owner).or_default().push(Open {
+                                from: node.end_byte(),
+                                until,
+                                module: path,
+                                include: false,
+                            });
+                        }
                     }
                 }
                 (_, "module_definition") => {
@@ -599,8 +642,12 @@ impl<'t> Ocaml<'t> {
                 (_, "value_specification") => {
                     if let Some(name) = child_text(node, "value_name", src) {
                         let id = self.declare(&owner, &name, "value", at);
-                        let span = (node.end_byte(), END);
-                        (self.scopes).bind(Space::Value, &owner, &name, span, Target::Node(id));
+                        // D-1220: not a value in scope. Only `M.name`, from outside, reaches it,
+                        // and only for the signature of `M` itself, not of a functor parameter.
+                        if self.sealing.contains(&up.start_byte()) {
+                            let target = Target::Node(id);
+                            (self.scopes).bind(Space::Value, &owner, &name, (END, END), target);
+                        }
                     }
                 }
                 (_, "type_definition") => {
@@ -731,6 +778,7 @@ pub(crate) fn extract_ocaml(rel_path: &str, src: &[u8], interface: bool) -> Opti
             scopes: Scopes::default(),
             owners: HashMap::new(),
             declared: HashSet::new(),
+            sealing: HashSet::new(),
         };
         let sites = o.walk(root, src);
         o.calls(sites, src);
