@@ -1229,9 +1229,8 @@ impl<'a> CppTypes<'a> {
         self.class_of.get(id).copied().unwrap_or("")
     }
 
-    /// The class whose member `name` a bare call in `caller` means: that of `caller`, or (#932) the
-    /// template specialization it inherits the member from.
-    // ponytail: a plain base is left to the binding by name.
+    /// The class whose member `name` a bare call in `caller` means: that of `caller`, or the base
+    /// it inherits the member from (#932, #995).
     pub(crate) fn member_class(&self, caller: &str, name: &str) -> Option<String> {
         let class = self.class_of(caller);
         if class.is_empty() {
@@ -1240,8 +1239,7 @@ impl<'a> CppTypes<'a> {
         if self.members.contains(&(class, name)) {
             return Some(class.to_string());
         }
-        self.declaring(class, name)
-            .filter(|c| c != class && c.contains('<'))
+        self.declaring(class, name).filter(|c| c != class)
     }
 
     /// Whether the class `name` is defined in `file` or one it includes.

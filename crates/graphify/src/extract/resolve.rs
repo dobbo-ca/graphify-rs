@@ -2642,6 +2642,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             bs.push(base);
         }
     }
+    // D-1230: a bare Java or Swift call also reaches the default methods of an interface.
+    let mut walk_supers = Cow::Borrowed(&supers);
+    for e in &inherit {
+        if e.relation == Relation::IMPLEMENTS
+            && matches!(lang_ext(e.source_file.as_str()), ".java" | ".swift")
+        {
+            let bs = walk_supers
+                .to_mut()
+                .entry(e.source.to_string())
+                .or_default();
+            bs.push(e.target.to_string());
+        }
+    }
     // D-394: the bases that the calls of nested Kotlin types follow: a Java one only when its name
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
@@ -2985,6 +2998,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         methods: &methods,
         typed_methods: &typed_methods,
         supers: &supers,
+        walk_supers: &walk_supers,
         open_super: &open_super,
         kt_supers: &kt_supers,
         kt_open: &kt_open,
@@ -6251,6 +6265,8 @@ struct Binder<'a, 'j> {
     /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
     typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
+    /// D-1230: `supers` plus the interfaces of the Java and Swift types.
+    walk_supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     /// D-394: the two for the calls of nested Kotlin types.
     kt_supers: &'a HashMap<String, Vec<String>>,
@@ -6430,6 +6446,39 @@ impl<'a, 'j> Binder<'a, 'j> {
             k = self.class_around(k);
         }
         k
+    }
+
+    /// D-1230 (#995): the method `name` of the class of `caller` or of a base of it, else of each
+    /// class around it and its bases ("" when none is found), and every class so passed.
+    fn lexical<'k>(
+        &'k self,
+        caller: &str,
+        name: &str,
+        fits: &dyn Fn(&str) -> bool,
+    ) -> (String, HashSet<&'k str>) {
+        let mut chain: HashSet<&'k str> = HashSet::default();
+        let mut tgt = String::new();
+        let mut k: &'k str = text(self.owner, caller);
+        // Bounded so ids that own each other can't hang.
+        for _ in 0..64 {
+            if k.is_empty() {
+                break;
+            }
+            if tgt.is_empty() {
+                let sets = [self.nested, self.stubs];
+                let (m, s, o) = (self.methods, self.walk_supers, self.open_super);
+                tgt = self_target_where(k, name, false, m, s, o, sets, fits);
+            }
+            let mut todo = vec![k];
+            // ponytail: 256 classes; a method of one past that is taken for a stranger's.
+            while let Some(c) = todo.pop() {
+                if chain.len() < 256 && chain.insert(c) {
+                    todo.extend(ids(self.walk_supers, c).iter().map(String::as_str));
+                }
+            }
+            k = self.class_around(k);
+        }
+        (tgt, chain)
     }
 
     /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
@@ -7229,6 +7278,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
             let sh_scopes: OnceCell<[ShReach<'_>; 3]> = OnceCell::new();
+            // D-1230: see `FileNames`.
+            let file_names: OnceCell<FileNames<'_>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -8685,6 +8736,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                     // D-127: a bare C# call picks among overloads by its argument count.
                     let mut cs_bare = None;
+                    // D-1230: C# name lookup read the whole chain, and no type of it has the name.
+                    let mut cs_nothing = false;
                     if c.recv.is_empty()
                         && let Some(n) = argc
                         && equal_fold(lang_ext(&r.file), ".cs")
@@ -8699,7 +8752,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                             all = Cow::Owned(k);
                         }
                         // D-252, D-392: the methods C# name lookup finds; none is no other's.
-                        cs_bare = self.cs.bare(&r.file, &c.caller_id, &c.callee, n);
+                        cs_bare =
+                            self.cs
+                                .bare(&r.file, &c.caller_id, &c.callee, n, &mut cs_nothing);
                         if let Some((ids, true)) = &cs_bare
                             && ids.len() == 1
                         {
@@ -8809,6 +8864,89 @@ impl<'a, 'j> Binder<'a, 'j> {
                             && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt)
                         {
                             tgt.clear();
+                        }
+                    }
+                    // D-1230 (#995): a bare call in these languages reaches a method of the
+                    // caller's class, of its bases or of the classes around it, or one the file
+                    // imports by name; no other method of the file.
+                    if tgt.is_empty()
+                        && c.recv.is_empty()
+                        && !is_new
+                        && !jvm_local.contains(&i)
+                        && (matches!(
+                            lang_ext(&r.file),
+                            ".java"
+                                | ".scala"
+                                | ".cpp"
+                                | ".cc"
+                                | ".cxx"
+                                | ".hpp"
+                                | ".h"
+                                | ".cu"
+                                | ".cuh"
+                                | ".swift"
+                        ) || cs_nothing)
+                    {
+                        let (hit, chain) = self
+                            .lexical(&c.caller_id, &c.callee, &|id| self.java_fits(id, java_argc));
+                        if !cs_nothing {
+                            tgt = hit;
+                        }
+                        let native = langfamily::of(&r.file) == "native";
+                        let classes = native.then(|| {
+                            (
+                                self.cpp.class_of(&c.caller_id),
+                                self.cpp.member_class(&c.caller_id, &c.callee),
+                            )
+                        });
+                        let names = file_names.get_or_init(|| file_names_of(r));
+                        let stranger = |id: &str| {
+                            let o = text(owner, id);
+                            if o.is_empty() || !names.fns.contains(id) || chain.contains(o) {
+                                return false;
+                            }
+                            if let Some((mine, member)) = &classes {
+                                let class = self.cpp.class_of(id);
+                                if self.cpp.fn_kind(id, o, &r.file) != FnKind::Method
+                                    || !class.is_empty()
+                                        && (class == *mine || member.as_deref() == Some(class))
+                                {
+                                    return false;
+                                }
+                            }
+                            (names.labels.get(o)).is_none_or(|l| !names.imported.contains(l))
+                        };
+                        // ponytail: a name with over 256 definitions is nobody's to guess, so
+                        // no call scans more.
+                        if !tgt.is_empty() {
+                        } else if here.len() > 256 {
+                            here = Cow::Borrowed(&[]);
+                            all = Cow::Borrowed(&[]);
+                        } else if here.iter().any(|id| stranger(id)) {
+                            let out: HashSet<Text> =
+                                here.iter().filter(|id| stranger(id)).copied().collect();
+                            here = Cow::Owned(keep(&here, |id| !stranger(id)));
+                            all = if all.len() > 256 {
+                                Cow::Borrowed(&[])
+                            } else {
+                                Cow::Owned(
+                                    all.iter()
+                                        .filter(|id| !out.contains(*id))
+                                        .copied()
+                                        .collect(),
+                                )
+                            };
+                            // D-054: that must not leave a namespace function the caller
+                            // cannot see.
+                            let unseen = |id: &Text| {
+                                let f = text(id_file, id);
+                                self.cpp.fn_kind(id, text(owner, id), f) == FnKind::Free
+                                    && !self.cpp.visible(id, f, &c.callee, &c.caller_id, &r.file)
+                            };
+                            if native && here.iter().chain(all.iter()).any(unseen) {
+                                here = Cow::Borrowed(&[]);
+                                all = Cow::Borrowed(&[]);
+                            }
                         }
                     }
                     if tgt.is_empty() && here.len() == 1 {
@@ -10525,6 +10663,34 @@ fn self_target_where(
         depth += 1;
     }
     stub
+}
+
+/// D-1230: the functions of a file by id, the labels of its nodes, and the last two segments of
+/// each import, where a type that `import static`, `using static` or `import Obj._` names is.
+struct FileNames<'r> {
+    fns: HashSet<&'r str>,
+    labels: HashMap<&'r str, &'r str>,
+    imported: HashSet<&'r str>,
+}
+
+fn file_names_of(r: &Result) -> FileNames<'_> {
+    let mut names = FileNames {
+        fns: HashSet::default(),
+        labels: HashMap::default(),
+        imported: HashSet::default(),
+    };
+    for n in &r.nodes {
+        names.labels.insert(&n.id, &n.label);
+        if n.label.ends_with("()") {
+            names.fns.insert(&n.id);
+        }
+    }
+    let wild = r.java_ovl.iter().filter_map(|s| s.strip_prefix("w "));
+    for spec in r.imps.iter().map(|i| i.spec.as_str()).chain(wild) {
+        let spec = spec.trim_end_matches(['*', '_', '.']);
+        names.imported.extend(spec.rsplit('.').take(2));
+    }
+    names
 }
 
 /// graphify-rs-0gc.25: the class `cls` and every base reached over resolved inherits and
