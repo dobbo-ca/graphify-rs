@@ -123,7 +123,7 @@ impl Builder {
             match n.kind() {
                 "function_declaration" => self.kt_func(n, src),
                 "class_declaration" | "object_declaration" => self.kt_type(n, err, None, src),
-                "type_alias" => self.kt_alias(n, src),
+                "type_alias" => self.kt_alias(n, true, src),
                 // graphify-rs-0gc.43 (D-110): a top-level initializer belongs to the file.
                 "property_declaration" => {
                     let file_id = self.file_id.clone();
@@ -275,7 +275,7 @@ impl Builder {
                     "class_declaration" | "object_declaration" => {
                         self.kt_type(m, err, Some(scope), src);
                     }
-                    "type_alias" => self.kt_alias(m, src),
+                    "type_alias" => self.kt_alias(m, false, src),
                     "enum_entry" => self.kt_enum_entry(type_id, m, scope, src),
                     "companion_object" => {
                         // Its members belong to the enclosing type.
@@ -368,8 +368,9 @@ impl Builder {
         }
     }
 
-    /// D-124: a `typealias` is a type node; its right-hand side is not walked.
-    fn kt_alias(&mut self, n: Node<'_>, src: &[u8]) {
+    /// D-124: a `typealias` is a type node. A file-level one (`top`) references the types its
+    /// target names (upstream #6221).
+    fn kt_alias(&mut self, n: Node<'_>, top: bool, src: &[u8]) {
         // The grammar may name the alias by field or leave it as the first identifier.
         let mut name = field_text(n, "name", src);
         if name.is_empty() {
@@ -381,6 +382,48 @@ impl Builder {
         }
         let id = self.id(&[&name]);
         self.def(&id, &name, &name, line(n));
+        if top {
+            self.kt_alias_target(&id, &name, n, src);
+        }
+    }
+
+    /// The `references` of the alias `name`, when its target is a plain or nullable type.
+    fn kt_alias_target(&mut self, id: &str, name: &str, n: Node<'_>, src: &[u8]) {
+        let typed = |k: &str| matches!(k, "user_type" | "nullable_type");
+        fn find<'t>(n: Node<'t>, want: &dyn Fn(&str) -> bool) -> Option<Node<'t>> {
+            (0..n.named_child_count())
+                .filter_map(|i| n.named_child(i))
+                .find(|c| want(c.kind()))
+        }
+        let Some(mut target) = find(n, &typed) else {
+            return;
+        };
+        if target.kind() == "nullable_type" {
+            let Some(inner) = find(target, &|k| k == "user_type") else {
+                return;
+            };
+            target = inner;
+        }
+        // `other.Repository` must not bind to a local `Repository`.
+        if (0..target.child_count()).any(|i| target.child(i).is_some_and(|c| c.kind() == ".")) {
+            return;
+        }
+        let mut skip =
+            list_type_params(n, "type_parameters", &HashSet::default(), src).into_owned();
+        skip.insert(name.to_string());
+        let first = self.res.type_refs.len();
+        self.kt_type_refs(id, Some(target), &skip, src);
+        let outer = kt_split(&kt_type_path(target, src)).1.to_string();
+        let mut outer_seen = false;
+        for r in &mut self.res.type_refs[first..] {
+            r.loc = line(n);
+            // The walk records the outer type first.
+            if !outer_seen && *r.name == *outer {
+                outer_seen = true;
+            } else {
+                r.context = "generic_arg".into();
+            }
+        }
     }
 
     /// Go `ktMember` records a method scoped under `owner_id` (a type or an enum entry with an

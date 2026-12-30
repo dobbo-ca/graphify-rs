@@ -227,3 +227,81 @@ fn test_powershell_differences() {
         ["A references Foo [field]", "A references Red [field]"]
     );
 }
+
+/// `source relation target` by label of the `calls` edges, the functions of all files.
+fn scoped_calls(files: &[(&str, &str)]) -> (Vec<String>, Vec<String>) {
+    let results: Vec<_> = files
+        .iter()
+        .map(|(f, s)| crate::extract::file_from_bytes(f, s.as_bytes()))
+        .collect();
+    let names: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
+    let x = crate::extract::resolve(&results, &names, 1);
+    let label = |id: &str| {
+        let node = x.nodes.iter().find(|n| n.id == id);
+        node.map_or_else(|| format!("!{id}"), |n| n.label.to_string())
+    };
+    let mut calls: Vec<String> = (x.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| format!("{} {}", label(&e.source), label(&e.target)))
+        .collect();
+    calls.sort();
+    let mut functions: Vec<String> = (x.nodes.iter())
+        .filter(|n| n.label.ends_with("()"))
+        .map(|n| n.label.to_string())
+        .collect();
+    functions.sort();
+    (calls, functions)
+}
+
+/// Upstream #6128: a scope modifier is no part of a function's name.
+#[test]
+fn scope_modifiers_are_stripped() {
+    for scope in ["global", "local", "script", "private", "SCRIPT"] {
+        let src = format!(
+            "function {scope}:Write-Log {{ param($m) $m }}\nfunction Start-Work {{ Write-Log 'hi' }}\n\
+             function Stop-Work {{ script:Start-Work }}\n"
+        );
+        let (calls, functions) = scoped_calls(&[("a.ps1", &src)]);
+        assert_eq!(
+            calls,
+            ["Start-Work() Write-Log()", "Stop-Work() Start-Work()"],
+            "{scope}"
+        );
+        assert!(
+            functions.contains(&"Write-Log()".to_string()),
+            "{functions:?}"
+        );
+    }
+    let (calls, _) = scoped_calls(&[
+        ("log.ps1", "function script:Write-Log { param($m) $m }\n"),
+        ("run.ps1", ". .\\log.ps1\nfunction Go { Write-Log 'x' }\n"),
+    ]);
+    assert_eq!(calls, ["Go() Write-Log()"]);
+    let (_, functions) = scoped_calls(&[("a.ps1", "function script: { 1 }\n")]);
+    assert_eq!(functions, ["script:()"]);
+}
+
+#[test]
+fn global_twin_keeps_its_name() {
+    let global = "function global:Helper { 1 }\n";
+    let script = "function Helper { 2 }\n";
+    let calls = "function A { Helper }\nfunction B { global:Helper }\n";
+    for src in [
+        format!("{global}{script}{calls}"),
+        format!("{script}{global}{calls}"),
+        format!("begin {{\n{script}}}\n{global}{calls}"),
+    ] {
+        let (got, _) = scoped_calls(&[("a.ps1", &src)]);
+        assert_eq!(got, ["A() Helper()", "B() global:Helper()"], "{src}");
+    }
+    for inside in [
+        "function Outer { function Helper { 2 } }\n",
+        "class C { [void] M() { } }\n& { function Helper { 2 } }\n",
+    ] {
+        let (_, functions) = scoped_calls(&[("a.ps1", &format!("{global}{inside}"))]);
+        assert!(
+            !functions.contains(&"global:Helper()".to_string()),
+            "{inside}: {functions:?}"
+        );
+    }
+}

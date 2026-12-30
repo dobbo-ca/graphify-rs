@@ -184,3 +184,30 @@ fn extern_c_header_routes_to_cpp_and_typedef_is_a_node() {
         &[["c.h", "ctx"], ["c.h", "ctx_t"]],
     );
 }
+
+/// Upstream #6221: a file-level Kotlin `typealias` references the types its target names.
+#[test]
+fn kotlin_typealias_references_its_target() {
+    let src = "class Repository\nclass Box<T>\ntypealias Repo = Repository\n\
+        typealias OptRepo = Repository?\ntypealias RepoList = List<Repository>\n\
+        typealias RemoteRepo = other.Repository\ntypealias BoxAlias<T> = Box<T>\n\
+        typealias Self = Self\n";
+    let res = crate::extract::file_from_bytes("A.kt", src.as_bytes());
+    let mut got: Vec<String> = res
+        .type_refs
+        .iter()
+        .map(|r| {
+            let from = res.nodes.iter().find(|n| n.id == r.from_id).unwrap();
+            format!("{} {} {} {}", from.label, r.name, r.context, r.loc)
+        })
+        .collect();
+    got.sort();
+    let want = [
+        "BoxAlias Box  L7",
+        "OptRepo Repository  L4",
+        "Repo Repository  L3",
+        "RepoList Repository generic_arg L5",
+    ];
+    assert_eq!(got, want);
+    assert!(!res.nodes.iter().any(|n| n.label == "T"));
+}

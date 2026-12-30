@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use crate::extract::cpp::blank_cpp_export_macros;
-use crate::extract::cpp_blank::{blank_decl_macros, blank_define_comments};
+use crate::extract::cpp_blank::{blank_decl_macros, blank_define_comments, blank_qml_macros};
 use crate::extract::file_from_bytes;
 
 fn labels(rel: &str, src: &str) -> BTreeSet<String> {
@@ -194,4 +194,67 @@ fn define_comment_markers_in_strings_comments_and_other_directives_stay() {
 fn a_define_comment_does_not_hide_the_function_after_it() {
     let src = "#define RUN(x) \\\n  do { \\\n    run(x); /* c */ \\\n  } while(0)\ninline void real_function() {}\n";
     assert!(labels("c.hpp", src).contains("real_function()"));
+}
+
+#[test]
+fn qml_macros_are_blanked_in_code_only() {
+    let qml = |s: &str| {
+        let out = blank_qml_macros(s.as_bytes()).unwrap_or_else(|| s.as_bytes().to_vec());
+        assert_eq!(out.len(), s.len());
+        String::from_utf8(out).unwrap()
+    };
+    for line in [
+        "  QML_ELEMENT",
+        "QML_UNCREATABLE(\"a (b) \\\" )\");",
+        "\tQML_NAMED_ELEMENT(Foo) ;",
+    ] {
+        for tail in ["", "\r", " // exposed", " /* x */"] {
+            let src = format!("{line}{tail}\nint x;\n");
+            let want = format!("{}{tail}\nint x;\n", " ".repeat(line.len()));
+            assert_eq!(qml(&src), want);
+        }
+    }
+    for src in [
+        "// QML_ELEMENT\n",
+        "/*\nQML_ELEMENT\n*/\n",
+        "const char *s = R\"(\nQML_ELEMENT\n)\";\n",
+        "#define QML_THING\n",
+        "int x = QML_VALUE;\n",
+        "QML_FOO(a) void keep();\n",
+        "QML_ELEMENT void keep();\n",
+        "QML_ELEMENTS\n",
+    ] {
+        assert_eq!(qml(src), src);
+    }
+}
+
+/// #1010: the class around the macros keeps its name and its methods.
+#[test]
+fn qml_class_keeps_its_members() {
+    for (macro_line, end) in [("QML_ELEMENT", "\n"), ("QML_ELEMENT // exposed", "\r\n")] {
+        let src = [
+            "class Backend final : public QObject {",
+            "    Q_OBJECT",
+            macro_line,
+            "    QML_UNCREATABLE(\"Backend is provided by the application (see main).\")",
+            "    Q_PROPERTY(QString name READ name CONSTANT)",
+            "    Q_PROPERTY(QString path READ path NOTIFY pathChanged)",
+            "public:",
+            "    QString name() const { return name_; }",
+            "    Q_INVOKABLE void save();",
+            "signals:",
+            "    void pathChanged();",
+            "};",
+            "",
+        ]
+        .join(end);
+        crate::extract::kinds::register_kinds();
+        let nodes = file_from_bytes("Backend.h", src.as_bytes()).nodes;
+        let at = |label: &str| {
+            let n = nodes.iter().find(|n| n.label == label);
+            n.map(|n| n.source_location.to_string())
+        };
+        assert_eq!(at("Backend").as_deref(), Some("L1"), "{nodes:?}");
+        assert_eq!(at("Backend.name()").as_deref(), Some("L8"), "{nodes:?}");
+    }
 }
