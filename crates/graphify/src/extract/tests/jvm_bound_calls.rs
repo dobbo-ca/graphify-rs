@@ -299,3 +299,15 @@ fn test_hostile_wide_bases() {
     );
     timed("d.kt", wide);
 }
+
+/// In `new Repo { ... }`, `super` is Repo itself, not a base of it.
+#[test]
+fn test_scala_super_in_an_anonymous_class() {
+    let src = "class Base { def save(i: Int): Int = i }
+class Repo extends Base { override def save(i: Int): Int = 2 }
+class D { def run() = new Repo { def go() = super.save(1) } }
+class E extends Repo { def run() = super.save(1) }
+";
+    assert_eq!(targets("app.scala", src, "D.run()"), ["Repo.save()"]);
+    assert_eq!(targets("app.scala", src, "E.run()"), ["Repo.save()"]);
+}

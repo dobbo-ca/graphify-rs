@@ -428,9 +428,10 @@ impl<'t> Scopes<'t> {
                     return typed(self.in_scope(call, &name, src));
                 }
                 let mut own = self.instance(call)?;
-                // Inside `new Repo { ... }`, `this` is that Repo, unless the body declares the
+                // Inside `new Repo { ... }`, `this` and `super` start at that Repo, unless the body declares the
                 // method itself: that one has no node.
-                if own.kind() == "instance_expression" {
+                let anonymous = own.kind() == "instance_expression";
+                if anonymous {
                     let body = kids(own).filter(|c| BODIES.contains(&c.kind()));
                     let declares = body
                         .into_iter()
@@ -440,7 +441,8 @@ impl<'t> Scopes<'t> {
                     }
                     own = self.made(Some(own), src)?;
                 }
-                Some((own, name == "super"))
+                // The Repo of `new Repo { ... }` is what `super` means: its own is not skipped.
+                Some((own, name == "super" && !anonymous))
             }
             "field_expression" => {
                 let value = recv.child_by_field_name("value")?;
