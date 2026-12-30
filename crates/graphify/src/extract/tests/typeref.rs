@@ -125,3 +125,81 @@ fn a_cyrillic_type_binds_to_its_own_name_only() {
     ]);
     assert!(has(&r, "b.vb:Sale", "a.vb:Заказ"), "{r:?}");
 }
+
+/// The review cases: each of these bound before the qualifier counted.
+#[test]
+fn a_written_path_that_is_no_suffix_of_the_definition() {
+    let r = refs(&[
+        (
+            "conn.h",
+            "namespace lib { inline namespace v1 { struct Conn { int fd; }; } }\n\
+             namespace impl { struct Sock { int s; }; }\n\
+             namespace api { using impl::Sock; }\n\
+             struct Base { struct Iter { int i; }; };\nstruct Derived : Base { int d; };\n",
+        ),
+        (
+            "use.cc",
+            "using D = Base;\nvoid f(lib::Conn* c) {}\nvoid v(lib::v1::Conn* c) {}\n\
+             void g(api::Sock* c) {}\nvoid h(Derived::Iter* c) {}\nvoid k(D::Iter* c) {}\n",
+        ),
+    ]);
+    for (from, to) in [
+        ("f", "Conn"),
+        ("v", "Conn"),
+        ("g", "Sock"),
+        ("h", "Iter"),
+        ("k", "Iter"),
+    ] {
+        let (from, to) = (format!("use.cc:{from}()"), format!("conn.h:{to}"));
+        assert!(has(&r, &from, &to), "{from} {to} {r:?}");
+    }
+}
+
+#[test]
+fn a_nested_class_defined_out_of_line() {
+    let r = refs(&[(
+        "widget.cc",
+        "class Widget { public: class Impl; };\n\
+         class Widget::Impl { public: struct Node { int n; }; int x; };\n\
+         void useImpl(Widget::Impl* i) {}\nvoid useNode(Widget::Impl::Node* i) {}\n",
+    )]);
+    assert!(has(&r, "widget.cc:useImpl()", "widget.cc:Impl"), "{r:?}");
+    assert!(has(&r, "widget.cc:useNode()", "widget.cc:Node"), "{r:?}");
+}
+
+#[test]
+fn a_type_nested_in_a_specialization() {
+    let primary = "template <class T> struct Traits { struct State { T t; }; };\n";
+    let special = "template <> struct Traits<int> { struct State { int x; }; };\n";
+    let use_ = (
+        "use.cc",
+        "void f(Traits<int>::State* s) {}\nvoid g(Traits<char>::State* s) {}\n",
+    );
+    let r = refs(&[("a.hpp", primary), ("b.hpp", special), use_]);
+    assert!(has(&r, "use.cc:f()", "b.hpp:State"), "{r:?}");
+    assert!(!has(&r, "use.cc:f()", "a.hpp:State"), "{r:?}");
+    assert!(has(&r, "use.cc:g()", "a.hpp:State"), "{r:?}");
+    let forward = "template <class T> struct Traits;\n";
+    let r = refs(&[("a.hpp", forward), ("b.hpp", special), use_]);
+    assert!(has(&r, "use.cc:f()", "b.hpp:State"), "{r:?}");
+}
+
+/// Sizes that take minutes when a reference scans every path or copies a whole alias.
+#[test]
+fn qualified_lookups_stay_linear() {
+    let n = 20_000;
+    let mut src: String = (0..n)
+        .map(|i| format!("namespace n{i}{{typedef int X;}}\n"))
+        .collect();
+    src.push_str(&format!(
+        "namespace a={};\nstruct S{{\n",
+        "b".repeat(200_000)
+    ));
+    for i in 0..n {
+        src.push_str(&format!("z::X f{i}; a::X g{i};\n"));
+    }
+    src.push_str("};\n");
+    let start = std::time::Instant::now();
+    refs(&[("big.cc", &src)]);
+    assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+}

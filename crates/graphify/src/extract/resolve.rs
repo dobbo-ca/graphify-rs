@@ -1523,6 +1523,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     // Upstream `_is_type_like_definition`: every sourced code node whose label has no `(` and no
     // `.` is one (a struct field too), by its label without punctuation.
     let type_like: OnceLock<HashMap<String, Vec<(&str, &str)>>> = OnceLock::new();
+    let qual_index = OnceLock::new();
     let rb_consts: OnceLock<RbConsts> = OnceLock::new();
     // #869: the namespace of each PHP type that has one.
     let php_ns: OnceLock<HashMap<&str, &str>> = OnceLock::new();
@@ -1842,7 +1843,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 .map(|ids| disambiguate(&ids, &t.file, &id_file, &imported));
             let c_fam = is_c_source(&ext) || is_c_header(&ext);
             // #932: a C++ base with the arguments of a specialization is that.
-            let spec = if c_fam && t.qual.ends_with('>') {
+            let spec = if c_fam && t.relation == "inherits" && t.qual.ends_with('>') {
                 cpp.base_spec(&t.qual)
             } else {
                 None
@@ -2022,16 +2023,12 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                 stub_only = id.is_empty();
                 tgt = id;
             } else if cpp_qual {
-                let wanted = format!("{}::{}", t.qual, t.name);
-                let tl = type_like.get_or_init(type_like_of);
-                let all = tl.get(&label_name(&name)).map_or(&[][..], Vec::as_slice);
-                let hits = all
-                    .iter()
-                    .filter(|(id, file)| cpp.is_qualified(id, &wanted, *file == t.file.as_str()));
-                let (own, other): (Vec<_>, Vec<_>) = hits.partition(|(_, f)| *f == t.file.as_str());
-                if let [(id, _)] = if own.is_empty() { &other[..] } else { &own[..] } {
-                    tgt = (*id).to_string();
-                }
+                let index = qual_index.get_or_init(|| {
+                    let tl = type_like.get_or_init(type_like_of);
+                    cpp.qual_index(tl.values().flatten().copied())
+                });
+                let hit = cpp.qualified_target(index, &t.qual, &t.name, &t.file);
+                tgt = hit.unwrap_or_default().to_string();
                 stub_only = true;
             } else if let Some(id) = written.and_then(|w| w.get(&at)) {
                 stub_only = id.is_empty();

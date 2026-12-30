@@ -16,6 +16,7 @@ use super::cpp_blank::{
     Excluded, blank_decl_macros, blank_define_comments, blank_qml_macros, cond_views, find,
     has_cuda_specifier,
 };
+use super::cpp_resolve::CPP_QUALIFIER_MAX;
 use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::idutil::make_id;
@@ -55,6 +56,8 @@ struct Cpp {
     scope: String,
     /// The full path of that type (`ns::Outer::Inner`).
     tpath: String,
+    /// D-1141: `tpath` with the scopes that out-of-line class definitions write.
+    qpath: String,
 }
 
 /// A namespace or file scope variable waiting for the end of the file, like a `LateField`.
@@ -77,6 +80,7 @@ struct LateNested {
     outer_id: String,
     outer_key: String,
     outer_path: String,
+    outer_qpath: String,
     start: u32,
     end: u32,
     t_params: HashSet<String>,
@@ -205,6 +209,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             late_nested: VecDeque::new(),
             scope: String::new(),
             tpath: String::new(),
+            qpath: String::new(),
         };
 
         c.cpp_items(root, src);
@@ -595,7 +600,7 @@ impl Cpp {
             if !path.is_empty() {
                 path.push_str("::");
             }
-            self.b.res.cpp_types.push(format!("Q\t{id}\t{path}{name}"));
+            self.b.res.cpp_types.push(format!("QN\t{id}\t{path}{name}"));
         }
     }
 
@@ -848,14 +853,9 @@ impl Cpp {
                 let (mut name, mut scopes, mut plain) = (t, Vec::new(), true);
                 while name.kind() == "qualified_identifier" {
                     if let Some(s) = name.child_by_field_name("scope") {
-                        let s = match s.kind() {
-                            "namespace_identifier" | "type_identifier" => Some(s),
-                            "template_type" => s.child_by_field_name("name"),
-                            _ => None,
-                        };
-                        match s.map(|s| node_text(s, src)) {
-                            Some(s) if !self.t_params.contains(&*s) => scopes.push(s),
-                            _ => plain = false,
+                        match self.cpp_scope_name(s, src) {
+                            Some(s) => scopes.push(s),
+                            None => plain = false,
                         }
                     }
                     let Some(next) = name.child_by_field_name("name") else {
@@ -877,6 +877,26 @@ impl Cpp {
                 self.cpp_template_args(id, t, src, loc);
             }
             _ => {}
+        }
+    }
+
+    /// D-1141: a scope of a qualified type name. A specialization keeps its arguments
+    /// (`Traits<int>`), one that names a template parameter does not; `None` for a template
+    /// parameter and for no plain name.
+    fn cpp_scope_name(&self, s: Node<'_>, src: &[u8]) -> Option<String> {
+        let param = |w: &str| self.t_params.contains(w);
+        match s.kind() {
+            "namespace_identifier" | "type_identifier" => {
+                let s = node_text(s, src);
+                (!param(&s)).then(|| s.into_owned())
+            }
+            "template_type" => match cpp_template_name(Some(s), src) {
+                Some(full) if !cpp_words(&full).any(param) => Some(full),
+                _ => s
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, src).into_owned()),
+            },
+            _ => None,
         }
     }
 
@@ -926,6 +946,10 @@ impl Cpp {
                 let Some(Some(target)) = found.get(head) else {
                     break;
                 };
+                // Every reference holds a copy: a long target stays as written.
+                if target.len() + rest.len() > CPP_QUALIFIER_MAX {
+                    break;
+                }
                 q = format!("{target}{rest}");
             }
             if q == "std" || q.starts_with("std::") {
@@ -1075,6 +1099,28 @@ impl Cpp {
             path.push_str("::");
         }
         path.push_str(&name);
+        // D-1141: `class Widget::Impl {..}` is `Widget::Impl`, not `Impl`.
+        let mut qpath = match outer {
+            None => self.nsp.join("::"),
+            Some(_) => self.qpath.clone(),
+        };
+        let mut written = n.child_by_field_name("name");
+        while let Some(x) = written.filter(|x| x.kind() == "qualified_identifier") {
+            if let Some(s) = x
+                .child_by_field_name("scope")
+                .and_then(|s| self.cpp_scope_name(s, src))
+            {
+                if !qpath.is_empty() {
+                    qpath.push_str("::");
+                }
+                qpath.push_str(&s);
+            }
+            written = x.child_by_field_name("name");
+        }
+        if !qpath.is_empty() {
+            qpath.push_str("::");
+        }
+        qpath.push_str(&name);
         let type_id = match outer {
             None => {
                 let id = self.b.id(&[&name]);
@@ -1114,7 +1160,7 @@ impl Cpp {
         };
 
         // D-1141: the qualified name a written `A::T` is compared with.
-        self.b.res.cpp_types.push(format!("Q\t{type_id}\t{path}"));
+        self.b.res.cpp_types.push(format!("QN\t{type_id}\t{qpath}"));
 
         for i in 0..n.named_child_count() {
             let Some(c) = n.named_child(i) else { continue };
@@ -1164,6 +1210,7 @@ impl Cpp {
             // D-260: each definition of a class, by its full path.
             self.b.res.cpp_types.push(format!("K\t{path}"));
             let saved_path = std::mem::replace(&mut self.tpath, path);
+            let saved_qpath = std::mem::replace(&mut self.qpath, qpath);
             let saved = std::mem::replace(&mut self.scope, key);
             if n.kind() == "enum_specifier" {
                 self.cpp_enumerators(body, &type_id, src);
@@ -1171,6 +1218,7 @@ impl Cpp {
             self.cpp_members(body, &type_id, &name, src);
             self.scope = saved;
             self.tpath = saved_path;
+            self.qpath = saved_qpath;
         }
         Some(type_id)
     }
@@ -1563,6 +1611,7 @@ impl Cpp {
             outer_id: outer_id.to_string(),
             outer_key: self.scope.clone(),
             outer_path: self.tpath.clone(),
+            outer_qpath: self.qpath.clone(),
             start: spec.start_byte(),
             end: spec.end_byte(),
             t_params: self.t_params.clone(),
@@ -1790,6 +1839,7 @@ impl Cpp {
             };
             let t = std::mem::replace(&mut self.t_params, ln.t_params);
             self.tpath = ln.outer_path;
+            self.qpath = ln.outer_qpath;
             let inner = self.cpp_type_in(spec, src, Some(&ln.outer_key));
             self.t_params = t;
             if let Some(inner_id) = inner {
