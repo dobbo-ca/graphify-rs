@@ -3088,7 +3088,9 @@ fn py_reordered(
         }
         // Rebound only in another branch than the import's: either may be bound.
         // ponytail: each import reads every binding again, so not for a name bound over 64 times.
+        // CPython takes no more than 100 levels of indentation (#1048).
         let branch = all.len() <= 64
+            && all.iter().all(|b| b.place.parts.len() <= 100)
             && all.iter().filter(|b| of(b) == Some(PY_REBOUND)).any(|i| {
                 let same = all.iter().filter(|b| !i.place.other_branch(&b.place));
                 !one(same.cloned().collect()).contains_key(&(i.at, name.clone()))
@@ -3172,10 +3174,10 @@ struct PyPlace {
 impl PyPlace {
     /// Whether `other` is in another branch of an `if` or `match` around this place.
     fn other_branch(&self, other: &Self) -> bool {
-        self.parts.iter().any(|&(st, own)| {
-            matches!(own, PyPart::Branch(_))
-                && (other.parts.iter()).any(|&(o, part)| o == st && part != own)
-        })
+        // Both run outermost first, and past the first difference no statement is shared (#1048).
+        (self.parts.iter().zip(&other.parts))
+            .find(|(a, b)| a != b)
+            .is_some_and(|(&(st, own), &(o, _))| st == o && matches!(own, PyPart::Branch(_)))
     }
 }
 

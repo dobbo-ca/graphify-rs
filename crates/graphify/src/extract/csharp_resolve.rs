@@ -73,6 +73,8 @@ pub(crate) struct CsIndex<'a> {
     nested_ids: HashSet<String>,
     /// #930: the method of a nested type -> its file
     nested_method: HashMap<&'a str, &'a str>,
+    /// the names of top-level types declared with more than one arity (`R` and `R<T>`)
+    mixed: HashSet<String>,
     /// name -> files with a nested type of it
     nested_in: HashMap<String, Vec<String>>,
     /// generic type ids an in-file stub hides
@@ -245,6 +247,7 @@ pub(crate) fn new_cs_index<'a>(
         nested_ids: HashSet::default(),
         nested_method: HashMap::default(),
         nested_in: HashMap::default(),
+        mixed: HashSet::default(),
         shadow: HashSet::default(),
         stubs: HashSet::default(),
         owner,
@@ -289,6 +292,7 @@ pub(crate) fn new_cs_index<'a>(
     // One upstream node per namespace, arity.
     let mut decls: HashMap<String, usize> = HashMap::default();
     let mut seen: HashSet<String> = HashSet::default();
+    let mut arities: HashMap<String, String> = HashMap::default();
     // #349: namespace and path of a nested type, without arities -> (its id, its path) of each.
     let mut paths: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
     for r in results {
@@ -443,6 +447,9 @@ pub(crate) fn new_cs_index<'a>(
                     vals.push(val);
                 }
             }
+            arities
+                .entry(id.to_string())
+                .or_insert_with(|| arity.to_string());
             if seen.insert(format!("{id} {ns}{arity}")) {
                 *decls.entry(id.to_string()).or_default() += 1;
             }
@@ -570,6 +577,9 @@ pub(crate) fn new_cs_index<'a>(
     for (name, ids) in &mut x.by_name {
         // Go `slices.SortStableFunc` by file.
         ids.sort_by_key(|a| text(id_file, a));
+        if ids.iter().any(|i| arities.get(i) != arities.get(&ids[0])) {
+            x.mixed.insert(name.clone());
+        }
         for id in ids.iter() {
             let k = format!("{name}\0{}", text(&x.ns, id));
             if !x.upper.get(id).copied().unwrap_or(false) {
@@ -891,8 +901,8 @@ impl CsIndex<'_> {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
             let (t, conf) = self.bind_new(m, file, callee, prefix, enc);
-            if t == enc {
-                // Upstream's contains edge wins.
+            // #1036: a `new` does not say its arity: inside `R`, it can make the `R<T>`.
+            if t == enc && self.mixed.contains(callee) {
                 return (String::new(), conf);
             }
             return (t, conf);
