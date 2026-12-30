@@ -182,3 +182,36 @@ fn a_chain_stops_at_a_wrapper_between_steps_and_past_sixteen_methods() {
         assert_eq!(calls(&[("src/lib.rs", &src)], &["m"]), want, "{src}");
     }
 }
+
+/// Review of #1041: a hop must not be surer than a typed receiver.
+#[test]
+fn a_hop_that_rustc_may_pick_otherwise_makes_no_edge() {
+    let types = "pub struct S;\npub struct A;\npub struct B;\nimpl A { pub fn m(&self) {} }\nimpl B { pub fn m(&self) {} }\n";
+    let a = format!(
+        "{types}pub trait Tr {{ fn h(&self) -> B {{ B }} }}\nimpl Tr for S {{}}\nimpl S {{ pub fn h(&mut self) -> A {{ A }} }}\n"
+    );
+    for lib in [
+        "pub mod a;\nuse crate::a::S;\nfn u() { use crate::a::Tr; S {}.h().m(); }\n",
+        "pub mod a;\nmod t { use crate::a::S; use crate::a::Tr; fn u() { S {}.h().m(); } }\n",
+    ] {
+        let got = calls(&[("src/a.rs", &a), ("src/lib.rs", lib)], &["m"]);
+        assert_eq!(got, [""; 0], "{lib}");
+    }
+    for body in [
+        // `&mut self` takes the `&mut self` default first.
+        "trait Tr { fn h(&mut self) -> B { B } }\nimpl Tr for S {}\nimpl S { fn h(&self) -> A { A } fn go(&mut self) { self.h().m(); } }",
+        "trait Tr { fn h(&mut self) -> B { B } }\nimpl Tr for S {}\nimpl S { fn h(&self) -> A { A } }\nfn u() { (&mut S {}).h().m(); }",
+        // `Arc` answers `as_ref` itself.
+        "impl AsRef<A> for S { fn as_ref(&self) -> &A { todo!() } }\nimpl S { fn go(self: std::sync::Arc<Self>) { self.as_ref().m(); } }",
+        // `R` is `Pg` here, which has its own `m`.
+        "pub trait Repo { fn m(&self); }\npub struct Pg;\nimpl Pg { pub fn m(&self) {} }\nimpl Repo for Pg { fn m(&self) {} }\npub struct Svc<R>(R);\nimpl<R: Repo> Svc<R> { pub fn new(r: R) -> Self { Svc(r) } pub fn repo(&self) -> &R { &self.0 } }\nfn u() { Svc::new(Pg).repo().m(); }",
+        "trait Repo { fn get(&self) -> A { A } }\nimpl Repo for S {}\nfn id<T: Repo>(t: T) -> T { t }\nfn u() { id(S).get().m(); }",
+    ] {
+        let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+        assert_eq!(got, [""; 0], "{body}");
+    }
+    // `&mut self` still takes the inherent `&mut self` method.
+    let body = "impl S { fn h(&mut self) -> A { A } fn go(&mut self) { self.h().m(); } }";
+    let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+    assert_eq!(got, ["S.go() -> A.m() EXTRACTED"]);
+}
