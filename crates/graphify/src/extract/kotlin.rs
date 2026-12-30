@@ -9,10 +9,12 @@ use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
 
+use super::bound_calls::Bound;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::golang::field_text;
 use super::kotlin_calls::{KtFile, KtNames, KtSig, call_line, lambda_call};
+use super::kotlin_chains::{KtChains, Site};
 use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Relation};
@@ -64,7 +66,10 @@ pub(crate) fn extract_kotlin(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::kotlin::language(), |root| {
         let mut b = Builder::new(rel);
         b.kt_file = KtFile::new(root, src);
+        b.kt_chains = KtChains::new(root, src);
         b.kt_top(root, false, src);
+        let ids = std::mem::take(&mut b.kt_ids);
+        b.flush_bound_calls(&ids, &HashSet::default());
         b.res
     })
 }
@@ -451,6 +456,7 @@ impl Builder {
                 src,
             ),
         );
+        self.kt_ids.insert(m.start_byte(), mid.clone());
         self.add_node(&mid, &format!("{owner_name}.{mname}()"), line(m));
         self.res.edges.push(Edge {
             source: owner_id.into(),
@@ -739,6 +745,24 @@ impl Builder {
                     if let Some(nm) = kt_nav_name(callee)
                         && owner != Some(&*node_text(nm, src))
                     {
+                        // D-1201: the resolver binds nothing for a call on a call result.
+                        let site = Site {
+                            names,
+                            property: &|p| scope.and_then(|s| s.declared(p)).cloned(),
+                            call: c,
+                        };
+                        let name = node_text(nm, src);
+                        if let Some(value) = callee.named_child(0)
+                            && let Some(decl) = self.kt_chains.target(value, &name, &site, src)
+                        {
+                            self.bound.push(Bound {
+                                caller: caller_id.to_string(),
+                                decl,
+                                name: name.into_owned(),
+                                loc: line(c),
+                                call: None,
+                            });
+                        }
                         let mut recv = recv_text(Some(callee), Some(nm), src);
                         // D-566: `!rule.ready()` parses as `(!rule).ready()`: a prefix operator is
                         // applied to the result.
@@ -1239,7 +1263,12 @@ fn kt_rebinds_this(lambda: Node<'_>, src: &[u8]) -> bool {
         p = x.parent();
     }
     let Some(call) = p else { return false };
-    let head = src[call.start_byte() as usize..lambda.start_byte() as usize].trim_ascii_end();
+    kt_rebinds(&src[call.start_byte() as usize..lambda.start_byte() as usize])
+}
+
+/// Whether a lambda with `head` of its call before it rebinds `this`.
+pub(super) fn kt_rebinds(head: &[u8]) -> bool {
+    let head = head.trim_ascii_end();
     head.starts_with(b"with(") || [&b".apply"[..], b".run"].iter().any(|f| head.ends_with(f))
 }
 
@@ -1278,7 +1307,7 @@ fn kt_body(fun: Node<'_>) -> Option<Node<'_>> {
 
 /// Go `ktNavName`: the trailing member name of a navigation_expression (`a.b.c` -> `c`), its
 /// last identifier child.
-fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
     (0..n.child_count())
         .filter_map(|i| n.child(i))
         .rfind(|c| c.kind() == "identifier")
@@ -1353,7 +1382,7 @@ fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
 }
 
 /// The path of a user_type without its package and type arguments (`a.b.C<D>.E` -> `C.E`).
-fn kt_type_path(t: Node<'_>, src: &[u8]) -> String {
+pub(super) fn kt_type_path(t: Node<'_>, src: &[u8]) -> String {
     let segs: Vec<_> = (0..t.named_child_count())
         .filter_map(|i| t.named_child(i))
         .filter(|c| c.kind() == "identifier")

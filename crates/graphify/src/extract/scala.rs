@@ -11,10 +11,12 @@ use arborist::Node;
 
 use gostd::strings::trim_space;
 
+use super::bound_calls::Bound;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
+use super::scala_receivers::Scopes;
 use crate::model::{Confidence, Edge, Relation, context_of, rel};
 
 /// Go `scalaCallKinds`, set by `register_kinds`.
@@ -33,7 +35,12 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
                 b.scala_item(n, &local, src);
             }
         }
-        b.flush_nested_calls();
+        // First, so that `drop_calls` moves the places of the calls it keeps.
+        b.scala_receivers(root, src);
+        let nested = b.flush_nested_calls();
+        let ids = std::mem::take(&mut b.scala.ids);
+        b.flush_bound_calls(&ids, &nested);
+        b.scala.ids = ids;
         b.scala_decide(root, &local, src);
         b.res
     })
@@ -102,6 +109,8 @@ pub(crate) struct ScalaRefs {
     /// The nested types of each name: the start byte and the name of the type around.
     decls: HashMap<String, Vec<(u32, String)>>,
     marks: Vec<ScalaMark>,
+    /// D-1200: each `x.m()` by the bytes of the call; `decl` is set when the file is read.
+    sites: Vec<(Span, Bound)>,
 }
 
 /// From a byte to a byte.
@@ -705,15 +714,51 @@ impl Builder {
                             self.nested
                                 .call_chain(caller_id, &scope, segs, calls, &name, line(c));
                         }
+                        let at = self.res.calls.len();
                         if record {
                             self.call_recv(caller_id, &name, &recv, line(c));
                         }
+                        let site = Bound {
+                            caller: caller_id.to_string(),
+                            decl: 0,
+                            name: name.into_owned(),
+                            loc: line(c),
+                            call: (self.res.calls.len() > at).then_some(at),
+                        };
+                        self.scala
+                            .sites
+                            .push(((c.start_byte(), c.end_byte()), site));
                     }
                 }
                 _ => {}
             }
             true
         });
+    }
+
+    /// D-1200: keeps the calls whose receiver a class of the file types. One [`Scopes`] reads
+    /// each scope of the file once.
+    fn scala_receivers(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut calls = HashMap::default();
+        let mask = *SCALA_CALL_KINDS.get().expect("register_kinds");
+        walk_kinds(Some(root), mask, |c| {
+            calls.insert((c.start_byte(), c.end_byte()), c);
+            true
+        });
+        let mut scopes = Scopes::new(root);
+        for (at, mut site) in std::mem::take(&mut self.scala.sites) {
+            let recv = calls.get(&at).and_then(|c| {
+                let mut f = c.child_by_field_name("function")?;
+                if f.kind() == "generic_function" {
+                    f = f.child_by_field_name("function")?;
+                }
+                Some((*c, f.child_by_field_name("value")?))
+            });
+            if let Some(decl) = recv.and_then(|(c, v)| scopes.target(c, v, &site.name, src)) {
+                site.decl = decl;
+                self.bound.push(site);
+            }
+        }
     }
 
     /// Go `scalaBases` records the first base as inherits and the rest as mixes_in.

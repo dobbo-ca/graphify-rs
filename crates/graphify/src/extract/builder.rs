@@ -64,6 +64,11 @@ pub(crate) struct Builder {
     pub(crate) stub_ids: RefCell<(usize, HashSet<String>)>,
     /// D-168: the nested types and method calls of a C# or Scala file.
     pub(crate) nested: super::nested_calls::Nested,
+    /// D-1200, D-1201: the calls bound to a method of this file.
+    pub(super) bound: Vec<super::bound_calls::Bound>,
+    /// The node of each Kotlin method, by the byte of its declaration.
+    pub(super) kt_ids: HashMap<u32, String>,
+    pub(super) kt_chains: super::kotlin_chains::KtChains,
     /// #864: the types and aliases of a Kotlin file.
     pub(super) kt_file: super::kotlin_calls::KtFile,
     /// D-566: the variables of a Java file.
@@ -99,6 +104,9 @@ impl Builder {
             raws: RefCell::default(),
             stub_ids: RefCell::default(),
             nested: super::nested_calls::Nested::default(),
+            bound: Vec::new(),
+            kt_ids: HashMap::default(),
+            kt_chains: super::kotlin_chains::KtChains::default(),
             kt_file: super::kotlin_calls::KtFile::default(),
             java_names: std::rc::Rc::default(),
             fields: Vec::new(),
