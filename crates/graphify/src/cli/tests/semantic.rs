@@ -676,6 +676,9 @@ fn test_embedded_image_is_cited_from_its_page() {
             ),
             ("docs/img/dia gram.png", "png"),
             ("docs/img/other.png", "png"),
+            // The heading `Install` holds the plain id of the page `guide_install.md`.
+            ("docs/guide.md", "# Guide\n\n## Install\n"),
+            ("docs/guide_install.md", "# Page\n\n![o](img/other.png)\n"),
             ("gen.py", "def gen():\n    pass\n"),
         ],
     );
@@ -723,8 +726,15 @@ fn test_embedded_image_is_cited_from_its_page() {
     );
     std::fs::write(root.join("graphify-out/.graphify_semantic.json"), cache).expect("write");
     cmd_update(&a, &mut out, &mut err).expect("update");
-    assert_eq!(
-        cited(&root),
-        [("docs_a".to_string(), "docs_img_dia_gram".to_string())]
+    let got = cited(&root);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got.contains(&("docs_a".into(), "docs_img_dia_gram".into())),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|(s, t)| s.starts_with("docs_guide_install_") && t == "docs_img_other"),
+        "{got:?}"
     );
 }

@@ -59,8 +59,8 @@ use super::rust::{
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily::{self, declared, has_ext, lang_ext, native_name};
 use crate::model::{
-    Confidence, Edge, Extraction, Loc, MEMBER_VALUE, Node, PY_VALUE, Relation, Text, context_of,
-    file_of, rel,
+    Confidence, Edge, Extraction, Loc, MEMBER_VALUE, NODE_KIND, Node, PY_VALUE, Relation, Text,
+    context_of, file_of, rel,
 };
 
 /// Go's `corpus map[string]bool` (only ever `true`): the slash-relative paths of the corpus.
@@ -10530,6 +10530,14 @@ pub(crate) fn bind_embeds(embeds: &[MdRef], nodes: &[Vec<Node>], edges: &mut Vec
     for n in nodes.iter().flatten().filter(|n| n.file_type == "image") {
         images.entry(&n.source_file).or_default().push(&n.id);
     }
+    // The page's id in the graph: `m.from_id` is the plain id, which another node holds when
+    // `idsalt` salted the page in its own copy of the results.
+    let pages: HashMap<&str, &str> = nodes
+        .iter()
+        .flatten()
+        .filter(|n| n.attributes.get(NODE_KIND).is_some_and(|k| k == "page"))
+        .map(|n| (n.source_file.as_str(), n.id.as_str()))
+        .collect();
     let corpus = Corpus {
         files: images.keys().map(|f| f.to_string()).collect(),
         ..Corpus::default()
@@ -10541,11 +10549,14 @@ pub(crate) fn bind_embeds(embeds: &[MdRef], nodes: &[Vec<Node>], edges: &mut Vec
         .collect();
     let mut out = Vec::new();
     for m in embeds {
+        let Some(&page) = pages.get(m.file.as_str()) else {
+            continue;
+        };
         let file = resolve_md_target(&m.file, &m.target, false, &corpus);
         for &id in images.get(file.as_str()).into_iter().flatten() {
-            if m.from_id != id && linked.insert((&m.from_id, id)) {
+            if page != id && linked.insert((page, id)) {
                 out.push(Edge {
-                    source: (&m.from_id).into(),
+                    source: page.into(),
                     target: id.into(),
                     relation: Relation::REFERENCES,
                     confidence: Confidence::EXTRACTED,
