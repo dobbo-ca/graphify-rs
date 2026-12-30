@@ -128,7 +128,7 @@ pub struct EdgeExtra {
     /// #872: upstream's `declared_predicates` of a Markdown reference, each as `predicate L3`,
     /// joined by a space. Set when the reference is resolved; graph.json alone holds it.
     pub predicates: Text,
-    /// Upstream's `also_seen`: the other lines of a Python caller that calls the same target.
+    /// Upstream's `also_seen`: the other lines of a caller that calls the same target (D-164).
     /// [`Graph::add_edge`] fills it; only graph.json holds it.
     pub also_seen: Vec<Loc>,
 }
@@ -190,13 +190,13 @@ pub fn context_of(s: &str) -> &'static str {
     .unwrap_or("")
 }
 
-/// Keeps the lines of `dup` on `kept`, the edge it repeats. Only for a Python call, as upstream:
-/// its other extractors give one call edge for each caller and target.
+/// Keeps the lines of `dup` on `kept`, the edge it repeats. Only for a call or an indirect call of
+/// Python, PHP and Blood, as upstream: its other extractors give one edge for each pair (D-164).
 fn note_call_site(kept: &mut Edge, dup: &Edge) {
     let file = kept.source_file;
-    if kept.relation != Relation::CALLS
+    if !matches!(kept.relation, Relation::CALLS | Relation::INDIRECT_CALL)
         || dup.source_file != file
-        || !matches!(crate::langfamily::lang_ext(file.as_str()), ".py" | ".pyi")
+        || !matches!(crate::langfamily::of(file.as_str()), "py" | "php" | "blood")
     {
         return;
     }

@@ -870,7 +870,7 @@ pub(crate) fn bind(
     let mut container: HashMap<&str, &str> = HashMap::default();
     // The namespace of a type that only an `impl` or a `fn Cart.new` of the file names.
     let mut owned: HashMap<&str, &str> = HashMap::default();
-    let mut existing: HashSet<(&str, &str)> = HashSet::default();
+    let mut existing: HashSet<(&str, &str, Loc)> = HashSet::default();
     for fact in results.iter().flat_map(|r| &r.blood_refs) {
         if let Some((id, namespace)) = fact.strip_prefix('\t').and_then(|f| f.split_once("\t.")) {
             owned.insert(id, namespace);
@@ -886,7 +886,7 @@ pub(crate) fn bind(
         } else if e.relation == Relation::CONTAINS && file.contains_key(to) {
             container.insert(to, from);
         } else if e.relation == Relation::CALLS || e.relation == Relation::INDIRECT_CALL {
-            existing.insert((from, to));
+            existing.insert((from, to, e.loc()));
         }
     }
 
@@ -908,7 +908,7 @@ pub(crate) fn bind(
     };
 
     let mut added = Vec::new();
-    let mut made: HashSet<(String, String)> = HashSet::default();
+    let mut made: HashSet<(String, String, Loc)> = HashSet::default();
     for r in results {
         for fact in &r.blood_refs {
             let f: Vec<&str> = fact.split('\t').collect();
@@ -947,8 +947,10 @@ pub(crate) fn bind(
                 target = choose(&candidates, caller);
             }
             let Some(target) = target else { continue };
-            if existing.contains(&(caller, target.as_str()))
-                || !made.insert((caller.into(), target.clone()))
+            let loc = at_line(at.parse().unwrap_or(0));
+            // One edge for each line: the model folds them into `also_seen`.
+            if existing.contains(&(caller, target.as_str(), loc))
+                || !made.insert((caller.into(), target.clone(), loc))
             {
                 continue;
             }
@@ -959,7 +961,7 @@ pub(crate) fn bind(
                 confidence: Confidence::INFERRED,
                 context: "call",
                 source_file: file_of(&r.file),
-                source_location: at_line(at.parse().unwrap_or(0)),
+                source_location: loc,
                 ..Edge::default()
             });
         }

@@ -32,9 +32,12 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::python::language(), |root| {
         let (py_singletons, py_objects) = py_singletons(root, src);
         let bindings = py_module_bindings(root, src);
+        let (py_mods, other) = py_modules(root, src).unzip();
+        let py_reordered = py_reordered(other.unwrap_or_default(), &bindings);
         let mut p = Py {
             b: Builder::new(rel),
-            py_mods: py_modules(root, src),
+            py_mods,
+            py_reordered,
             py_paths: py_module_paths(root, src),
             py_lost: py_lost_imports(&bindings),
             py_rebound: py_rebound_classes(root, src, &bindings),
@@ -48,7 +51,6 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             py_singletons,
             py_objects,
             py_fields: HashMap::default(),
-            js_linked: HashSet::default(),
             py_stubs: HashMap::default(),
             in_err: false,
             py_scope: Vec::new(),
@@ -161,6 +163,8 @@ struct Py<'t> {
     b: Builder,
     /// Go `pyMods`: `None` is Go's nil map (a star import).
     py_mods: Option<HashMap<String, PyImported>>,
+    /// #1020: see [`py_reordered`].
+    py_reordered: HashMap<String, Option<String>>,
     /// D-364: the `import a.b` paths of the module.
     py_paths: PyPaths,
     /// D-366: (start of an import, name) -> the `lost` of its alias, when not 0.
@@ -184,8 +188,6 @@ struct Py<'t> {
     py_objects: HashSet<String>,
     /// D-137: the typed `self.x` fields of a class by the start of its node.
     py_fields: HashMap<u32, Rc<PyFields>>,
-    /// Go `jsLinked`: the `calls` edges of `javascript::js_nested_call` already made.
-    js_linked: HashSet<(String, String)>,
     /// #861: the id of a def that an `@overload` stub made -> the indexes of its node and of the
     /// edge from its owner.
     py_stubs: HashMap<String, (usize, usize)>,
@@ -1105,6 +1107,8 @@ impl<'t> Py<'t> {
             (val, false)
         };
         let mut reads: HashSet<(String, String, String)> = HashSet::default();
+        // The (caller, nested function) pairs that a direct call links.
+        let mut nested_called: HashSet<(String, String)> = HashSet::default();
         let shadows = py_shadows(func, src, false);
         let recv_shadows = py_shadows(func, src, true);
         // A call of a function comes before its use as an argument.
@@ -1120,8 +1124,9 @@ impl<'t> Py<'t> {
                 }
                 let mut up = py_chain(&parent, &c.caller);
                 if let Some(id) = up.find_map(|s| nested.get(&(s.to_string(), c.callee.clone()))) {
+                    // A direct call of the pair hides it. The model folds the repeats.
                     let pair = (c.caller.clone(), id.clone());
-                    if c.caller != *id && self.js_linked.insert(pair) {
+                    if c.caller != *id && !nested_called.contains(&pair) {
                         self.b.res.edges.push(Edge {
                             source: (&c.caller).into(),
                             target: id.into(),
@@ -1156,13 +1161,18 @@ impl<'t> Py<'t> {
                 // A def of an enclosing function hides every other of its name.
                 for s in py_chain(&parent, &c.caller) {
                     if let Some(id) = nested.get(&(s.to_string(), c.callee.clone())) {
-                        super::javascript::js_nested_call(
-                            &mut self.b,
-                            &mut self.js_linked,
-                            &c.caller,
-                            id,
-                            c.loc,
-                        );
+                        if c.caller != *id {
+                            nested_called.insert((c.caller.clone(), id.clone()));
+                            self.b.res.edges.push(Edge {
+                                source: (&c.caller).into(),
+                                target: id.into(),
+                                relation: Relation::CALLS,
+                                confidence: Confidence::EXTRACTED,
+                                source_file: self.b.src,
+                                source_location: c.loc,
+                                ..Edge::default()
+                            });
+                        }
                         continue 'sites;
                     }
                 }
@@ -1223,7 +1233,16 @@ impl<'t> Py<'t> {
                 // D-364: a local value, never the module or class of that name.
                 let first = recv.split('.').next().unwrap_or("").to_string();
                 let hidden = py_shadowed(&recv_shadows, &first, c.at as usize);
-                let (val, in_fn) = imported(&c.caller, &recv, hidden);
+                let (mut val, in_fn) = imported(&c.caller, &recv, hidden);
+                // #1020: statement order says whether `M` is still the module.
+                if !hidden
+                    && !in_fn
+                    && val.is_empty()
+                    && let Some(module) = self.py_reordered.get(&recv)
+                {
+                    let Some(module) = module else { continue };
+                    val.clone_from(module);
+                }
                 if c.prop && !val.is_empty() {
                     continue;
                 }
@@ -2971,12 +2990,18 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
 
 /// Maps each local name that the imports of the module, those in a block included, bind to one
 /// thing, and that nothing else binds there, to what it names (`py_import_names`); true when that
-/// is one import outside any block (D-367). `None` is Go's nil map.
-fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>> {
+/// is one import outside any block (D-367). `None` is Go's nil map. The second map names what the
+/// imports of each name left out for another binding bind, when they all agree.
+fn py_modules(
+    root: Node<'_>,
+    src: &[u8],
+) -> Option<(HashMap<String, PyImported>, HashMap<String, String>)> {
     let mut mods: HashMap<String, PyImported> = HashMap::default();
     // #742: the names an `except` clause sets to None.
     let mut fallback: HashSet<String> = HashSet::default();
     let mut bound: HashSet<String> = HashSet::default();
+    // The names that two imports bind to two things.
+    let mut mixed: HashSet<String> = HashSet::default();
     let mask = *PY_BIND_KINDS.get().expect("register_kinds");
     walk_kinds(Some(root), mask, |c| {
         // `parent()` walks down from the root: ask it of imports alone, or it is quadratic.
@@ -2989,7 +3014,11 @@ fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>>
         let named = py_import_names(c, src, &mut |local, val| {
             let old = mods.get(local);
             // The same import twice (`try`/`else`) still names one thing.
-            if val.is_empty() || old.is_some_and(|m| m.val != val) {
+            let other = old.is_some_and(|m| m.val != val);
+            if other {
+                mixed.insert(local.to_string());
+            }
+            if val.is_empty() || other {
                 bound.insert(local.to_string());
             }
             let once = top && old.is_none();
@@ -3006,15 +3035,58 @@ fn py_modules(root: Node<'_>, src: &[u8]) -> Option<HashMap<String, PyImported>>
     if bound.contains("*") {
         return None;
     }
+    let mut left_out = HashMap::default();
     for name in &bound {
-        mods.remove(name);
+        if let Some(m) = mods.remove(name)
+            && !m.val.is_empty()
+            && !mixed.contains(name)
+        {
+            left_out.insert(name.clone(), m.val);
+        }
     }
     for name in &fallback {
         if let Some(m) = mods.get_mut(name) {
             (m.once, m.fallback) = (false, true);
         }
     }
-    Some(mods)
+    Some((mods, left_out))
+}
+
+/// #1020 (upstream `_python_import_rebound`): what `M.f()` means for a capitalised name `M` that
+/// a module import and another statement of the module bind. `Some` is the module, as the import
+/// is what leaves `M` bound; `None` is no call, as either may be bound or what rebinds it is no
+/// class or def. A name not in the map binds as any receiver does.
+fn py_reordered(
+    imports: HashMap<String, String>,
+    bindings: &HashMap<String, Vec<PyBinding>>,
+) -> HashMap<String, Option<String>> {
+    let mut out = HashMap::default();
+    for (name, val) in imports {
+        let Some(all) = bindings.get(&name) else {
+            continue;
+        };
+        if !name.starts_with(gostd::unicode::is_upper) {
+            continue;
+        }
+        let one = |all: Vec<PyBinding>| py_lost_imports(&HashMap::from_iter([(name.clone(), all)]));
+        let lost = one(all.clone());
+        let of = |b: &PyBinding| lost.get(&(b.at, name.clone())).copied();
+        if all.iter().any(|b| b.import && of(b).is_none()) {
+            out.insert(name, Some(val));
+            continue;
+        }
+        // Rebound only in another branch than the import's: either may be bound.
+        let branch = all.iter().filter(|b| of(b) == Some(PY_REBOUND)).any(|i| {
+            let same = all.iter().filter(|b| !i.place.other_branch(&b.place));
+            !one(same.cloned().collect()).contains_key(&(i.at, name.clone()))
+        });
+        let last = all.iter().max_by_key(|b| b.at);
+        let rebound = all.iter().all(|b| !b.import || of(b) == Some(PY_REBOUND));
+        if branch || rebound && !last.is_some_and(|b| b.class || b.def) {
+            out.insert(name, None);
+        }
+    }
+    out
 }
 
 /// D-364: a name to the paths of the unaliased `import a.b` that bind it, and whether something
@@ -3085,11 +3157,23 @@ struct PyPlace {
     parts: Vec<(u32, PyPart)>,
 }
 
+impl PyPlace {
+    /// Whether `other` is in another branch of an `if` or `match` around this place.
+    fn other_branch(&self, other: &Self) -> bool {
+        self.parts.iter().any(|&(st, own)| {
+            matches!(own, PyPart::Branch(_))
+                && (other.parts.iter()).any(|&(o, part)| o == st && part != own)
+        })
+    }
+}
+
 /// D-366: a module-level statement that binds a name.
+#[derive(Clone)]
 struct PyBinding {
     at: u32,
     import: bool,
     class: bool,
+    def: bool,
     place: Rc<PyPlace>,
 }
 
@@ -3138,6 +3222,7 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
                 at: n.start_byte(),
                 import,
                 class: n.kind() == "class_definition",
+                def: n.kind() == "function_definition",
                 place: Rc::clone(&place),
             });
         }

@@ -215,6 +215,8 @@ class C:
     ]);
     let mut got: Vec<_> = indirect(&edges).iter().map(|e| (&*e.0, &*e.2)).collect();
     got.sort();
+    // `deco()` passes `cb` on two lines: two sites, which the graph folds (#1017).
+    got.dedup();
     assert_eq!(
         got,
         [
