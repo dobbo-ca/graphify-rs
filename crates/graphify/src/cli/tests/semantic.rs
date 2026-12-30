@@ -660,3 +660,81 @@ fn test_keep_replays_a_note_over_the_size_limit() {
     let (out, _) = keep(r, &Default::default(), &[], ext, "");
     assert!(out.nodes.iter().any(|n| n.id == "concept_flux"));
 }
+
+// #1015: an embedded image is cited from its page; an embed of a source file is not.
+#[test]
+fn test_embedded_image_is_cited_from_its_page() {
+    use super::{cmd_build, cmd_update};
+
+    let root = TempDir::new();
+    write_tree(
+        root.path(),
+        &[
+            (
+                "docs/a.md",
+                "# A\n\n![arch](img/dia%20gram.png \"t\")\n![code](../gen.py)\n![ref][r]\n![gone](img/gone.png)\n\n[r]: img/other.png\n",
+            ),
+            ("docs/img/dia gram.png", "png"),
+            ("docs/img/other.png", "png"),
+            // The heading `Install` holds the plain id of the page `guide_install.md`.
+            ("docs/guide.md", "# Guide\n\n## Install\n"),
+            ("docs/guide_install.md", "# Page\n\n![o](img/other.png)\n"),
+            ("gen.py", "def gen():\n    pass\n"),
+        ],
+    );
+    let a = args(&[root.path().to_str().expect("UTF-8 temp path")]);
+    let (mut out, mut err) = (Vec::<u8>::new(), Vec::<u8>::new());
+    // The references of the graph whose target is the image layer or no node.
+    let cited = |root: &TempDir| {
+        let data = std::fs::read(root.join("graphify-out/graph.json")).expect("graph.json");
+        let g: gostd::json::Value = gostd::json::unmarshal(&data).expect("JSON");
+        let text = String::from_utf8(data).expect("UTF-8");
+        let gostd::json::Value::Object(g) = &g else {
+            panic!("no object")
+        };
+        let Some(gostd::json::Value::Array(links)) = g.get("links") else {
+            panic!("no links: {text}")
+        };
+        let get = |l: &gostd::json::Value, k: &str| match l {
+            gostd::json::Value::Object(m) => match m.get(k) {
+                Some(gostd::json::Value::String(s)) => s.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        links
+            .iter()
+            .filter(|l| get(l, "relation") == "references")
+            .map(|l| (get(l, "source"), get(l, "target")))
+            .collect::<Vec<_>>()
+    };
+
+    // A plain build has no image node: no edge, no stub.
+    cmd_build(&a, &mut out, &mut err).expect("build");
+    assert_eq!(cited(&root), []);
+
+    // The layer of an earlier `build --semantic`, which `update` replays.
+    let layer = |id: &str| {
+        format!(
+            r#""{id}":{{"hash":"h","nodes":[{{"id":"c_{id}","label":"C","file_type":"concept"}}],"edges":[]}}"#
+        )
+    };
+    let cache = format!(
+        "{{{},{}}}",
+        layer("docs_img_dia_gram"),
+        layer("docs_img_other")
+    );
+    std::fs::write(root.join("graphify-out/.graphify_semantic.json"), cache).expect("write");
+    cmd_update(&a, &mut out, &mut err).expect("update");
+    let got = cited(&root);
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got.contains(&("docs_a".into(), "docs_img_dia_gram".into())),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|(s, t)| s.starts_with("docs_guide_install_") && t == "docs_img_other"),
+        "{got:?}"
+    );
+}

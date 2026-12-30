@@ -418,6 +418,9 @@ pub struct MdRef {
     pub definition: bool,
     /// #872: the `predicate` of `predicate:: [[target]]`.
     pub predicate: String,
+    /// #1015: an image embed `![alt](target)`, bound only to image nodes, which are added after
+    /// resolve ([`super::bind_embeds`]).
+    pub embed: bool,
 }
 
 gostd::json_fields!(decode MdRef, "extract.MDRef", {
@@ -429,6 +432,7 @@ gostd::json_fields!(decode MdRef, "extract.MDRef", {
     cite_only => "CiteOnly" omitempty,
     definition => "Definition" omitempty,
     predicate => "Predicate" omitempty,
+    embed => "Embed" omitempty,
 });
 
 /// Go `extract.Result`: one file's extraction plus the facts the resolver binds.

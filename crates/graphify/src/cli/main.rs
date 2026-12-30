@@ -1003,6 +1003,9 @@ pub(crate) fn write_outputs(
         }))
     });
     let (mut nodes, mut edges) = extract::resolve_parts(&results, files, workers);
+    let embeds: Vec<_> = (results.iter())
+        .flat_map(|r| r.md_refs.iter().filter(|m| m.embed).cloned())
+        .collect();
     drop(results);
     trim_heap();
     let drop_cache = |saved: &mut PendingCache| {
@@ -1046,6 +1049,8 @@ pub(crate) fn write_outputs(
         (ext, hyper) = semantic_keep(root, &walk.raw, &walk.docs, joined, &graph_path);
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
+    // #1015: the image nodes exist only now.
+    extract::bind_embeds(&embeds, &nodes, &mut edges);
     // Only the semantic layer makes nodes that dedup may fold (D-471). `update` replays it from
     // the cache, so it folds it as `build --semantic` did.
     let mut folded = HashMap::new();

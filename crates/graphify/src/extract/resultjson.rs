@@ -197,6 +197,9 @@ impl Result {
             if !m.predicate.is_empty() {
                 fields(b, &[(r#","Predicate":"#, &m.predicate)]);
             }
+            if m.embed {
+                b.extend_from_slice(br#","Embed":true"#);
+            }
             b.push(b'}');
             Ok(())
         })?;

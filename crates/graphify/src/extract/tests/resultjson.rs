@@ -217,6 +217,7 @@ fn full() -> Result {
                 cite_only: false,
                 definition: false,
                 predicate: s(3),
+                embed: true,
             },
             MdRef {
                 from_id: s(5),
