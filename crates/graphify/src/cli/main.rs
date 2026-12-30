@@ -3277,6 +3277,7 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> R
         |flag: &str, v: &str| atoi(v).map_err(|_| Error::Msg(format!("{flag} must be an integer")));
     let mut i = 0;
     while i < args.len() {
+        let at = i;
         // `--flag=value` (upstream 0.9.129 for `--graph`, D-1100 for the others).
         let (flag, value) = match args[i].split_once('=') {
             Some((flag, v)) if flag.starts_with("--") => {
@@ -3310,7 +3311,8 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> R
                      --label NAME         project label shown in the page header\n"
                 );
             }
-            _ => i -= 1,
+            // An unknown argument is skipped alone, in either form.
+            _ => i = at + 1,
         }
     }
     let max = usize::try_from(max)

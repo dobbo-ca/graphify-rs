@@ -841,7 +841,8 @@ pub(super) fn affected_seed(
         seeds.extend(in_repo);
         return Ok(());
     }
-    if arg.contains(['/', '\\']) && !arg.contains(':') {
+    // A `--flag=a/b` is an option (D-1101), not a deleted file.
+    if arg.contains(['/', '\\']) && !arg.contains(':') && !arg.starts_with("--") {
         files.push(arg.to_string());
         return Ok(());
     }
