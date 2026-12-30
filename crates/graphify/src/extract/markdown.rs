@@ -19,6 +19,14 @@ use crate::model::{Attributes, Confidence, Edge, Loc, NODE_KIND, Node, Relation,
 static MD_LINK: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"(!)?\[[^\]]*\]\((?:<([^>]+)>|([^)\s]+))"));
 
+/// Upstream `IMAGE_EXTENSIONS`.
+const IMAGE_EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
+
+/// Upstream `_MD_IMAGE_RE`: an inline image embed. Its own pattern, so that the image in
+/// `[![alt](a.png)](url)` is found too.
+static MD_IMAGE: LazyLock<Regexp> =
+    LazyLock::new(|| Regexp::must_compile(r"!\[[^\]]*\]\(\s*(?:<([^<>]+)>|([^)\s]+))"));
+
 /// Go `mdRefDef`: a reference definition `[label]: target` at the start of a line.
 static MD_REF_DEF: LazyLock<Regexp> =
     LazyLock::new(|| Regexp::must_compile(r"^\s{0,3}\[([^\]]+)\]:\s*<?([^\s>]+)>?"));
@@ -257,7 +265,7 @@ pub(crate) fn headings(s: &str) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// Records the inline links and the wikilinks of a line.
+/// Records the inline links, image embeds and wikilinks of a line.
 fn add_links(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, line_text: &str, loc: Loc) {
     for m in MD_LINK.find_all_string_submatch(line_text, -1) {
         if m[1].is_some() {
@@ -265,6 +273,17 @@ fn add_links(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, line_text: &str, l
         }
         let target = format!("{}{}", m[2].unwrap_or(""), m[3].unwrap_or(""));
         add_ref(refs, from_id, rel, &target, loc, false);
+    }
+    for m in MD_IMAGE.find_all_string_submatch(line_text, -1) {
+        let target = format!("{}{}", m[1].unwrap_or(""), m[2].unwrap_or(""));
+        let target = target.split(['#', '?']).next().unwrap_or("");
+        let ext = to_lower(gostd::filepath::ext(target));
+        if IMAGE_EXTS.contains(&ext.as_str()) {
+            add_ref(refs, from_id, rel, target, loc, false);
+            if let Some(r) = refs.last_mut() {
+                r.embed = true;
+            }
+        }
     }
     let mut predicate = MD_WIKILINK
         .find_string_index(line_text)
@@ -364,6 +383,7 @@ fn add_ref(refs: &mut Vec<MdRef>, from_id: &str, rel: &str, target: &str, loc: L
             cite_only: false,
             definition: false,
             predicate: String::new(),
+            embed: false,
         });
     }
 }

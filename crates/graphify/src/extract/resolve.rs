@@ -29,7 +29,7 @@ use super::dispatch::{
     resolve_swift_dispatch,
 };
 use super::extract::{
-    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, PY_FALLBACK,
+    CallText, DYN_DEFERRED, DYN_IMPORT, Def, INDIRECT_RECV, Imp, ImportAlias, MdRef, PY_FALLBACK,
     PY_REBOUND, PY_TYPE_ONLY, Result, TypeRef, is_kotlin,
 };
 use super::golang::{GO_CALLED, GO_STORED_RECV};
@@ -9650,6 +9650,11 @@ fn resolve_markdown(
         let mut cited_files: HashMap<&str, HashSet<String>> = HashMap::default();
         let mut hits: Vec<(String, String, bool)> = Vec::with_capacity(r.md_refs.len());
         for (m, &sec) in r.md_refs.iter().zip(&sections) {
+            // #1015: no edge and no evidence here; [`bind_embeds`] binds it.
+            if m.embed {
+                hits.push((String::new(), String::new(), false));
+                continue;
+            }
             let tgt = resolve_md_target(&m.file, &m.target, m.wiki, corpus);
             if !tgt.is_empty() {
                 // Upstream: a definition cites nothing; its uses do (#4804).
@@ -10513,6 +10518,45 @@ fn lookup_md(from_file: &str, target: &str, corpus: &Corpus) -> String {
         }
     }
     String::new()
+}
+
+/// #1015 (upstream `add_image_link`, `image_file_nodes`): a `references` edge from a page to
+/// each `image` node of a file it embeds. With no such node there is no edge and no stub.
+pub(crate) fn bind_embeds(embeds: &[MdRef], nodes: &[Vec<Node>], edges: &mut Vec<Vec<Edge>>) {
+    if embeds.is_empty() {
+        return;
+    }
+    let mut images: HashMap<&str, Vec<&str>> = HashMap::default();
+    for n in nodes.iter().flatten().filter(|n| n.file_type == "image") {
+        images.entry(&n.source_file).or_default().push(&n.id);
+    }
+    let corpus = Corpus {
+        files: images.keys().map(|f| f.to_string()).collect(),
+        ..Corpus::default()
+    };
+    let mut linked: HashSet<(&str, &str)> = edges
+        .iter()
+        .flatten()
+        .map(|e| (e.source.as_str(), e.target.as_str()))
+        .collect();
+    let mut out = Vec::new();
+    for m in embeds {
+        let file = resolve_md_target(&m.file, &m.target, false, &corpus);
+        for &id in images.get(file.as_str()).into_iter().flatten() {
+            if m.from_id != id && linked.insert((&m.from_id, id)) {
+                out.push(Edge {
+                    source: (&m.from_id).into(),
+                    target: id.into(),
+                    relation: Relation::REFERENCES,
+                    confidence: Confidence::EXTRACTED,
+                    source_file: file_of(&m.file),
+                    source_location: m.loc,
+                    ..Edge::default()
+                });
+            }
+        }
+    }
+    edges.push(out);
 }
 
 /// Go `isExternalLink`.
