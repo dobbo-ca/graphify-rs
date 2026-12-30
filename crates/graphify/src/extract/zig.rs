@@ -14,7 +14,7 @@ use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::child_by_kind;
-use crate::fasthash::HashMap;
+use crate::fasthash::{HashMap, HashSet};
 use crate::model::{Confidence, Edge, Relation};
 
 /// Go `extractZig`: `None` when the parse budget stops the parse (see `builder`).
@@ -149,16 +149,26 @@ fn zig_type<'t>(
     // Upstream `zig.py:90-117`: the `container_field` members of an enum or tagged union
     // (`union(enum)`, `union(Tag)`: a `(` child) are cases; a bare union's or struct's are not.
     let cases = zig_has_cases(container);
+    // The ids a nested type can take here: a case of that id (`resize` beside `Resize`) claims
+    // its spelling, so whichever comes second is salted.
+    let types: HashSet<String> = (0..container.child_count())
+        .filter_map(|i| container.child(i))
+        .filter(|m| {
+            m.kind() == "variable_declaration"
+                && zig_var_value(*m).is_some_and(|v| is_type_decl(v.kind()))
+        })
+        .map(|m| crate::idutil::make_id(&[type_id, &zig_var_name(m, src)]))
+        .collect();
     for i in 0..container.child_count() {
         let Some(m) = container.child(i) else {
             continue;
         };
         if cases && m.kind() == "container_field" {
-            zig_case(b, type_id, m, src);
+            zig_case(b, &types, type_id, m, src);
             continue;
         }
         if m.kind() == "container_field" {
-            zig_anon_cases(b, type_id, m, src);
+            zig_anon_cases(b, &types, type_id, m, src);
             continue;
         }
         if m.kind() == "variable_declaration" {
@@ -206,7 +216,7 @@ fn zig_has_cases(container: Node<'_>) -> bool {
 }
 
 /// A case member `m` of the enum `type_id`.
-fn zig_case(b: &mut Builder, type_id: &str, m: Node<'_>, src: &[u8]) {
+fn zig_case(b: &mut Builder, types: &HashSet<String>, type_id: &str, m: Node<'_>, src: &[u8]) {
     let mname = match m.child_by_field_name("name") {
         Some(n) => node_text(n, src).into_owned(),
         None => (0..m.child_count())
@@ -216,25 +226,33 @@ fn zig_case(b: &mut Builder, type_id: &str, m: Node<'_>, src: &[u8]) {
             .unwrap_or_default(),
     };
     if !mname.is_empty() {
-        b.enum_member(type_id, &mname, line(m), false, false);
+        // Salted only where a nested type has the id; case twins still share a node (D-182).
+        let typed = types.contains(&crate::idutil::make_id(&[type_id, &mname]));
+        b.enum_member(type_id, &mname, line(m), typed, false);
     }
 }
 
 /// An anonymous enum in a field's type (`kind: enum { lo, hi }`): upstream's recursion reaches
 /// its members with the enclosing container as parent, so they are cases of `type_id`.
-fn zig_anon_cases(b: &mut Builder, type_id: &str, n: Node<'_>, src: &[u8]) {
+fn zig_anon_cases(
+    b: &mut Builder,
+    types: &HashSet<String>,
+    type_id: &str,
+    n: Node<'_>,
+    src: &[u8],
+) {
     for i in 0..n.child_count() {
         let Some(c) = n.child(i) else { continue };
         if c.kind() == "enum_declaration" || c.kind() == "union_declaration" {
             if zig_has_cases(c) {
                 for j in 0..c.child_count() {
                     if let Some(m) = c.child(j).filter(|m| m.kind() == "container_field") {
-                        zig_case(b, type_id, m, src);
+                        zig_case(b, types, type_id, m, src);
                     }
                 }
             }
         } else {
-            zig_anon_cases(b, type_id, c, src);
+            zig_anon_cases(b, types, type_id, c, src);
         }
     }
 }
@@ -331,7 +349,7 @@ fn zig_calls<'t>(b: &mut Builder, s: &Scan<'t>, src: &[u8]) {
         if body.is_none() {
             continue;
         }
-        t.bind_locals(f.node);
+        t.bind_locals(f.node, &f.scope);
         walk_kinds(body, mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
                 return true;
@@ -362,15 +380,7 @@ fn zig_member_call<'t>(
     let callee = node_text(member, src);
     let object = func.child_by_field_name("object");
     // `var l: Lexer = try .init();`: the annotation names the receiver.
-    let receiver = object.or_else(|| {
-        let mut holder = call.parent()?;
-        if holder.kind() == "try_expression" {
-            holder = holder.parent()?;
-        }
-        (holder.kind() == "variable_declaration")
-            .then(|| holder.child_by_field_name("type"))
-            .flatten()
-    });
+    let receiver = object.or_else(|| t.annotated.get(&call.start_byte()).copied());
     let text = recv_text(Some(func), Some(member), src);
     match receiver.and_then(|r| t.resolve(r, &f.scope, 0)) {
         Some(Ty::Local(owner)) => {
@@ -389,7 +399,16 @@ fn zig_member_call<'t>(
             }
         }
         Some(Ty::Std) => {}
-        Some(Ty::Value(ty)) => b.call_recv(&f.id, &callee, &ty, line(call)),
+        // The resolver binds it in that file only; a type of no `.zig` path binds nowhere.
+        Some(Ty::Value(Import {
+            spec: Some(spec),
+            name,
+        })) => {
+            let name = name.unwrap_or_default();
+            let recv = format!("{ZIG_IMPORTED_RECV}{spec}{ZIG_IMPORTED_RECV}{name}");
+            b.call_recv(&f.id, &callee, &recv, line(call));
+        }
+        Some(Ty::Value(_)) => {}
         Some(Ty::Module(_)) => b.call_recv(&f.id, &callee, &text, line(call)),
         // An unknown receiver that is written as a type (`Lexer(u8).init()`) still names one.
         None => {
@@ -408,10 +427,33 @@ enum Ty {
     Local(String),
     /// `std`, `builtin`, C or a type without nodes: no method of the corpus is the target.
     Std,
-    /// A path into another module, with the name it ends in.
-    Module(String),
-    /// A value whose type another module declares, with the name of that type.
-    Value(String),
+    /// A path into another module.
+    Module(Import),
+    /// A value whose type another module declares.
+    Value(Import),
+}
+
+#[derive(Clone)]
+struct Import {
+    /// The `@import` path when it names a `.zig` file.
+    spec: Option<String>,
+    /// The last name after the `@import`.
+    name: Option<String>,
+}
+
+/// Marks a `Call::recv` as `<mark>spec<mark>Type`: a value of a type of the file `spec`.
+pub(super) const ZIG_IMPORTED_RECV: char = '\u{3}';
+
+/// The blocks of one name that are looked through for the innermost one that holds a use.
+const ZIG_BLOCK_HOPS: usize = 64;
+
+/// A parameter, local or capture, visible in `start..end`.
+struct Local<'t> {
+    start: u32,
+    end: u32,
+    /// The nearest entry of the same name whose block holds this one.
+    up: Option<usize>,
+    decl: Option<Decl<'t>>,
 }
 
 /// What a name of a scope or a block stands for.
@@ -496,8 +538,12 @@ const ZIG_ARG_NODES: usize = 256;
 struct Types<'a, 't> {
     s: &'a Scan<'t>,
     src: &'a [u8],
-    /// The parameters, locals and captures of the function in hand: name -> (block, binding).
-    locals: HashMap<String, Vec<(Node<'t>, Option<Decl<'t>>)>>,
+    /// The parameters, locals and captures of the function in hand, by name, in block order.
+    locals: HashMap<String, Vec<Local<'t>>>,
+    /// The outermost types declared inside the function in hand, in source order.
+    local_types: Vec<(u32, u32)>,
+    /// `var l: T = .init()`: the annotation, by the start of the call.
+    annotated: HashMap<u32, Node<'t>>,
     memo: HashMap<(u32, u32, &'static str), Option<Ty>>,
 }
 
@@ -507,44 +553,92 @@ impl<'a, 't> Types<'a, 't> {
             s,
             src,
             locals: HashMap::default(),
+            local_types: Vec::new(),
+            annotated: HashMap::default(),
             memo: HashMap::default(),
         }
     }
 
-    fn bind_locals(&mut self, func: Node<'t>) {
+    /// One walk that carries the parents down: `Node::parent` walks from the root.
+    fn bind_locals(&mut self, func: Node<'t>, scope: &str) {
         self.locals.clear();
-        let mut stack = vec![func];
-        while let Some(n) = stack.pop() {
+        self.local_types.clear();
+        self.annotated.clear();
+        let mut kids = Vec::new();
+        // node, parent, grandparent, inside a local type
+        let mut stack = vec![(func, None::<Node<'t>>, None::<Node<'t>>, false)];
+        while let Some((n, parent, grandparent, mut in_type)) = stack.pop() {
             match n.kind() {
                 "parameter" => {
-                    if let (Some(name), Some(node)) =
-                        (n.child_by_field_name("name"), n.child_by_field_name("type"))
-                        && let Some(block) = n.parent().and_then(|p| p.parent())
+                    if let (Some(name), Some(block)) = (n.child_by_field_name("name"), grandparent)
                     {
-                        let d = Decl::Expr { node, typed: true };
-                        self.bind(node_text(name, self.src).into_owned(), block, Some(d));
+                        let name = node_text(name, self.src).into_owned();
+                        let ty = n
+                            .child_by_field_name("type")
+                            .filter(|t| node_text(*t, self.src) != "anytype");
+                        let decl = match ty {
+                            Some(node) => Some(Decl::Expr { node, typed: true }),
+                            // `self: anytype` is the type that holds the method.
+                            None => (name == "self").then(|| Decl::Type(scope.into())),
+                        };
+                        self.bind(name, block, decl);
                     }
                 }
                 "variable_declaration" => {
-                    if let Some(block) = n.parent() {
+                    if let Some(block) = parent {
                         self.bind(zig_var_name(n, self.src), block, binding(n));
+                    }
+                    if let (Some(ty), Some(mut value)) =
+                        (n.child_by_field_name("type"), zig_var_value(n))
+                    {
+                        if value.kind() == "try_expression"
+                            && let Some(inner) = value.named_child(0)
+                        {
+                            value = inner;
+                        }
+                        self.annotated.insert(value.start_byte(), ty);
                     }
                 }
                 "payload" => {
-                    if let Some(block) = n.parent() {
-                        for c in (0..n.named_child_count()).filter_map(|i| n.named_child(i)) {
-                            self.bind(node_text(c, self.src).into_owned(), block, None);
+                    if let Some(block) = parent {
+                        kids.clear();
+                        n.named_children(&mut kids);
+                        for c in &kids {
+                            self.bind(node_text(*c, self.src).into_owned(), block, None);
                         }
                     }
                 }
+                k if is_type_decl(k) && !in_type => {
+                    self.local_types.push((n.start_byte(), n.end_byte()));
+                    in_type = true;
+                }
                 _ => {}
             }
-            stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
+            kids.clear();
+            n.named_children(&mut kids);
+            stack.extend(kids.iter().map(|c| (*c, Some(n), parent, in_type)));
+        }
+        self.local_types.sort_by_key(|r| r.0);
+        for v in self.locals.values_mut() {
+            v.sort_by_key(|l| (l.start, std::cmp::Reverse(l.end)));
+            let mut open: Vec<usize> = Vec::new();
+            for i in 0..v.len() {
+                while open.last().is_some_and(|&o| v[o].end <= v[i].start) {
+                    open.pop();
+                }
+                v[i].up = open.last().copied();
+                open.push(i);
+            }
         }
     }
 
-    fn bind(&mut self, name: String, block: Node<'t>, d: Option<Decl<'t>>) {
-        self.locals.entry(name).or_default().push((block, d));
+    fn bind(&mut self, name: String, block: Node<'t>, decl: Option<Decl<'t>>) {
+        self.locals.entry(name).or_default().push(Local {
+            start: block.start_byte(),
+            end: block.end_byte(),
+            up: None,
+            decl,
+        });
     }
 
     /// The type `n`, written in `scope`, names or holds; `None` when unknown.
@@ -582,6 +676,13 @@ impl<'a, 't> Types<'a, 't> {
             "identifier" => self.name(n, scope, depth),
             "builtin_function" => self.builtin(n, scope),
             k if is_type_decl(k) => Some(Ty::Std), // a function-local type: it has no nodes
+            // `if (x) @import("a.zig") else @import("b.zig")`: a module, which one is unknown.
+            "if_expression" | "switch_expression" => {
+                self.has_import(n).then_some(Ty::Module(Import {
+                    spec: None,
+                    name: None,
+                }))
+            }
             "pointer_type"
             | "nullable_type"
             | "error_union_type"
@@ -611,7 +712,10 @@ impl<'a, 't> Types<'a, 't> {
                         }
                     }
                     Ty::Std => Some(Ty::Std),
-                    Ty::Module(_) => Some(Ty::Module(member)),
+                    Ty::Module(m) => Some(Ty::Module(Import {
+                        name: Some(member),
+                        ..m
+                    })),
                     Ty::Value(_) => None, // the type of the field is in another file
                 }
             }
@@ -624,16 +728,23 @@ impl<'a, 't> Types<'a, 't> {
         let s = self.s;
         let name = node_text(n, self.src).into_owned();
         // Sibling blocks may reuse a name: the innermost block wins.
-        let local = self.locals.get(&name).and_then(|v| {
-            v.iter()
-                .filter(|(b, _)| b.start_byte() <= n.start_byte() && n.start_byte() < b.end_byte())
-                .max_by_key(|(b, _)| b.start_byte())
-        });
-        if let Some((_, d)) = local {
-            return match *d {
-                Some(Decl::Expr { node, typed }) => self.decl(node, typed, scope, depth),
-                _ => None,
-            };
+        if let Some(v) = self.locals.get(&name) {
+            let pos = n.start_byte();
+            let mut i = v.partition_point(|l| l.start <= pos).checked_sub(1);
+            for _ in 0..ZIG_BLOCK_HOPS {
+                let Some(l) = i.map(|i| &v[i]) else { break };
+                if pos < l.end {
+                    return match l.decl {
+                        Some(Decl::Expr { node, typed }) => self.decl(node, typed, scope, depth),
+                        Some(Decl::Type(ref id)) => Some(Ty::Local(id.clone())),
+                        None => None,
+                    };
+                }
+                i = l.up;
+            }
+            if i.is_some() {
+                return None; // too many blocks of the name to tell
+            }
         }
         let mut at = scope.to_string();
         for _ in 0..ZIG_TYPE_DEPTH {
@@ -651,14 +762,10 @@ impl<'a, 't> Types<'a, 't> {
         let text = node_text(n, self.src);
         if text.starts_with("@This") {
             // In a type declared inside a function, `@This()` is that type, which has no node.
-            let mut up = n.parent();
-            let mut in_type = false;
-            while let Some(p) = up {
-                if in_type && p.kind() == "function_declaration" {
-                    return Some(Ty::Std);
-                }
-                in_type |= is_type_decl(p.kind());
-                up = p.parent();
+            let pos = n.start_byte();
+            let i = self.local_types.partition_point(|r| r.0 <= pos);
+            if i > 0 && pos < self.local_types[i - 1].1 {
+                return Some(Ty::Std);
             }
             return Some(Ty::Local(scope.into()));
         }
@@ -669,13 +776,27 @@ impl<'a, 't> Types<'a, 't> {
             return None;
         }
         let spec = zig_import_spec(n, self.src);
-        let file = spec.rsplit('/').next().unwrap_or("");
-        let stem = file.split('.').next().unwrap_or("");
-        Some(if matches!(stem, "std" | "builtin") {
+        // Only the bare names are external: `builtin.zig` is a file of the corpus.
+        Some(if spec == "std" || spec == "builtin" {
             Ty::Std
         } else {
-            Ty::Module(stem.into())
+            Ty::Module(Import {
+                spec: spec.ends_with(".zig").then_some(spec),
+                name: None,
+            })
         })
+    }
+
+    fn has_import(&self, n: Node<'t>) -> bool {
+        let mut stack = vec![n];
+        for _ in 0..ZIG_ARG_NODES {
+            let Some(n) = stack.pop() else { break };
+            if n.kind() == "builtin_function" && node_text(n, self.src).starts_with("@import") {
+                return true;
+            }
+            push_named(&mut stack, n);
+        }
+        false
     }
 
     /// The declared return type of the function a call names.
@@ -721,10 +842,9 @@ impl<'a, 't> Types<'a, 't> {
         scope: &str,
         depth: u32,
     ) -> bool {
-        let mut stack: Vec<Node<'t>> = (0..call.named_child_count())
-            .filter_map(|i| call.named_child(i))
-            .filter(|c| !c.equals(func))
-            .collect();
+        let mut stack = Vec::new();
+        push_named(&mut stack, call);
+        stack.retain(|c| !c.equals(func));
         for _ in 0..ZIG_ARG_NODES {
             let Some(n) = stack.pop() else { break };
             if matches!(
@@ -736,10 +856,17 @@ impl<'a, 't> Types<'a, 't> {
             }
             // `self.gpa` says nothing about the type of `self`.
             if n.kind() != "field_expression" {
-                stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
+                push_named(&mut stack, n);
             }
         }
         false
+    }
+}
+
+/// Pushes the named children of `n`, and keeps no more than [`ZIG_ARG_NODES`] to visit.
+fn push_named<'t>(stack: &mut Vec<Node<'t>>, n: Node<'t>) {
+    if stack.len() < ZIG_ARG_NODES {
+        n.named_children(stack);
     }
 }
 

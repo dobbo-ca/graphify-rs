@@ -437,8 +437,8 @@ fn test_zig_receiver_named_like_a_file_1004() {
     let user = "const Lexer = @import(\"lexer.zig\").Lexer;\n\
                 pub fn a(l: *Lexer) void { l.go(); }\n";
     let decl = "pub const Lexer = struct { pub fn go(self: *Lexer) void { _ = self; } };\n";
-    let got = zig_edges(&[("x.zig", decl), ("u.zig", user)], "calls");
-    assert_eq!(got, ["u.zig:a() x.zig:Lexer.go()"]);
+    let got = zig_edges(&[("lexer.zig", decl), ("u.zig", user)], "calls");
+    assert_eq!(got, ["u.zig:a() lexer.zig:Lexer.go()"]);
 }
 
 /// Upstream `test_zig_same_named_nested_types_stay_apart`.
@@ -456,4 +456,124 @@ fn test_zig_calls_through_the_owner_of_a_nested_type_1003() {
         .map(|e| &*e.target)
         .collect();
     assert_eq!(got, ["z_zig_a_inner_init", "z_zig_b_inner_init"]);
+}
+
+/// Review of #1031: an imported type binds in its file, not to a namesake.
+#[test]
+fn test_zig_imported_type_binds_in_its_file_only_1004() {
+    kinds::register_kinds();
+    let http = "pub const Client = struct { pub fn send(self: *Client) void { _ = self; } };\n";
+    let app = "const http = @import(\"http.zig\");\n\
+        const zap = @import(\"zap\");\n\
+        const Client = struct { inner: http.Client,\n\
+        pub fn send(self: *Client) void { _ = self; }\n\
+        pub fn run(self: *Client) void { self.inner.send(); } };\n\
+        fn h(r: zap.Request) void { r.send(); }\n";
+    let request =
+        "pub const Request = struct { pub fn send(self: *Request) void { _ = self; } };\n";
+    let files = [
+        ("http.zig", http),
+        ("app.zig", app),
+        ("request.zig", request),
+    ];
+    assert_eq!(
+        zig_edges(&files, "calls"),
+        ["app.zig:Client.run() http.zig:Client.send()"]
+    );
+}
+
+/// Review of #1031: `self: anytype`, a conditional import, and the std library's own files.
+#[test]
+fn test_zig_receivers_that_keep_their_edge_1004() {
+    kinds::register_kinds();
+    let buf = "const Buf = struct { pub fn len(self: *const Buf) usize { _ = self; return 0; }\n\
+        pub fn span(self: anytype) void { _ = self.len(); } };\n";
+    assert_eq!(
+        zig_edges(&[("a.zig", buf)], "calls"),
+        ["a.zig:Buf.span() a.zig:Buf.len()"]
+    );
+    let tracy = "pub fn trace() void {}\n";
+    for value in [
+        "if (on) @import(\"tracy.zig\") else @import(\"stub.zig\")",
+        "switch (os) { .linux => @import(\"tracy.zig\"), else => struct {} }",
+    ] {
+        let main = format!("const tracy = {value};\npub fn f() void {{ tracy.trace(); }}\n");
+        assert_eq!(
+            zig_edges(&[("tracy.zig", tracy), ("main.zig", &main)], "calls"),
+            ["main.zig:f() tracy.zig:trace()"],
+            "{value}"
+        );
+    }
+    let main = "const builtin = @import(\"builtin.zig\");\npub fn f() void { builtin.setup(); }\n";
+    let builtin = "pub fn setup() void {}\n";
+    assert_eq!(
+        zig_edges(&[("builtin.zig", builtin), ("main.zig", main)], "calls"),
+        ["main.zig:f() builtin.zig:setup()"]
+    );
+    let user = "const std = @import(\"../std.zig\");\nconst mem = std.mem;\n\
+        pub fn f() void { mem.eql(); }\n";
+    assert_eq!(
+        zig_edges(
+            &[
+                ("lib/mem.zig", "pub fn eql() void {}\n"),
+                ("lib/a/b.zig", user)
+            ],
+            "calls"
+        ),
+        ["lib/a/b.zig:f() lib/mem.zig:eql()"]
+    );
+}
+
+/// Review of #1031: a case and the nested type it is named after stay two nodes.
+#[test]
+fn test_zig_case_named_like_its_nested_type_1003() {
+    kinds::register_kinds();
+    let first = "const A = struct { const Resize = struct { pub fn init() void {} }; };\n";
+    let field = "resize: Resize,";
+    let ty = "const Resize = struct { pub fn apply() void {} };";
+    for members in [[field, ty], [ty, field]] {
+        let src = format!(
+            "{first}const Cmd = union(enum) {{ {} {} }};\n",
+            members[0], members[1]
+        );
+        let r = crate::extract::file_from_bytes("a.zig", src.as_bytes());
+        let id = |label: &str| {
+            r.nodes
+                .iter()
+                .find(|n| n.label == label)
+                .unwrap_or_else(|| panic!("{label}: {src}"))
+                .id
+        };
+        assert_ne!(id("resize"), id("Resize"));
+        assert!(
+            r.edges
+                .iter()
+                .any(|e| e.relation.as_str() == "case_of" && e.target == id("resize"))
+        );
+        let apply = id("Resize.apply()");
+        let owner = r.edges.iter().find(|e| e.target == apply).unwrap().source;
+        assert_ne!(owner, id("resize"), "{src}");
+    }
+}
+
+/// Review of #1031: nesting and repeated names cost no quadratic time (minutes before).
+#[test]
+fn test_zig_hostile_nesting_ends_1004() {
+    kinds::register_kinds();
+    let deep = format!(
+        "fn f() void {{ {}{}{} }}\n",
+        "{".repeat(5000),
+        "@This().g();".repeat(1000),
+        "}".repeat(5000)
+    );
+    let wide = format!("fn f() void {{ {} }}\n", "{var a=b;a.c();}".repeat(40_000));
+    let inits = format!(
+        "fn f() void {{ {}{}{} }}\n",
+        "{".repeat(3000),
+        "var l: T = .init();".repeat(2000),
+        "}".repeat(3000)
+    );
+    for src in [deep, wide, inits] {
+        crate::extract::file_from_bytes("a.zig", src.as_bytes());
+    }
 }

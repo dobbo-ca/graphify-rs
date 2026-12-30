@@ -7353,6 +7353,35 @@ impl<'a, 'j> Binder<'a, 'j> {
                 {
                     continue;
                 }
+                // D-1121: a Zig value of an imported type binds in the imported file only.
+                if let Some(rest) = c.recv.strip_prefix(super::zig::ZIG_IMPORTED_RECV) {
+                    let (spec, ty) = rest
+                        .split_once(super::zig::ZIG_IMPORTED_RECV)
+                        .unwrap_or_default();
+                    let file = path::join(&[&path::dir(&r.file), spec]);
+                    let want = if ty.is_empty() {
+                        make_id(&[&file, &c.callee])
+                    } else {
+                        make_id(&[&file, ty, &c.callee])
+                    };
+                    let found = ids2(self.local, &file, &c.callee);
+                    if let Some(&tgt) = found.iter().find(|id| id.as_str() == want) {
+                        add(
+                            &mut edges,
+                            Edge {
+                                source: (&c.caller_id).into(),
+                                target: tgt,
+                                relation: Relation::CALLS,
+                                confidence: Confidence::INFERRED,
+                                source_file: rf,
+                                source_location: c.loc,
+                                context: "call",
+                                ..Edge::default()
+                            },
+                        );
+                    }
+                    continue;
+                }
                 // `h.q.Get()` in a method of Handler: the receiver is the type of its field q,
                 // else (as before) just the field's name.
                 let mut scope = GoScope::None;
