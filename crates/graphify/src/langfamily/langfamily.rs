@@ -126,6 +126,12 @@ pub fn of(source_file: &str) -> &'static str {
     by_ext(&to_lower(e))
 }
 
+/// Whether `file` is YAML, whose keys are data: no code names them.
+pub fn is_yaml(file: &str) -> bool {
+    let ext = lang_ext(file);
+    ext.eq_ignore_ascii_case(".yaml") || ext.eq_ignore_ascii_case(".yml")
+}
+
 /// Go `langfamily.Cross`: whether `a` and `b` are in different, both-known families.
 pub fn cross(a: &str, b: &str) -> bool {
     let (fa, fb) = (of(a), of(b));

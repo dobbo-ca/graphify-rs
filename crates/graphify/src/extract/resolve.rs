@@ -9,6 +9,7 @@
 
 use crate::cli::lookup::is_test_path;
 use crate::fasthash::{HashMap, HashSet};
+use crate::idutil::label_name;
 use std::borrow::{Borrow, Cow};
 use std::cell::{LazyCell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1964,6 +1965,53 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             } else {
                 None
             };
+            // D-1141: upstream binds a qualified C++ type only to a definition whose
+            // qualified name ends with what is written, the file's own one first.
+            let cpp_qual = c_fam && is_ref && !std_ref && !t.qual.is_empty();
+            let type_like_of = || {
+                let rust_only: HashSet<&str> = results
+                    .iter()
+                    .flat_map(|r| r.rust_only.iter().map(String::as_str))
+                    .collect();
+                // An ObjC implementation is one class with its header.
+                let objc = super::objc::folded(results);
+                // D-242: a Java anonymous class, or a member type of one, is no type here.
+                // A type's `contains` edge comes before those of its members.
+                let mut java_anon = anon_ids(results);
+                for e in results.iter().flat_map(|r| &r.edges) {
+                    if e.relation == Relation::CONTAINS && java_anon.contains(e.source.as_str()) {
+                        java_anon.insert(&e.target);
+                    }
+                }
+                let mut m: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
+                for n in results.iter().flat_map(|r| &r.nodes) {
+                    let l = n.label.as_str();
+                    if n.file_type != "code"
+                        // a package name is no type
+                        || n.is_package()
+                        || n.source_file.is_empty()
+                        || langfamily::is_yaml(&n.source_file)
+                        || l.ends_with(')')
+                        || l.starts_with('.')
+                        || l.contains('.')
+                        || (plain_c.contains(n.source_file.as_str())
+                            && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
+                        || cpp.is_folded_forward(&n.id)
+                        || objc.contains(n.id.as_str())
+                        || rust_only.contains(n.id.as_str())
+                        || nested.contains(n.id.as_str())
+                            && (has_ext(&n.source_file, ".py") || is_kotlin(&n.source_file))
+                        || java_anon.contains(n.id.as_str())
+                    {
+                        continue;
+                    }
+                    let v = m.entry(label_name(l)).or_default();
+                    if !v.iter().any(|(id, _)| *id == n.id) {
+                        v.push((&n.id, &n.source_file));
+                    }
+                }
+                m
+            };
             let py_type = if has_ext(&t.file, ".py") {
                 py.type_path(r, t, nested.contains(t.from_id.as_str()))
             } else {
@@ -1973,6 +2021,18 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             if let Some(id) = kt_type {
                 stub_only = id.is_empty();
                 tgt = id;
+            } else if cpp_qual {
+                let wanted = format!("{}::{}", t.qual, t.name);
+                let tl = type_like.get_or_init(type_like_of);
+                let all = tl.get(&label_name(&name)).map_or(&[][..], Vec::as_slice);
+                let hits = all
+                    .iter()
+                    .filter(|(id, file)| cpp.is_qualified(id, &wanted, *file == t.file.as_str()));
+                let (own, other): (Vec<_>, Vec<_>) = hits.partition(|(_, f)| *f == t.file.as_str());
+                if let [(id, _)] = if own.is_empty() { &other[..] } else { &own[..] } {
+                    tgt = (*id).to_string();
+                }
+                stub_only = true;
             } else if let Some(id) = written.and_then(|w| w.get(&at)) {
                 stub_only = id.is_empty();
                 tgt.clone_from(id);
@@ -2146,51 +2206,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             if tgt.is_empty() && !js && !stub_only && c_fam {
                 // Upstream binds a name only to the one type of the corpus; else to its one
                 // function, unless the name is a base type.
-                let tl = type_like.get_or_init(|| {
-                    let rust_only: HashSet<&str> = results
-                        .iter()
-                        .flat_map(|r| r.rust_only.iter().map(String::as_str))
-                        .collect();
-                    // An ObjC implementation is one class with its header.
-                    let objc = super::objc::folded(results);
-                    // D-242: a Java anonymous class, or a member type of one, is no type here.
-                    // A type's `contains` edge comes before those of its members.
-                    let mut java_anon = anon_ids(results);
-                    for e in results.iter().flat_map(|r| &r.edges) {
-                        if e.relation == Relation::CONTAINS && java_anon.contains(e.source.as_str())
-                        {
-                            java_anon.insert(&e.target);
-                        }
-                    }
-                    let mut m: HashMap<String, Vec<(&str, &str)>> = HashMap::default();
-                    for n in results.iter().flat_map(|r| &r.nodes) {
-                        let l = n.label.as_str();
-                        if n.file_type != "code"
-                            // a package name is no type
-                            || n.is_package()
-                            || n.source_file.is_empty()
-                            || l.ends_with(')')
-                            || l.starts_with('.')
-                            || l.contains('.')
-                            || (plain_c.contains(n.source_file.as_str())
-                                && is_plain_or_salted(&n.id, &make_id(&[&n.source_file, l])))
-                            || cpp.is_folded_forward(&n.id)
-                            || objc.contains(n.id.as_str())
-                            || rust_only.contains(n.id.as_str())
-                            || nested.contains(n.id.as_str())
-                                && (has_ext(&n.source_file, ".py") || is_kotlin(&n.source_file))
-                            || java_anon.contains(n.id.as_str())
-                        {
-                            continue;
-                        }
-                        let v = m.entry(alnum(l)).or_default();
-                        if !v.iter().any(|(id, _)| *id == n.id) {
-                            v.push((&n.id, &n.source_file));
-                        }
-                    }
-                    m
-                });
-                let all = tl.get(&alnum(&name)).map_or(&[][..], Vec::as_slice);
+                let tl = type_like.get_or_init(type_like_of);
+                let all = tl.get(&label_name(&name)).map_or(&[][..], Vec::as_slice);
                 tgt = if let [(one, file)] = all {
                     // Another language family's lone node is no such type: a stub stays. The
                     // node's own file says so, for a node with no definition.
@@ -2418,8 +2435,11 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     continue;
                 }
                 // A salted type of the file (D-040) owns it too.
-                let type_owned =
-                    !go_qual && !std_ref && !t.bare && !type_defs(own, &name, &id_file).is_empty();
+                let type_owned = !cpp_qual
+                    && !go_qual
+                    && !std_ref
+                    && !t.bare
+                    && !type_defs(own, &name, &id_file).is_empty();
                 // D-197: a lower-case name the file `use`s (`c_int`) is that module's node, not a
                 // stub of its own. A capitalised one (`LanguageFn`) keeps its stub, and the import
                 // ends on it too (D-247): upstream's import and reference both name it.
@@ -11390,6 +11410,12 @@ pub(crate) fn stub_id(t: &TypeRef) -> String {
         make_id(&[&t.file, &format!("{}.{}", t.qual, t.name)])
     } else if t.qual == "std" && is_c_family(&t.file) {
         make_id(&["std", &t.name])
+    } else if t.relation == "references" && !t.qual.is_empty() && is_c_family(&t.file) {
+        // D-1141: one stub per written path (`a::b::X`, `a_b::X`).
+        salt_id(
+            &make_id(&[&t.file, &t.name]),
+            &format!("{}::{}", t.qual, t.name),
+        )
     } else if t.bare {
         make_id(&[&t.name])
     } else {
@@ -12317,14 +12343,6 @@ impl<'a> ImportedSet<'a> {
         }
         Ref::filter_map(self.memo.borrow(), |m| m.as_ref().map(|(_, s)| s)).ok()
     }
-}
-
-/// Upstream `_node_label_key`: a label without the characters other than `[A-Za-z0-9_]`.
-pub(crate) fn alnum(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
 }
 
 /// Go `cSource`: the extensions of C and C++ source files.

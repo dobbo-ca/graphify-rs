@@ -3,6 +3,7 @@
 //! a file; then `resolve`, upstream's `_merge_decl_def_classes` (a header and its implementation
 //! are one class) and `_resolve_objc_member_calls` (a message binds by its receiver's type).
 
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
@@ -1481,12 +1482,9 @@ fn bind_sends(
     {
         return;
     }
-    let key = |name: &str| -> String {
-        name.chars()
-            .filter(char::is_ascii_alphanumeric)
-            .collect::<String>()
-            .to_ascii_lowercase()
-    };
+    // Upstream `label_key`.
+    let key =
+        |name: &str| -> String { to_lower(&label_name(name).replace('_', "")).replace('ς', "σ") };
     let mut named: HashMap<String, Vec<String>> = HashMap::new();
     // A protocol is no receiver.
     for c in classes.iter().filter(|c| c.kind != "P") {

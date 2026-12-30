@@ -6,6 +6,7 @@
 //! scoping (the caller's type and bases hide a Module's member, a Module is in scope through its
 //! namespace, names ignore case) is not the shared binder's name match.
 
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -1064,14 +1065,6 @@ impl<'a> Index<'a> {
     }
 }
 
-/// Upstream `_node_label_key`.
-fn label_key(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
-}
-
 /// Upstream `_rewire_unique_stub_nodes` for the stubs of VB files, which runs before the calls are
 /// resolved: an edge onto one follows to the one type-like definition with its label, of the
 /// .NET family. A stub that no edge names any more is dropped.
@@ -1081,7 +1074,7 @@ fn rewire_stubs(files: &[&Result], nodes: &mut [Vec<model::Node>], edges: &mut [
     let stubs: BTreeSet<(usize, &str, String)> = (files.iter().enumerate())
         .flat_map(|(i, r)| r.nodes.iter().map(move |n| (i, n)))
         .filter(|(_, n)| n.source_file.is_empty())
-        .map(|(i, n)| (i, n.id.as_str(), label_key(&n.label)))
+        .map(|(i, n)| (i, n.id.as_str(), label_name(&n.label)))
         .filter(|(.., key)| !key.is_empty())
         .collect();
     if stubs.is_empty() {
@@ -1099,11 +1092,11 @@ fn rewire_stubs(files: &[&Result], nodes: &mut [Vec<model::Node>], edges: &mut [
             || label.contains('.')
             || n.id.starts_with("csharp_namespace_")
             // A YAML key is data: no code names it.
-            || matches!(langfamily::lang_ext(&n.source_file), ".yaml" | ".yml")
+            || langfamily::is_yaml(&n.source_file)
         {
             continue;
         }
-        let key = label_key(label);
+        let key = label_name(label);
         let folded = fold(&key);
         if wanted.contains(&folded) {
             let entry = (key, n.id.as_str(), n.source_file.as_str());

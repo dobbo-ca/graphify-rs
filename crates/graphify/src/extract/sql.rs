@@ -5,6 +5,7 @@
 //! schema one node that contains the objects named in it (D-972).
 
 use crate::fasthash::{HashMap, HashSet};
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -1635,12 +1636,6 @@ pub(crate) fn bind_stubs(
     if stubs.is_empty() {
         return;
     }
-    let key = |label: &str| -> String {
-        label
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect()
-    };
     let folds = |file: &str| {
         matches!(
             to_lower(langfamily::lang_ext(file)).as_str(),
@@ -1662,17 +1657,11 @@ pub(crate) fn bind_stubs(
                 | ".vb"
         )
     };
-    let yaml = |file: &str| {
-        matches!(
-            to_lower(langfamily::lang_ext(file)).as_str(),
-            ".yaml" | ".yml"
-        )
-    };
     // Only the ids and the names of the stubs are looked up: no other node is indexed.
     let ids: HashSet<&str> = stubs.iter().map(|(_, n)| n.id.as_str()).collect();
     let names: HashSet<String> = stubs
         .iter()
-        .map(|(_, n)| to_lower(&key(&n.label)))
+        .map(|(_, n)| to_lower(&label_name(&n.label)))
         .collect();
     let mut defined: HashSet<&str> = HashSet::default();
     let mut types: HashMap<String, Vec<&GraphNode>> = HashMap::default();
@@ -1683,11 +1672,11 @@ pub(crate) fn bind_stubs(
             defined.insert(n.id.as_str());
         }
         let (label, file) = (trim_space(&n.label), n.source_file.as_str());
-        let k = key(label);
+        let k = label_name(label);
         if k.is_empty()
             || n.file_type != "code"
             || label.starts_with('.')
-            || yaml(file)
+            || langfamily::is_yaml(file)
             || !names.contains(&to_lower(&k))
         {
             continue;
@@ -1707,7 +1696,7 @@ pub(crate) fn bind_stubs(
         .into_iter()
         .filter(|(_, n)| !defined.contains(n.id.as_str()))
         .filter_map(|(from, n)| {
-            let k = key(&n.label);
+            let k = label_name(&n.label);
             let one = |m: &HashMap<String, Vec<&GraphNode>>, k: &str| match m.get(k)?.as_slice() {
                 [n] => Some((n.id.to_string(), n.source_file.to_string())),
                 _ => None,

@@ -38,6 +38,8 @@ type Using<'a> = (Cow<'a, str>, &'a str, &'a str);
 
 #[derive(Default)]
 pub(crate) struct CppTypes<'a> {
+    /// D-1141: the qualified names of a type node.
+    qualified: HashMap<&'a str, Vec<&'a str>>,
     /// (class, field) to a type; "" once two types were declared. A smart pointer is `~T`.
     fields: HashMap<(&'a str, &'a str), Cow<'a, str>>,
     /// (function id, name) to its parameter or local; `None` when there are two or more.
@@ -506,6 +508,9 @@ impl<'a> CppTypes<'a> {
                 ["K", name, tag] => {
                     x.c_typedefs.entry(name).or_default().push((file, tag));
                 }
+                ["Q", id, path] => {
+                    x.qualified.entry(id).or_default().push(path);
+                }
                 ["J", tag] => {
                     x.broken_bodies.insert((file, tag));
                 }
@@ -966,6 +971,22 @@ impl<'a> CppTypes<'a> {
                 }
             }
         }
+    }
+
+    /// D-1141, upstream `_cpp_qualified_matches`: whether the type node `id` is what `wanted`
+    /// names. An anonymous namespace is transparent in its own file only.
+    pub(crate) fn is_qualified(&self, id: &str, wanted: &str, same_file: bool) -> bool {
+        self.qualified.get(id).is_some_and(|paths| {
+            paths.iter().any(|p| {
+                let p = if same_file {
+                    p.replace("@anon::", "").into()
+                } else {
+                    Cow::Borrowed(*p)
+                };
+                p.strip_suffix(wanted)
+                    .is_some_and(|head| head.is_empty() || head.ends_with("::"))
+            })
+        })
     }
 
     /// Whether `id` is a class forward declaration that folds into its definition.
