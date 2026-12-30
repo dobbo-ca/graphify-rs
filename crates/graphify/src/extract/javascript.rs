@@ -3956,9 +3956,8 @@ pub(super) fn register_kinds() {
 }
 
 /// Go `jsNestedCall` (`javascript.go:1401`): binds a call to a nested function seen from its
-/// scope, once per (caller, callee). Go keeps `jsLinked` on the builder; here each language
-/// passes its own set. Shared with python.go.
-pub(crate) fn js_nested_call(
+/// scope, once per (caller, callee). Go keeps `jsLinked` on the builder.
+fn js_nested_call(
     b: &mut super::builder::Builder,
     linked: &mut crate::fasthash::HashSet<(String, String)>,
     caller_id: &str,
