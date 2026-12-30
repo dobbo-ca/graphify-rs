@@ -249,10 +249,13 @@ fn ask_inner(
         // the seeds without an edge
         let names = infer_context(question);
         let w: BTreeSet<String> = names.iter().map(|n| n.to_string()).collect();
-        if g.links
-            .iter()
-            .any(|l| keeps(&w, l) && (seeds.contains(&l.source) || seeds.contains(&l.target)))
-        {
+        let class_of = g.constructor_classes();
+        let of_seed = |l: &Link| {
+            seeds.contains(&l.source)
+                || seeds.contains(&l.target)
+                || constructed(&class_of, l).is_some_and(|c| seeds.iter().any(|s| s == c))
+        };
+        if g.links.iter().any(|l| keeps(&w, l) && of_seed(l)) {
             context = format!("Context: {} (heuristic) | ", names.join(", "));
             want = Some(w);
         }
@@ -279,15 +282,22 @@ fn ask_inner(
     );
     // only the subgraph's links, to keep big graphs cheap
     let mut pairs: HashMap<(&str, &str), Vec<&Link>> = HashMap::new();
+    let class_of = g.constructor_classes();
     for l in &g.links {
-        if want.as_ref().is_none_or(|w| keeps(w, l))
-            && nodes.contains(&l.source)
-            && nodes.contains(&l.target)
-        {
+        if want.as_ref().is_some_and(|w| !keeps(w, l)) || !nodes.contains(&l.source) {
+            continue;
+        }
+        if nodes.contains(&l.target) {
             pairs
                 .entry(pair_key(&l.source, &l.target))
                 .or_default()
                 .push(l);
+        }
+        // D-1270: the edge also shows where the walk went from the class to its caller.
+        if let Some(class) = constructed(&class_of, l)
+            && let Some(class) = nodes.get(class)
+        {
+            pairs.entry(pair_key(&l.source, class)).or_default().push(l);
         }
     }
     let (flag, body) = subgraph_to_text(
@@ -935,6 +945,14 @@ fn keeps(want: &BTreeSet<String>, l: &Link) -> bool {
         || l.matches(|r| want.contains(r) || (r == "calls" && want.contains("call")))
 }
 
+/// D-1270: the class that the call `l` constructs.
+fn constructed<'g>(class_of: &HashMap<&str, &'g str>, l: &Link) -> Option<&'g str> {
+    class_of
+        .get(l.target.as_str())
+        .copied()
+        .filter(|_| l.is_call())
+}
+
 /// The relation words of a question, by the context they name.
 const CONTEXT_HINTS: [(&str, &[&str]); 2] = [
     (
@@ -961,24 +979,33 @@ fn infer_context(question: &str) -> Vec<&'static str> {
 /// Go `relationAdj`: the adjacency and degree to traverse, the whole graph's when `want` is
 /// `None` (Go `nil`), otherwise only the links whose relation is in `want`. D-382: the neighbours
 /// of a node are in link order, as upstream's adjacency, where Go sorts them by id.
-pub(super) fn relation_adj(
-    g: &Graph,
+pub(super) fn relation_adj<'g>(
+    g: &'g Graph,
     want: Option<&BTreeSet<String>>,
 ) -> (Adj, BTreeMap<String, i64>) {
     let mut adj = Adj::new();
     let mut deg: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    let class_of = g.constructor_classes();
+    let mut join = |a: &'g str, b: &'g str| {
+        for (a, b) in [(a, b), (b, a)] {
+            if seen.insert((a, b)) {
+                adj.entry(a.to_string()).or_default().push(b.to_string());
+            }
+        }
+    };
     for l in &g.links {
         if want.is_some_and(|w| !keeps(w, l)) {
             continue;
         }
-        for (a, b) in [(&l.source, &l.target), (&l.target, &l.source)] {
-            if seen.insert((a, b)) {
-                adj.entry(a.clone()).or_default().push(b.clone());
-            }
-        }
+        join(&l.source, &l.target);
         *deg.entry(l.source.clone()).or_default() += 1;
         *deg.entry(l.target.clone()).or_default() += 1;
+        // D-1270: a construction also joins its caller to the class.
+        if let Some(class) = constructed(&class_of, l) {
+            join(&l.source, class);
+            *deg.entry(class.to_string()).or_default() += 1;
+        }
     }
     (adj, deg)
 }

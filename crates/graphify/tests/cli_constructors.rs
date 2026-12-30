@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::HashSet;
 
-use common::{TempDir, run_in};
+use common::{TempDir, rg_usable, run_in};
 use gostd::json::Value;
 
 /// `(source label, target label)` of every `calls` edge, the labels with their file.
@@ -165,4 +165,39 @@ fn affected_of_a_base_reaches_the_constructions_of_a_subclass() {
     run(&d, &["build", "."]);
     let out = run(&d, &["affected", "Base"]);
     assert!(out.contains("use()"), "{out}");
+}
+
+/// The queries that read one node: the calls of the constructor are calls of the class.
+#[test]
+fn explain_ask_and_the_rg_check_count_the_calls_of_the_constructor() {
+    let d = TempDir::new();
+    let repo = "class Repo:\n    def __init__(self):\n        pass\n";
+    d.write("a.py", repo);
+    d.write("b.py", repo);
+    d.write("use_a.py", "from a import Repo\n\ndef ua():\n    Repo()\n");
+    d.write("use_b.py", "from b import Repo\n\ndef ub():\n    Repo()\n");
+    d.write(
+        "c.py",
+        "class Only:\n    def __init__(self):\n        pass\n",
+    );
+    d.write("use_c.py", "from c import Only\n\ndef uc():\n    Only()\n");
+    run(&d, &["build", "."]);
+
+    let out = run(&d, &["explain", "Only"]);
+    assert!(out.contains("uc()"), "{out}");
+    for args in [
+        &["ask", "Only", "--context", "call"][..],
+        &["ask", "who calls Only"],
+    ] {
+        let out = run(&d, args);
+        assert!(out.contains("EDGE uc() --calls"), "{args:?}: {out}");
+    }
+    // The other `Repo` is no missed call of this one.
+    if rg_usable("explain_ask_and_the_rg_check_count_the_calls_of_the_constructor") {
+        let out = run(&d, &["callers", "a.py:Repo"]);
+        assert!(
+            out.contains("use_a.py:4") && out.contains("rg agrees"),
+            "{out}"
+        );
+    }
 }

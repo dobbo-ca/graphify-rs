@@ -73,10 +73,7 @@ pub fn affected_seeds(
     // reaches its dependent A.
     let mut rev: HashMap<&str, Vec<&str>> = HashMap::new();
     // D-1270: who depends on a constructor depends on its class too.
-    let class_of: HashMap<&str, &str> = (g.links.iter())
-        .filter(|l| l.is_constructor())
-        .map(|l| (l.target.as_str(), l.source.as_str()))
-        .collect();
+    let class_of = g.constructor_classes();
     for l in &g.links {
         if l.matches(|r| rel_set.contains(r)) {
             let class = class_of.get(l.target.as_str()).copied();

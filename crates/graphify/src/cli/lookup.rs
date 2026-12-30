@@ -1957,27 +1957,31 @@ fn rg_misses(
     // A line the graph resolved to a call edge into some node of this name belongs to that
     // callee already (a same-named method elsewhere); a line whose edges go to other names
     // may still hold a call to this one. A node of this name defines on its own line.
-    let known: HashSet<(&str, u32)> =
-        v.g.links
-            .iter()
-            .filter(|l| is_call(l))
-            .filter(|l| {
-                v.by_id
-                    .get(l.target.as_str())
-                    .is_some_and(|t| simple(symbol(&t.label)) == name)
-            })
-            .flat_map(|l| {
-                (l.locations()).filter_map(move |at| Some((l.source_file.as_str(), line_of(at)?)))
-            })
-            .chain(
-                v.g.nodes
-                    .iter()
-                    // `size = size()` in a class body still calls `size` (D-265)
-                    .filter(|n| !n.is_value() && simple(symbol(&n.label)) == name)
-                    .flat_map(sites)
-                    .filter_map(|(f, l)| l.map(|l| (f, l))),
-            )
-            .collect();
+    // D-1270: a call of a constructor is a call of the name of its class too.
+    let class_of = v.g.constructor_classes();
+    let named = |id: &str| {
+        v.by_id
+            .get(id)
+            .is_some_and(|t| simple(symbol(&t.label)) == name)
+    };
+    let known: HashSet<(&str, u32)> = v
+        .g
+        .links
+        .iter()
+        .filter(|l| is_call(l))
+        .filter(|l| named(&l.target) || class_of.get(l.target.as_str()).is_some_and(|c| named(c)))
+        .flat_map(|l| {
+            (l.locations()).filter_map(move |at| Some((l.source_file.as_str(), line_of(at)?)))
+        })
+        .chain(
+            v.g.nodes
+                .iter()
+                // `size = size()` in a class body still calls `size` (D-265)
+                .filter(|n| !n.is_value() && simple(symbol(&n.label)) == name)
+                .flat_map(sites)
+                .filter_map(|(f, l)| l.map(|l| (f, l))),
+        )
+        .collect();
     // A bare `len(x)` in Go is the builtin, never the method `T.len()` (#563).
     let builtin = ext == "go" && symbol(&target.label).contains('.') && GO_BUILTINS.contains(&name);
     let selected = format!(".{name}(");
