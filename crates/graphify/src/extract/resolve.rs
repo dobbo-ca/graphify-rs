@@ -2643,6 +2643,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         }
     }
     let walk_supers = related_supers(results, &supers, &inherit);
+    let same_name = swift_same_name(results);
     // D-394: the bases that the calls of nested Kotlin types follow: a Java one only when its name
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
@@ -2987,6 +2988,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         typed_methods: &typed_methods,
         supers: &supers,
         walk_supers: &walk_supers,
+        same_name: &same_name,
         open_super: &open_super,
         kt_supers: &kt_supers,
         kt_open: &kt_open,
@@ -6253,6 +6255,8 @@ struct Binder<'a, 'j> {
     /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
     typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
+    /// D-1230: see [`swift_same_name`].
+    same_name: &'a HashMap<String, Vec<String>>,
     /// D-1230: see [`related_supers`].
     walk_supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
@@ -6455,6 +6459,10 @@ impl<'a, 'j> Binder<'a, 'j> {
             let sets = [self.nested, self.stubs];
             let (m, s, o) = (self.methods, self.walk_supers, self.open_super);
             tgt = self_target_where(k, name, false, m, s, o, sets, fits);
+            // A base outside the corpus can declare the name: no class around is surely meant.
+            if tgt.is_empty() && open_jvm_chain(k, s, o).is_some() {
+                break;
+            }
             k = self.class_around(k);
         }
         let mut related: HashSet<&'k str> = HashSet::default();
@@ -6475,6 +6483,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             let bases = ids(self.walk_supers, c);
             complete &= bases.len() <= 256;
             todo.extend(bases.iter().take(256).map(String::as_str));
+            todo.extend(ids(self.same_name, c).iter().map(String::as_str));
             todo.push(self.class_around(c));
         }
         (tgt, related, complete)
@@ -8949,6 +8958,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                                         .collect(),
                                 )
                             };
+                            // As for Python: dropping methods must not make a name unique that
+                            // they made ambiguous, to leave the method of a class elsewhere.
+                            let free = |id: &Text| text(owner, id).is_empty();
+                            if !here.iter().any(free) && !all.iter().all(free) {
+                                here = Cow::Borrowed(&[]);
+                                all = Cow::Borrowed(&[]);
+                            }
                             // D-054: that must not leave a namespace function the caller
                             // cannot see.
                             let unseen = |id: &Text| {
@@ -10680,8 +10696,7 @@ fn self_target_where(
 
 /// D-1230: every link that can bring a method of one type into another, for the bare calls of
 /// Java, Scala, C++ and Swift: `supers`, interfaces, self types, the base edges that an extractor
-/// wrote itself, an enum of its constant, and the Swift nodes of one type name (a type and its
-/// extensions). Generous on purpose: it only keeps calls.
+/// wrote itself, and an enum of its constant.
 fn related_supers<'s>(
     results: &[Cow<'_, Result>],
     supers: &'s HashMap<String, Vec<String>>,
@@ -10719,7 +10734,6 @@ fn related_supers<'s>(
             link(&e.source, &e.target);
         }
     }
-    let mut swift: HashMap<&str, Vec<&str>> = HashMap::default();
     for r in results.iter().filter(|r| walked(&r.file)) {
         for e in &r.edges {
             if base(e) {
@@ -10728,21 +10742,28 @@ fn related_supers<'s>(
                 link(&e.target, &e.source);
             }
         }
-        if has_ext(&r.file, ".swift") {
-            for n in (r.nodes.iter()).filter(|n| !n.label.ends_with("()")) {
-                let v = swift.entry(&n.label).or_default();
-                // ponytail: 16 nodes of one name.
-                if v.len() < 16 && !v.contains(&n.id.as_str()) {
-                    v.push(&n.id);
-                }
+    }
+    out
+}
+
+/// D-1230: the other Swift nodes of each type name (a type and its extensions, or two types
+/// that share a name). They only keep a call: no target is chosen through them.
+fn swift_same_name(results: &[Cow<'_, Result>]) -> HashMap<String, Vec<String>> {
+    let mut swift: HashMap<&str, Vec<&str>> = HashMap::default();
+    for r in results.iter().filter(|r| has_ext(&r.file, ".swift")) {
+        for n in (r.nodes.iter()).filter(|n| !n.label.ends_with("()")) {
+            let v = swift.entry(&n.label).or_default();
+            // ponytail: 16 nodes of one name.
+            if v.len() < 16 && !v.contains(&n.id.as_str()) {
+                v.push(&n.id);
             }
         }
     }
+    let mut out: HashMap<String, Vec<String>> = HashMap::default();
     for ids in swift.values().filter(|v| v.len() > 1) {
         for a in ids {
-            for b in ids.iter().filter(|b| *b != a) {
-                link(a, b);
-            }
+            let others = ids.iter().filter(|b| *b != a).map(|b| b.to_string());
+            out.entry(a.to_string()).or_default().extend(others);
         }
     }
     out

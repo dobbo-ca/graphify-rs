@@ -836,17 +836,22 @@ pub(crate) fn ruby_const_calls(
             }
         }
     }
-    // A `def` in a `Struct.new` block is a function of the file (D-191): it answers for the
-    // factory classes of that file.
-    for r in ruby().filter(|r| !r.rb_classes.is_empty()) {
-        let methods: HashSet<&str> = (r.edges.iter())
-            .filter(|e| e.relation == Relation::METHOD)
-            .map(|e| e.target.as_str())
-            .collect();
-        for d in (r.defs.iter()).filter(|d| !methods.contains(d.id.as_str())) {
-            for class in &r.rb_classes {
-                let v = typed.entry((class, &d.name)).or_default();
-                v.push((&d.id, true, false));
+    // A factory class (`Struct.new`, `Class.new`) has its block's defs as functions of the file
+    // (D-191) and no base: the one def of the name in its file answers. So for any class that a
+    // script without the extension does not list.
+    let mut factory: HashMap<&str, &str> = HashMap::default();
+    // (file, name) -> the def, or `None` for several.
+    let mut only: HashMap<(&str, &str), Option<&str>> = HashMap::default();
+    for r in ruby() {
+        let script = r.rb_unsafe.iter().any(|u| u == RB_SCRIPT);
+        if r.rb_classes.is_empty() && !script {
+            continue;
+        }
+        factory.extend(r.rb_classes.iter().map(|c| (c.as_str(), r.file.as_str())));
+        for d in r.defs.iter().filter(|d| !d.is_static) {
+            let at = only.entry((&r.file, &d.name)).or_insert(Some(&d.id));
+            if *at != Some(&d.id) {
+                *at = None;
             }
         }
     }
@@ -885,6 +890,12 @@ pub(crate) fn ruby_const_calls(
                     let b = label_of.get(b.as_str()).copied()?;
                     shut |= base.is_some_and(|old| old != b);
                     base = Some(b);
+                }
+            }
+            if found.is_none() && instance {
+                let file = (by_path.get(path).into_iter().flatten()).find_map(|id| factory.get(id));
+                if let Some(&file) = file {
+                    return only.get(&(file, name)).copied().flatten();
                 }
             }
             if let Some(m) = found {
@@ -954,6 +965,12 @@ pub(crate) fn ruby_const_calls(
             });
             let hits: Vec<_> = hits.collect();
             let Some((path, _)) = hits.first() else {
+                if typed_recv.is_some()
+                    && let Some(&Some(m)) = only.get(&(r.file.as_str(), c.callee.as_str()))
+                    && r.rb_unsafe.iter().any(|u| u == RB_SCRIPT)
+                {
+                    edge(m);
+                }
                 continue;
             };
             // A type reopened in another file is a node there too.

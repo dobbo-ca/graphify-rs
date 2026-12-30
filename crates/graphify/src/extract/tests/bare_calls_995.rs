@@ -298,3 +298,41 @@ fn a_call_whose_class_chain_is_wider_than_its_bases_stays() {
         check(&files, &[[from, "calls", to]], &[]);
     }
 }
+
+// Second review of #1049.
+#[test]
+fn a_namesake_or_an_open_base_chooses_no_wrong_target() {
+    // Two Swift types of one name are not each other's base.
+    check(
+        &[
+            ("A.swift", "struct Row: View { func layout() {} }\n"),
+            (
+                "B.swift",
+                "func layout() {}\nstruct Row: View { func show() { layout() } }\n",
+            ),
+        ],
+        &[[".show()", "calls", "layout()"]],
+        &[[".show()", "calls", ".layout()"]],
+    );
+    // `start()` may be `Thread.start()`.
+    check(
+        &[(
+            "Server.java",
+            "class Server { void start() {} class Worker extends Thread { void boot() { start(); } } }\n",
+        )],
+        &[],
+        &[["Worker.boot()", "calls", "Server.start()"]],
+    );
+    // Three `min`: the two of the file do not make the third one unique.
+    check(
+        &[
+            (
+                "a.cpp",
+                "class A { int min(int a,int b){return 0;} };\nclass B { int min(int a,int b){return 0;} };\nclass C { void go(){ min(1,2); } };\n",
+            ),
+            ("b.cpp", "class D { int min(int a,int b){return 0;} };\n"),
+        ],
+        &[],
+        &[["C.go()", "calls", "D.min()"]],
+    );
+}

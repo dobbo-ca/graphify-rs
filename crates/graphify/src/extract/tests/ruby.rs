@@ -1301,3 +1301,18 @@ fn test_typed_receivers_keep_the_edges_by_name_d1231() {
         assert!(has_edge(&ext, from, "calls", to), "{from}: {calls:?}");
     }
 }
+
+// D-1231, second review of #1049: a factory class keeps the edge by the one name of its file.
+#[test]
+fn test_factory_classes_keep_the_edge_by_name_d1231() {
+    let ext = run(&[(
+        "e.rb",
+        "class AppError\n  def code; 1; end\nend\nNotFound = Class.new(AppError)\nclass Api\n  def run; NotFound.new.code; end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Api.run()", "calls", "AppError.code()"));
+    let ext = run(&[(
+        "bin/tool",
+        "#!/usr/bin/env ruby\nPoint = Struct.new(:x) do\n  def dist; x; end\nend\ndef main\n  Point.new(1).dist\nend\n",
+    )]);
+    assert!(has_edge(&ext, "main()", "calls", "dist()"));
+}
