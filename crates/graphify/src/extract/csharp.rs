@@ -1744,6 +1744,8 @@ fn cs_scope_of<'f>(
             // A lambda or a block hides the field only inside itself (#870).
             if let Some(f) = fields.get(k)
                 && f != v
+                // D-1150: a keyword-typed field hides no typed local or parameter.
+                && !f.starts_with('*')
                 && (scope.start_byte(), scope.end_byte()) == (body.start_byte(), body.end_byte())
                 && !matches!(
                     scope.kind(),
@@ -1875,7 +1877,8 @@ fn cs_scope_of<'f>(
                     let typ = cs_recv_type(n.child_by_field_name("type"), src);
                     let name = node_text(name, src);
                     // Its scope is a branch, not all of `scope`.
-                    if fields.get(name.as_ref()).is_some_and(|f| *f != typ) {
+                    let other = |f: &String| *f != typ && !f.starts_with('*');
+                    if fields.get(name.as_ref()).is_some_and(other) {
                         s.poison.insert(name.to_string());
                     }
                     bind(&mut s, &name, &typ, scope, "");

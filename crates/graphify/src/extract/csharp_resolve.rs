@@ -46,6 +46,9 @@ pub(crate) struct CsIndex<'a> {
     by_name: HashMap<String, Vec<String>>,
     /// name\0namespace -> the ids of by_name, by path segment
     by_ns: HashMap<String, Vec<String>>,
+    /// #1000: name\0namespace of several declarations -> how many are in a file, in a directory
+    /// and below one, so that `nearest` scans none of them
+    near: HashMap<String, CsNear>,
     /// cs_key of type name -> type ids
     by_key: HashMap<String, Vec<String>>,
     /// type id\0cs_key of method name -> method ids
@@ -96,7 +99,9 @@ pub(crate) struct CsIndex<'a> {
     /// (method id, fewest and most arguments `x.M(rest)` takes; `usize::MAX` for `params`)
     ext: HashMap<String, Vec<(String, usize, usize)>>,
     /// #998: cs_key of method name -> every extension method of that name
-    by_ext: HashMap<String, Vec<Ext>>,
+    by_ext: HashMap<String, HashMap<String, Vec<Ext>>>,
+    /// #998: of those, the `this T` and `this object` ones
+    any_ext: HashMap<String, Vec<Ext>>,
     /// #998: cs_key of every method name that is not only an extension
     regular: HashSet<String>,
     /// D-127: method id -> (fewest, most) arguments it takes; `usize::MAX` for `params`
@@ -149,6 +154,7 @@ pub(crate) struct CsIndex<'a> {
 
 /// #998: an extension method: its id, the name of its `this` type (`*` for a type parameter) and
 /// the fewest and most arguments `x.M(rest)` takes.
+#[derive(Clone)]
 struct Ext {
     id: String,
     this: String,
@@ -162,6 +168,11 @@ const CS_BCL_MEMBERS: &str = " Add Any Cast Clear Compare CompareTo Concat Conta
     Dispose Equals First ForEach Format GetEnumerator GetHashCode GetType GetValue IndexOf Insert \
     Join Keys Last Length Parse Remove Replace Select Split Substring ToArray ToDictionary ToLower \
     ToList ToString ToUpper Trim TryParse Values Where ";
+
+const CS_KEYWORDS: [&str; 17] = [
+    "bool", "byte", "sbyte", "char", "decimal", "double", "float", "int", "uint", "nint", "nuint",
+    "long", "ulong", "short", "ushort", "object", "string",
+];
 
 /// The keyword of a built-in type (`System.Boolean` is `bool`), else the name.
 fn cs_keyword(name: &str) -> &str {
@@ -220,6 +231,7 @@ pub(crate) fn new_cs_index<'a>(
         namespaces: HashSet::default(),
         by_name: HashMap::default(),
         by_ns: HashMap::default(),
+        near: HashMap::default(),
         by_key: HashMap::default(),
         mkey: HashMap::default(),
         fields: HashMap::default(),
@@ -248,6 +260,7 @@ pub(crate) fn new_cs_index<'a>(
         mname: HashMap::default(),
         ext: HashMap::default(),
         by_ext: HashMap::default(),
+        any_ext: HashMap::default(),
         regular: HashSet::default(),
         sig: HashMap::default(),
         hidden: HashMap::default(),
@@ -560,19 +573,31 @@ pub(crate) fn new_cs_index<'a>(
         for id in ids.iter() {
             let k = format!("{name}\0{}", text(&x.ns, id));
             if !x.upper.get(id).copied().unwrap_or(false) {
-                let all = x.by_ns.entry(k).or_default();
-                if !contains(all, id) {
-                    all.push(id.clone());
-                }
+                x.by_ns.entry(k).or_default().push(id.clone());
             }
         }
     }
     // Upstream `_definition_sort_key`: by path segment, so `app/` is before `app-feature/`.
-    for ids in x.by_ns.values_mut() {
+    for (key, ids) in &mut x.by_ns {
         ids.sort_by_cached_key(|id| {
             let file = text(id_file, id).split('/').collect::<Vec<_>>();
             (file, id.clone())
         });
+        ids.dedup();
+        if ids.len() < 2 {
+            continue;
+        }
+        let near = x.near.entry(key.clone()).or_default();
+        for id in ids.iter() {
+            let file = text(id_file, id);
+            near.file.entry(file.to_string()).or_default().add(id);
+            let mut dir = file.rsplit_once('/').map_or("", |d| d.0);
+            near.dir.entry(dir.to_string()).or_default().add(id);
+            while !dir.is_empty() {
+                near.under.entry(dir.to_string()).or_default().add(id);
+                dir = dir.rsplit_once('/').map_or("", |d| d.0);
+            }
+        }
     }
     let extensions: HashSet<&str> = exts.iter().map(|e| e.1.as_str()).collect();
     x.regular = (x.mname.iter())
@@ -590,18 +615,29 @@ pub(crate) fn new_cs_index<'a>(
         };
         let t = match name.as_str() {
             "*" => String::new(),
-            _ => x.resolve(&name, &class, true, text(id_file, &class)),
+            _ => x.resolve(
+                name.trim_end_matches("[]"),
+                &class,
+                true,
+                text(id_file, &class),
+            ),
         };
         if !t.is_empty() && t != "^" {
             let key = format!("{t}\0{key}");
             x.ext.entry(key).or_default().push((m.clone(), low, max));
         }
-        x.by_ext.entry(key).or_default().push(Ext {
+        let ext = Ext {
             id: m,
             this: name,
             low,
             max,
-        });
+        };
+        if cs_any(&ext.this) {
+            x.any_ext.entry(key.clone()).or_default().push(ext.clone());
+        }
+        let ns = text(&x.ns, &class).to_string();
+        let levels = x.by_ext.entry(key).or_default();
+        levels.entry(ns).or_default().push(ext);
     }
     x
 }
@@ -615,6 +651,16 @@ pub(crate) struct CsMemo {
     picks: HashMap<[String; 3], CsPick>,
     /// name -> its candidates, indexed
     cands: HashMap<String, CsCands>,
+    /// #998: callee, receiver type, caller's type, argument count -> its extension
+    exts: HashMap<(String, Option<String>, String, Option<usize>), String>,
+}
+
+/// #1000: the declarations of one `name\0namespace`, counted by where they are.
+#[derive(Default)]
+struct CsNear {
+    file: HashMap<String, CsHit>,
+    dir: HashMap<String, CsHit>,
+    under: HashMap<String, CsHit>,
 }
 
 /// Go `csPick`: a cached choice among the types of one name.
@@ -696,25 +742,16 @@ impl CsIndex<'_> {
         if let [one] = ids.as_slice() {
             return Some(one);
         }
-        let dirs = |f: &str| {
-            let dir = f.rsplit_once('/').map_or("", |x| x.0);
-            dir.split('/')
-                .filter(|d| !d.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        };
-        let here = dirs(file);
-        let score = |id: &String| {
-            let f = text(self.id_file, id);
-            let there = dirs(f);
-            let common = here.iter().zip(&there).take_while(|(a, b)| a == b).count();
-            (f == file, here == there, common)
-        };
-        let scores: Vec<_> = ids.iter().map(score).collect();
-        let best = *scores.iter().max()?;
-        let mut at = (0..ids.len()).filter(|&i| scores[i] == best);
-        match (at.next(), at.next()) {
-            (Some(i), None) if best != (false, false, 0) => Some(&ids[i]),
+        let near = self.near.get(key)?;
+        let dir = file.rsplit_once('/').map_or("", |d| d.0);
+        let mut hit = near.file.get(file).or_else(|| near.dir.get(dir));
+        let mut up = dir;
+        while hit.is_none() && !up.is_empty() {
+            hit = near.under.get(up);
+            up = up.rsplit_once('/').map_or("", |d| d.0);
+        }
+        match hit {
+            Some(h) if h.n == 1 => Some(&h.id),
             _ => ids.first().map(String::as_str),
         }
     }
@@ -875,7 +912,17 @@ impl CsIndex<'_> {
         let key = cs_key(callee);
         if t.is_empty() || t == "^" {
             let ext = match self.unknown(recv, enc) {
-                Some(name) if t.is_empty() => self.guarded(callee, name, enc, argc),
+                Some(name) if t.is_empty() => {
+                    let at = (
+                        callee.to_string(),
+                        name.map(str::to_string),
+                        enc.to_string(),
+                        argc,
+                    );
+                    let hit = m.exts.entry(at);
+                    hit.or_insert_with(|| self.guarded(callee, name, enc, argc))
+                        .clone()
+                }
                 _ => String::new(),
             };
             return (ext, Confidence::INFERRED);
@@ -1235,7 +1282,9 @@ impl CsIndex<'_> {
             let head = cut_at(path, '.');
             let value = !head.chars().next().is_some_and(gostd::unicode::is_upper)
                 || self.member_named(enc, head, true);
-            return (!path.starts_with('^') && !value).then_some(None);
+            // D-1151: `System.IO.Path.Combine(..)` is a static call of the BCL.
+            let bcl = matches!(head, "System" | "Microsoft");
+            return (!path.starts_with('^') && !value && !bcl).then_some(None);
         }
         let name = recv.strip_prefix('?')?;
         if name.contains(' ') {
@@ -1244,7 +1293,7 @@ impl CsIndex<'_> {
         match name.chars().next()? {
             '%' => Some(None),
             '@' if !name.starts_with("@^") => None,
-            _ => outside(name),
+            _ => outside(name.trim_start_matches('*')),
         }
     }
 
@@ -1257,25 +1306,35 @@ impl CsIndex<'_> {
         if CS_BCL_MEMBERS.contains(&format!(" {callee} ")) || self.regular.contains(&key) {
             return String::new();
         }
-        let all = self.by_ext.get(&key).map_or(&[][..], Vec::as_slice);
-        let ns_of = |e: &Ext| text(&self.ns, text(self.owner, &e.id));
+        let Some(levels) = self.by_ext.get(&key) else {
+            return String::new();
+        };
         let mut ns = text(&self.ns, enc);
-        let level: Vec<&Ext> = loop {
-            let used = list(&self.usings, enc);
-            let at: Vec<&Ext> = all
-                .iter()
-                .filter(|e| ns_of(e) == ns || ns.is_empty() && contains(used, ns_of(e)))
-                .collect();
-            if !at.is_empty() || ns.is_empty() {
-                break at;
+        let mut level: Vec<&Ext> = Vec::new();
+        loop {
+            level.extend(levels.get(ns).into_iter().flatten());
+            if ns.is_empty() {
+                let used: HashSet<&String> = list(&self.usings, enc).iter().collect();
+                for u in used.into_iter().filter(|u| !u.is_empty()) {
+                    level.extend(levels.get(u).into_iter().flatten());
+                }
+            }
+            if !level.is_empty() || ns.is_empty() {
+                break;
             }
             ns = ns.rfind('.').map_or("", |i| &ns[..i]);
-        };
+        }
         let of = |f: &dyn Fn(&Ext) -> bool| level.iter().copied().filter(|e| f(e)).collect();
         let applicable: Vec<&Ext> = match name {
             None => level.clone(),
             Some(name) => {
-                let exact: Vec<&Ext> = of(&|e| cs_keyword(&e.this) == cs_keyword(name));
+                // An array receiver is typed by its element; a keyword one is no array.
+                let keyword = cs_keyword(name);
+                let exact: Vec<&Ext> = of(&|e| {
+                    cs_keyword(&e.this) == keyword
+                        || !CS_KEYWORDS.contains(&keyword)
+                            && e.this.strip_suffix("[]") == Some(name)
+                });
                 if exact.is_empty() {
                     of(&|e| cs_any(&e.this))
                 } else {
@@ -1325,8 +1384,8 @@ impl CsIndex<'_> {
             [m] => m.clone(),
             // #998: else the one `this T` or `this object` of the name.
             [] => {
-                let any: Vec<&Ext> = (self.by_ext.get(key).into_iter().flatten())
-                    .filter(|e| cs_any(&e.this) && seen_from(&e.id))
+                let any: Vec<&Ext> = (self.any_ext.get(key).into_iter().flatten())
+                    .filter(|e| seen_from(&e.id))
                     .collect();
                 one_fit(&any, argc)
             }
@@ -1664,11 +1723,13 @@ impl CsIndex<'_> {
         if prefix.is_empty() && contains(list(&self.nested_in, name), file) {
             return (String::new(), Confidence::EXTRACTED);
         }
+        let global = prefix.strip_prefix("global::");
+        let prefix = global.unwrap_or(prefix);
         let own = ids2(self.local, file, name);
         let mut types = keep(own, |id| self.ns.contains_key(id));
         // #1008: the namespace the name is written with, or the one around the caller, picks the
         // type, as upstream 0.9.138.
-        if !prefix.is_empty() && !types.is_empty() {
+        if global.is_none() && !prefix.is_empty() && !types.is_empty() {
             let t = self.path(&format!("{prefix}.{name}"), enc, file).0;
             if self.ns.contains_key(&t) {
                 return (t, Confidence::EXTRACTED);

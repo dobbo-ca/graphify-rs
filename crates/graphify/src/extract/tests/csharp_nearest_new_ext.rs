@@ -174,3 +174,76 @@ fn test_cs_guarded_extension_rung_fails_closed() {
     let e = used("n.Fmt(n);", &[("More.cs", more)]);
     assert!(e.is_empty(), "{e:?}");
 }
+
+#[test]
+fn test_cs_global_qualified_new_of_the_same_file() {
+    let app = "namespace Alpha { public class Service {} public class U { void M() { new global::Alpha.Service(); } } }\n";
+    let e = cs_call_edges(&[("App.cs", app)]);
+    assert!(has(&e, "U.M()[App.cs]", "Service[App.cs]"), "{e:?}");
+}
+
+#[test]
+fn test_cs_keyword_field_does_not_hide_a_typed_local_or_parameter() {
+    let app = "public class User { public string Render(){return null;} }\npublic class C { private string user; void M(User user) { user.Render(); } void L() { var user = new User(); user.Render(); } void P(object o) { if (o is User user) { user.Render(); } } }\n";
+    let e = cs_call_edges(&[("App.cs", app)]);
+    for from in ["C.M()[App.cs]", "C.L()[App.cs]", "C.P()[App.cs]"] {
+        assert!(has(&e, from, "User.Render()[App.cs]"), "{from}: {e:?}");
+    }
+}
+
+#[test]
+fn test_cs_array_this_type() {
+    let d = "namespace W { public class Widget {} public static class WX { public static void GrowAll(this Widget[] w) {} public static void Shift(this DateTime[] d) {} public static void Join2(this string[] s) {} } public class UW { void M(Widget[] ws, DateTime[] ds, string s) { ws.GrowAll(); ds.Shift(); s.Join2(); } } }\n";
+    let e2 = "namespace W2 { public class Widget {} }\n";
+    let e = cs_call_edges(&[("d.cs", d), ("e.cs", e2)]);
+    assert!(has(&e, "UW.M()[d.cs]", "WX.GrowAll()[d.cs]"), "{e:?}");
+    assert!(has(&e, "UW.M()[d.cs]", "WX.Shift()[d.cs]"), "{e:?}");
+    assert!(!has(&e, "UW.M()[d.cs]", "WX.Join2()[d.cs]"), "{e:?}");
+}
+
+#[test]
+fn test_cs_qualified_bcl_static_call_is_no_extension() {
+    let a = "namespace Q { public static class X { public static string Combine(this string a, params string[] b) { return a; } } public class D { void M() { System.IO.Path.Combine(\"a\", \"b\"); Microsoft.Extensions.Path.Combine(\"a\"); } } }\n";
+    let e = cs_call_edges(&[("a.cs", a)]);
+    assert!(e.is_empty(), "{e:?}");
+}
+
+#[test]
+fn test_cs_new_keyword_type_receiver() {
+    let a = "public static class X { public static string Up(this string s) { return s; } public static string Up<T>(this T v) { return null; } }\npublic class D { void O() { new string('a', 3).Up(); } }\n";
+    let x = run(&[("a.cs", a)]);
+    let at = |line: &str| {
+        let n = |n: &&crate::model::Node| n.label == "X.Up()" && n.source_location == *line;
+        x.nodes.iter().find(n).map(|n| n.id)
+    };
+    let calls: Vec<_> = (x.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| Some(e.target))
+        .collect();
+    assert_eq!(calls, [at("L1")], "{:?}", x.edges);
+}
+
+/// Each took minutes when every call scanned every candidate.
+#[test]
+fn test_cs_lookups_do_not_scan_every_candidate_per_call() {
+    let many: String = (0..2000)
+        .map(|i| format!("public static void F(this string s, int a{i}) {{}} "))
+        .collect();
+    let exts = format!("namespace Z {{ static class E {{ {many}}} }}\n");
+    let ns = vec!["A"; 500].join(".");
+    let calls = "s.F(1); ".repeat(5000);
+    let user = format!("namespace {ns} {{ class C {{ void M(string s) {{ {calls}}} }} }}\n");
+    cs_call_edges(&[("e.cs", &exts), ("u.cs", &user)]);
+
+    let body = "Example.Run(); ".repeat(5);
+    let srcs: Vec<_> = (0..5000)
+        .map(|i| {
+            let src = format!(
+                "public class Example {{ public static void Run(){{}} void M(){{ {body}}} }}\n"
+            );
+            (format!("s{i}/p.cs"), src)
+        })
+        .collect();
+    let srcs: Vec<(&str, &str)> = srcs.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
+    cs_call_edges(&srcs);
+}
