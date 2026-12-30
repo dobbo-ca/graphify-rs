@@ -588,6 +588,8 @@ fn affected_flags_and_directory_hint() {
         (&["--depth", "0"], "--depth must be >= 1"),
         (&["--depth=-1"], "--depth must be >= 1"),
         (&["--dept=1"], "unknown option --dept=1"),
+        // A slash in the value does not make it a deleted file.
+        (&["--graph=o/g.json"], "unknown option --graph=o/g.json"),
     ] {
         let args = [&["affected", "a.py"][..], flags].concat();
         let r = common::run_in(t.path(), &args, &[]);

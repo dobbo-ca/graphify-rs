@@ -2,6 +2,9 @@
 
 mod common;
 
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
 use common::{TempDir, ok_in, read, run_in};
 
 const GRAPH: &str = r#"{"nodes":[
@@ -95,4 +98,26 @@ fn test_tree_takes_flags_with_an_equals_sign() {
         &[],
     );
     assert!(read(&dir.join("o.html")).contains("only_in_b"));
+}
+
+/// An unknown `--flag=value` is skipped. It was read again forever.
+#[test]
+fn test_tree_skips_an_unknown_flag_with_an_equals_sign() {
+    let dir = TempDir::new();
+    dir.write("graphify-out/graph.json", GRAPH);
+    let mut child = common::graphify(&["tree", "--foo=bar", "--max-child=5", "--output=o.html"])
+        .current_dir(dir.path())
+        .stdout(Stdio::null())
+        .spawn()
+        .expect("run graphify");
+    let start = Instant::now();
+    while child.try_wait().expect("wait").is_none() {
+        if start.elapsed().as_secs() > 30 {
+            let _ = child.kill();
+            panic!("tree did not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(child.wait().expect("wait").success());
+    assert!(dir.join("o.html").exists());
 }
