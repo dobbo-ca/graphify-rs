@@ -25,6 +25,7 @@ pub(super) fn refresh(
     out_dir: &str,
     html: bool,
     callflow: bool,
+    no_hulls: bool,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
     let dir = Path::new(out_dir);
@@ -32,7 +33,12 @@ pub(super) fn refresh(
     let page = dir.join("graph.html");
     if ours(&page, export::HTML_PAGE, "") {
         let done = html.then(|| {
-            let hulls = rc_for(&graph.to_string_lossy(), stderr).viz_hulls;
+            // The flag wins over the rc key, as in `export html`.
+            let hulls = if no_hulls {
+                Some(false)
+            } else {
+                rc_for(&graph.to_string_lossy(), stderr).viz_hulls
+            };
             export::html_from_json(&graph, &labels, &page, export::MAX_NODES_FOR_VIZ, hulls)
         });
         if !matches!(

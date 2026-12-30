@@ -11,7 +11,7 @@ mod validate;
 
 pub use affected::{AffectedOptions, AffectedResult, affected, affected_seeds};
 pub(crate) use ask::py_repr;
-pub use ask::{NO_SEED_MATCH, ask, ask_cli};
+pub use ask::{NO_SEED_MATCH, ask, ask_cli, ask_with};
 pub use diff::{DiffEdge, DiffNode, DiffResult, diff};
 pub use global::{Added, Global, Merged, distinct_repo_tags, merge_graphs};
 pub use merge::merge;

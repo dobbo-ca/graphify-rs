@@ -79,3 +79,20 @@ fn test_tree_splits_a_merged_graph_and_refuses_bad_input() {
     assert_eq!(run.code, Some(1));
     assert!(run.stderr.contains("path components"), "{}", run.stderr);
 }
+
+/// #1013: `--graph=PATH` renders that graph, not the default one.
+#[test]
+fn test_tree_takes_flags_with_an_equals_sign() {
+    let dir = TempDir::new();
+    dir.write("graphify-out/graph.json", GRAPH);
+    dir.write(
+        "b.json",
+        r#"{"nodes":[{"id":"q","label":"only_in_b","source_file":"b.py"}],"links":[]}"#,
+    );
+    ok_in(
+        dir.path(),
+        &["tree", "--graph=b.json", "--output=o.html"],
+        &[],
+    );
+    assert!(read(&dir.join("o.html")).contains("only_in_b"));
+}
