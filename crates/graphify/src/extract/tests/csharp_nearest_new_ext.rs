@@ -313,3 +313,30 @@ fn test_cs_fields_are_per_namespace() {
         ]
     );
 }
+
+#[test]
+fn test_cs_new_does_not_cross_arities() {
+    let one = "namespace N { public class Result { public Result() {} public static object Ok<T>(T v) => new Result<T>(v); } }\n";
+    let two = "namespace N { public class Result<T> { public Result(T v) {} static object Fail() => new Result(); } }\n";
+    let e = cs_call_edges(&[("A.cs", one), ("B.cs", two)]);
+    assert!(!has(&e, "Result.Ok()[A.cs]", "Result[A.cs]"), "{e:?}");
+    assert!(!has(&e, "Result.Fail()[B.cs]", "Result[B.cs]"), "{e:?}");
+}
+
+#[test]
+fn test_cs_base_of_two_namespaces_follows_the_using() {
+    let types = "namespace T { public class A { public void Run() {} } public class B { public void Run() {} } }\nnamespace App { public class Base { protected T.A _b; } }\nnamespace Lib { public class Base { protected T.B _b; } }\n";
+    let inner = format!(
+        "{types}namespace App.Web {{ using Lib; public class C : Base {{ void Go() {{ _b.Run(); }} }} }}\n"
+    );
+    let top = format!(
+        "using Lib;\n{types}namespace N {{ public partial class C : Base {{ void Go() {{ _b.Run(); }} }} public partial class C : Base {{ }} }}\n"
+    );
+    for app in [inner, top] {
+        for _ in 0..20 {
+            let e = cs_call_edges(&[("App.cs", app.as_str())]);
+            assert!(has(&e, "C.Go()[App.cs]", "B.Run()[App.cs]"), "{e:?}");
+            assert!(!has(&e, "C.Go()[App.cs]", "A.Run()[App.cs]"), "{e:?}");
+        }
+    }
+}

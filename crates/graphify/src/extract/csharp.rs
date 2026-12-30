@@ -48,6 +48,8 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             nested: HashSet::default(),
             fields: HashMap::default(),
             supers: HashMap::default(),
+            written: Vec::new(),
+            usings: HashMap::default(),
             own_nested: HashSet::default(),
             gens: Vec::new(),
             decls: Vec::new(),
@@ -60,6 +62,7 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
         };
         let ifaces = cs_interface_names(root, src);
         ex.cs_collect(root, &ifaces, String::new());
+        ex.cs_link();
         // A nested namesake shares this node upstream.
         for key in ex.fields.keys() {
             let name = key.split_once('`').map_or(key.as_str(), |(n, _)| n);
@@ -147,9 +150,13 @@ struct Ex<'a> {
     /// Go `csFields`: the field table of each top-level type, by `cs_arity_key`, then by
     /// namespace (#1037).
     fields: HashMap<String, HashMap<String, HashMap<String, String>>>,
-    /// Go `csSupers`: the inherits bases of each top-level type, keyed as `fields`, each as
-    /// (the qualifier it is written with, its `cs_arity_key`).
+    /// Go `csSupers`: the inherits bases of each top-level type, keyed as `fields`; a base is
+    /// the (namespace, `cs_arity_key`) of a type of the file.
     supers: HashMap<String, HashMap<String, Vec<(String, String)>>>,
+    /// The bases as written, (namespace, type key, qualifier, base key), until `cs_link`.
+    written: Vec<[String; 4]>,
+    /// The namespaces that the `using`s written in each namespace name.
+    usings: HashMap<String, Vec<String>>,
     /// Go `csOwnNested`: the nested types of the type whose methods are walked.
     own_nested: HashSet<String>,
     /// Go `csGen`.
@@ -280,11 +287,8 @@ impl Ex<'_> {
                             } else {
                                 String::new()
                             };
-                            let spaces = self.supers.entry(name.clone()).or_default();
-                            spaces
-                                .entry(ns.clone())
-                                .or_default()
-                                .push((qual, cs_arity_key(&base, cs_type_arg_list(an).len())));
+                            let base = cs_arity_key(&base, cs_type_arg_list(an).len());
+                            self.written.push([ns.clone(), name.clone(), qual, base]);
                         }
                     }
                     if let Some(body) = c.child_by_field_name("body") {
@@ -298,6 +302,14 @@ impl Ex<'_> {
                 "namespace_declaration" => {
                     if let Some(body) = c.child_by_field_name("body") {
                         self.cs_collect(body, ifaces, cs_namespace(&ns, c, src));
+                    }
+                }
+                "using_directive" => {
+                    if let Some(u) = cs_use_code(&node_text(c, src)).strip_prefix('+') {
+                        self.usings
+                            .entry(ns.clone())
+                            .or_default()
+                            .push(u.to_string());
                     }
                 }
                 "file_scoped_namespace_declaration" => {
@@ -328,48 +340,81 @@ impl Ex<'_> {
                     merged.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            for (qual, base) in self
-                .supers
-                .get(q)
-                .and_then(|m| m.get(ns))
-                .into_iter()
-                .flatten()
-            {
-                queue.extend(
-                    self.cs_base_spaces(ns, qual, base)
-                        .into_iter()
-                        .map(|at| (at, base.as_str())),
-                );
-            }
+            let bases = self.supers.get(q).and_then(|m| m.get(ns));
+            queue.extend(
+                bases
+                    .into_iter()
+                    .flatten()
+                    .map(|(n, b)| (n.as_str(), b.as_str())),
+            );
         }
         merged
     }
 
-    /// #1037: the namespaces of this file whose type `base`, written `qual.base` in the namespace
-    /// `ns`, can be: the nearest one around `ns`, else each that declares it (a `using` picks).
-    fn cs_base_spaces(&self, ns: &str, qual: &str, base: &str) -> Vec<&str> {
+    /// #1037: fills `supers` from the bases as written, each once: partial halves repeat them.
+    fn cs_link(&mut self) {
+        for us in self.usings.values_mut() {
+            us.sort();
+            us.dedup();
+            // ponytail: 64 per namespace, so that a hostile file costs no more per base.
+            us.truncate(64);
+        }
+        let mut seen: HashSet<[String; 4]> = HashSet::default();
+        let mut linked: HashSet<[String; 4]> = HashSet::default();
+        for w in std::mem::take(&mut self.written) {
+            if !seen.insert(w.clone()) {
+                continue;
+            }
+            let [ns, name, qual, base] = w;
+            for at in self.cs_base_spaces(&ns, &qual, &base) {
+                if linked.insert([ns.clone(), name.clone(), at.clone(), base.clone()]) {
+                    let spaces = self.supers.entry(name.clone()).or_default();
+                    spaces
+                        .entry(ns.clone())
+                        .or_default()
+                        .push((at, base.clone()));
+                }
+            }
+        }
+    }
+
+    /// The namespaces of this file whose type `base`, written `qual.base` in the namespace `ns`,
+    /// can be, as C# looks: in each namespace from `ns` outward, its own, then those its `using`s
+    /// name; else the one that declares it (a `global using` of another file).
+    fn cs_base_spaces(&self, ns: &str, qual: &str, base: &str) -> Vec<String> {
         let Some(spaces) = self.fields.get(base) else {
             return Vec::new();
         };
         let global = qual.strip_prefix("global::");
         let qual = global.unwrap_or(qual);
         let mut around = if global.is_some() { "" } else { ns };
-        // ponytail: 64 levels and 8 namespaces, so that a hostile file costs no more per base.
+        let join = |a: &str, b: &str| match (a, b) {
+            (a, "") => a.to_string(),
+            ("", b) => b.to_string(),
+            (a, b) => format!("{a}.{b}"),
+        };
+        // ponytail: 64 levels, as for the `using`s.
         for _ in 0..64 {
-            let at = match (around, qual) {
-                (a, "") => a.to_string(),
-                ("", q) => q.to_string(),
-                (a, q) => format!("{a}.{q}"),
-            };
-            if let Some((at, _)) = spaces.get_key_value(&at) {
+            let at = join(around, qual);
+            if spaces.contains_key(&at) {
                 return vec![at];
+            }
+            let used: Vec<String> = (self.usings.get(around).into_iter().flatten())
+                .map(|u| join(u, qual))
+                .filter(|at| spaces.contains_key(at))
+                .collect();
+            if !used.is_empty() {
+                return used;
             }
             if around.is_empty() {
                 break;
             }
             around = around.rfind('.').map_or("", |i| &around[..i]);
         }
-        spaces.keys().take(8).map(String::as_str).collect()
+        match spaces.keys().next() {
+            Some(only) if spaces.len() == 1 => vec![only.clone()],
+            _ => Vec::new(),
+        }
     }
 
     /// Go `csItems`: handles each declaration directly under `n` (a compilation_unit, a

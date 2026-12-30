@@ -3088,7 +3088,9 @@ fn py_reordered(
         }
         // Rebound only in another branch than the import's: either may be bound.
         // ponytail: each import reads every binding again, so not for a name bound over 64 times.
+        // CPython takes no more than 100 levels of indentation (#1048).
         let branch = all.len() <= 64
+            && all.iter().all(|b| b.place.parts.len() <= 100)
             && all.iter().filter(|b| of(b) == Some(PY_REBOUND)).any(|i| {
                 let same = all.iter().filter(|b| !i.place.other_branch(&b.place));
                 !one(same.cloned().collect()).contains_key(&(i.at, name.clone()))
