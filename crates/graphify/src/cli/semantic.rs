@@ -45,6 +45,8 @@ pub(crate) struct SemanticOpts {
     pub no_dedup: bool,
     /// `build --out DIR`: the directory the output directory is in, instead of the root.
     pub out: Option<String>,
+    /// `--max-concurrency`: the requests in flight.
+    pub max_concurrency: Option<usize>,
 }
 
 impl SemanticOpts {
@@ -318,7 +320,15 @@ pub(crate) fn enrich(
     let cfg = Config {
         backend: Some(&*backend),
     };
-    let (out, new_cache) = semantic::enrich_each(&cfg, ext, &names, notes, prev).map_err(msg)?;
+    // Upstream's default.
+    let workers = opts.max_concurrency.unwrap_or(4);
+    // A failure is reported by the last save.
+    let mut checkpoint = |c: &semantic::Cache| {
+        let _ = save_semantic_cache(&cache_path, c);
+    };
+    let (out, new_cache) =
+        semantic::enrich_each(&cfg, ext, &names, notes, prev, workers, &mut checkpoint)
+            .map_err(msg)?;
     report_skipped(docs, &seen, stderr)?;
     if let Err(e) = save_semantic_cache(&cache_path, &new_cache) {
         // A cache-write failure is non-fatal: the enrichment is already in the graph.

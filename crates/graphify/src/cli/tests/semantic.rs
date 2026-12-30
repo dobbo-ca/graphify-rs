@@ -47,6 +47,15 @@ fn test_parse_build_args_semantic() {
             "parse_build_opts({a:?}) = {opts:?}, want root={root:?} semantic={semantic} backend={backend:?}"
         );
     }
+    for (a, want) in [
+        (&[][..], None),
+        (&["--max-concurrency", "2"], Some(2)),
+        (&["--max-concurrency=0"], Some(1)),
+    ] {
+        let opts = parse_build_opts(&args(a)).expect("parse");
+        assert_eq!(opts.max_concurrency, want, "{a:?}");
+    }
+    assert!(parse_build_opts(&args(&["--max-concurrency", "x"])).is_err());
 }
 
 // A build WITHOUT --semantic produces byte-identical graph.json across runs (the

@@ -56,13 +56,21 @@ fn semantic_build_sends_no_credentials() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().expect("address"));
     let server = std::thread::spawn(move || serve_one(&listener));
-    let out = graphify(&["build", ".", "--semantic", "--backend", "bedrock"])
-        .current_dir(t.join("."))
-        .env("AWS_BEARER_TOKEN_BEDROCK", "dummy")
-        .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", url)
-        .env("NO_PROXY", "127.0.0.1")
-        .output()
-        .expect("run graphify");
+    let out = graphify(&[
+        "build",
+        ".",
+        "--semantic",
+        "--backend",
+        "bedrock",
+        "--max-concurrency",
+        "2",
+    ])
+    .current_dir(t.join("."))
+    .env("AWS_BEARER_TOKEN_BEDROCK", "dummy")
+    .env("ANTHROPIC_BEDROCK_MANTLE_BASE_URL", url)
+    .env("NO_PROXY", "127.0.0.1")
+    .output()
+    .expect("run graphify");
     // Before the join, which has no end when no request came.
     assert!(out.status.success(), "{out:?}");
     let body = server.join().expect("server");
