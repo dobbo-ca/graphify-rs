@@ -128,3 +128,90 @@ fn a_factory_that_is_not_certain_makes_no_edge() {
     ];
     assert_eq!(got, want);
 }
+
+/// #1019, upstream 6311.
+#[test]
+fn a_chain_through_methods_binds_through_each_return_type() {
+    let util = "pub struct Builder;\npub struct Product;\npub struct Other;\nimpl Builder {\n pub fn new() -> Self { Builder }\n pub fn with(&mut self) -> &mut Self { self }\n pub fn build(self) -> Product { Product }\n}\nimpl Product { pub fn run(&self) {} pub fn next(&self) -> Other { Other } }\nimpl Other { pub fn run(&self) {} pub fn ping(&self) {} }\n";
+    let lib = "pub mod util;\nuse crate::util::{Builder, Other};\npub fn two_hop() { Builder::new().build().run(); }\npub fn three_hop() { Builder::new().with().build().run(); }\npub fn literal() { Builder {}.build().run(); }\npub fn wrapped() { (&Builder::new().build()).run(); }\npub fn further() { Builder::new().build().next().ping(); }\npub struct Host;\nimpl Host {\n fn helper(&self) -> Other { Other }\n fn go(&self) { self.helper().ping(); }\n}\npub struct Rival;\nimpl Rival { pub fn ping(&self) {} }\npub fn run() {}\npub fn ping() {}\n";
+    let got = calls(
+        &[("src/util.rs", util), ("src/lib.rs", lib)],
+        &["run", "ping"],
+    );
+    let want = [
+        "Host.go() -> Other.ping() INFERRED",
+        "further() -> Other.ping() INFERRED",
+        "literal() -> Product.run() INFERRED",
+        "three_hop() -> Product.run() INFERRED",
+        "two_hop() -> Product.run() INFERRED",
+        "wrapped() -> Product.run() INFERRED",
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_chain_with_an_uncertain_step_makes_no_edge() {
+    let types = "pub struct S;\npub struct A;\npub struct B;\nimpl A { pub fn m(&self) {} }\nimpl B { pub fn m(&self) {} }\nfn m() {}\n";
+    for methods in [
+        "fn h(&self) -> Result<A, ()> { Ok(A) }",
+        "fn h(&self) -> Option<A> { None }",
+        "async fn h(&self) -> A { A }",
+        "#[cfg(a)]\n fn h(&self) -> A { A }\n #[cfg(b)]\n fn h(&self) -> B { B }",
+        "#[cfg(a)]\n fn h(&self) -> A { A }\n #[cfg(b)]\n fn h(&self) -> Option<B> { None }",
+        "fn h<T>(&self) -> T { todo!() }",
+        "fn h(&self) -> (A, B) { (A, B) }",
+        "fn h(&self) {}",
+    ] {
+        let src = format!(
+            "{types}impl S {{\n {methods}\n fn go(&self) {{ self.h().m(); }}\n}}\nfn u() {{ S {{}}.h().m(); }}\nfn v(x: S) {{ x.h().m(); S {{}}.missing().m(); }}\n"
+        );
+        let got = calls(&[("src/lib.rs", &src)], &["m"]);
+        assert_eq!(got, [""; 0], "{methods}");
+    }
+}
+
+#[test]
+fn a_chain_stops_at_a_wrapper_between_steps_and_past_sixteen_methods() {
+    let types = "pub struct S;\nimpl S { pub fn h(&self) -> Box<S> { todo!() } pub fn s(&self) -> S { S } pub fn m(&self) {} }\n";
+    let chain = |n: usize| format!("{types}fn u() {{ S {{}}{}.m(); }}\n", ".s()".repeat(n));
+    for (src, want) in [
+        (chain(16), &["u() -> S.m() EXTRACTED"][..]),
+        (chain(17), &[]),
+        (format!("{types}fn u() {{ S {{}}.h().s().m(); }}\n"), &[]),
+    ] {
+        assert_eq!(calls(&[("src/lib.rs", &src)], &["m"]), want, "{src}");
+    }
+}
+
+/// Review of #1041: a hop must not be surer than a typed receiver.
+#[test]
+fn a_hop_that_rustc_may_pick_otherwise_makes_no_edge() {
+    let types = "pub struct S;\npub struct A;\npub struct B;\nimpl A { pub fn m(&self) {} }\nimpl B { pub fn m(&self) {} }\n";
+    let a = format!(
+        "{types}pub trait Tr {{ fn h(&self) -> B {{ B }} }}\nimpl Tr for S {{}}\nimpl S {{ pub fn h(&mut self) -> A {{ A }} }}\n"
+    );
+    for lib in [
+        "pub mod a;\nuse crate::a::S;\nfn u() { use crate::a::Tr; S {}.h().m(); }\n",
+        "pub mod a;\nmod t { use crate::a::S; use crate::a::Tr; fn u() { S {}.h().m(); } }\n",
+    ] {
+        let got = calls(&[("src/a.rs", &a), ("src/lib.rs", lib)], &["m"]);
+        assert_eq!(got, [""; 0], "{lib}");
+    }
+    for body in [
+        // `&mut self` takes the `&mut self` default first.
+        "trait Tr { fn h(&mut self) -> B { B } }\nimpl Tr for S {}\nimpl S { fn h(&self) -> A { A } fn go(&mut self) { self.h().m(); } }",
+        "trait Tr { fn h(&mut self) -> B { B } }\nimpl Tr for S {}\nimpl S { fn h(&self) -> A { A } }\nfn u() { (&mut S {}).h().m(); }",
+        // `Arc` answers `as_ref` itself.
+        "impl AsRef<A> for S { fn as_ref(&self) -> &A { todo!() } }\nimpl S { fn go(self: std::sync::Arc<Self>) { self.as_ref().m(); } }",
+        // `R` is `Pg` here, which has its own `m`.
+        "pub trait Repo { fn m(&self); }\npub struct Pg;\nimpl Pg { pub fn m(&self) {} }\nimpl Repo for Pg { fn m(&self) {} }\npub struct Svc<R>(R);\nimpl<R: Repo> Svc<R> { pub fn new(r: R) -> Self { Svc(r) } pub fn repo(&self) -> &R { &self.0 } }\nfn u() { Svc::new(Pg).repo().m(); }",
+        "trait Repo { fn get(&self) -> A { A } }\nimpl Repo for S {}\nfn id<T: Repo>(t: T) -> T { t }\nfn u() { id(S).get().m(); }",
+    ] {
+        let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+        assert_eq!(got, [""; 0], "{body}");
+    }
+    // `&mut self` still takes the inherent `&mut self` method.
+    let body = "impl S { fn h(&mut self) -> A { A } fn go(&mut self) { self.h().m(); } }";
+    let got = calls(&[("src/lib.rs", &format!("{types}{body}\n"))], &["m"]);
+    assert_eq!(got, ["S.go() -> A.m() EXTRACTED"]);
+}

@@ -52,9 +52,9 @@ use super::python::{
 };
 use super::ruby::{RbConsts, ruby_const_calls};
 use super::rust::{
-    RS_DEREF_TYPES, RS_FREE, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV, RS_MACRO_RECV,
-    RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS, RS_SHADOWED_RECV,
-    RS_USED_RECV, rs_root_path, rs_unmark, rust_builtin,
+    RS_DEREF_TYPES, RS_FREE, RS_GENERIC, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV,
+    RS_MACRO_RECV, RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS,
+    RS_SHADOWED_RECV, RS_THEN, RS_USED_RECV, rs_root_path, rs_unmark, rust_builtin,
 };
 use crate::idutil::{make_id, salt_id};
 use crate::langfamily::{self, declared, has_ext, lang_ext, native_name};
@@ -7065,24 +7065,28 @@ impl<'a, 'j> Binder<'a, 'j> {
     }
 
     /// The type key of what the Rust function that `made` names returns, after its [`RS_MADE`],
-    /// and the file that writes it; `None` when there is not exactly one such function.
-    fn rs_made(&self, from: &str, made: &str, corpus: &Corpus) -> Option<(&str, &str)> {
-        let (name, of) = made.split_once(RS_MADE)?;
-        let fns = if let Some(path) = of.strip_prefix(RS_FREE) {
-            let files = match path {
-                "" => vec![from.to_string()],
-                _ => rs_module_files(from, path, corpus),
-            };
-            let all = files.iter().flat_map(|f| ids2(self.local, f, name));
-            all.filter(|id| text(self.owner, id).is_empty())
-                .copied()
-                .collect()
-        } else {
-            let (hint, ty) = of.split_once('\x01').unwrap_or(("", of));
+    /// and the file that writes it; `None` when there is not exactly one such function. Each
+    /// method after an [`RS_THEN`] is then followed through its one declared return type (#1019).
+    fn rs_made(
+        &self,
+        from: &str,
+        made: &str,
+        near: &[Rc<RsUses<'_>>],
+        corpus: &Corpus,
+    ) -> Option<(&str, &str)> {
+        let mut hops = made.split(RS_THEN);
+        let (name, of) = hops.next()?.split_once(RS_MADE)?;
+        let returned = |id: &str| {
+            let ty = self.returns.get(id).filter(|t| !t.is_empty())?;
+            Some((*ty, text(self.id_file, id)))
+        };
+        // The one class that the key `ty`, written in `file`, names.
+        let class = |file: &str, ty: &str| {
+            let (hint, ty) = ty.split_once('\x01').unwrap_or(("", ty));
             let cls = if hint.is_empty() {
-                ids2(self.local, from, ty).to_vec()
+                ids2(self.local, file, ty).to_vec()
             } else {
-                let found = self.rs_crates.find_type(from, hint, ty, corpus)?;
+                let found = self.rs_crates.find_type(file, hint, ty, corpus)?;
                 let at = found.iter().filter(|_| found.len() == 1);
                 at.flat_map(|(f, name)| ids2(self.local, f, name))
                     .filter(|id| !self.nested.contains(*id))
@@ -7090,11 +7094,57 @@ impl<'a, 'j> Binder<'a, 'j> {
                     .collect()
             };
             let [cls] = cls[..] else { return None };
-            ids2(self.typed_methods, &cls, name).to_vec()
+            Some(cls)
         };
-        let [id] = fns[..] else { return None };
-        let ty = self.returns.get(id.as_str()).filter(|t| !t.is_empty())?;
-        Some((ty, text(self.id_file, &id)))
+        // The one method `name` of that class.
+        let method = |file: &str, ty: &str, name: &str| {
+            let cls = class(file, ty)?;
+            let [id] = ids2(self.typed_methods, &cls, name) else {
+                return None;
+            };
+            Some(*id)
+        };
+        // What the method `hop` of the type `ty`, written in `file`, returns.
+        let step = |file: &str, ty: &str, hop: &str| {
+            // A wrapper, a generic or an unknown type has methods of its own: no edge.
+            let by_mut = ty.starts_with('\x08');
+            let ty = ty.trim_start_matches('\x08');
+            if ty.starts_with(['\x02', '\x07']) {
+                return None;
+            }
+            let id = method(file, ty, hop)?;
+            let picked = self.rs_crates.method_of(&id, from, by_mut, near, corpus);
+            let ret = picked.then(|| returned(&id)).flatten();
+            ret.filter(|(ty, _)| !ty.starts_with(RS_GENERIC))
+        };
+        let (mut ty, mut file) = if name.is_empty() {
+            // `self` or a struct literal: the type is written here, and a method follows.
+            step(from, of, hops.next()?)?
+        } else if let Some(path) = of.strip_prefix(RS_FREE) {
+            let files = match path {
+                "" => vec![from.to_string()],
+                _ => rs_module_files(from, path, corpus),
+            };
+            let all = files.iter().flat_map(|f| ids2(self.local, f, name));
+            let fns: Vec<Text> = all
+                .filter(|id| text(self.owner, id).is_empty())
+                .copied()
+                .collect();
+            let [id] = fns[..] else { return None };
+            returned(&id)?
+        } else {
+            returned(&method(from, of, name)?)?
+        };
+        for hop in hops {
+            // A factory that returns its type parameter is followed by no method.
+            if ty.starts_with(RS_GENERIC) {
+                return None;
+            }
+            (ty, file) = step(file, ty, hop)?;
+        }
+        // Alone, it binds to the bound, as a typed receiver of D-301.
+        let ty = ty.trim_start_matches(RS_GENERIC);
+        Some((ty, file))
     }
 
     fn jm(&self) -> std::sync::MutexGuard<'_, JsMods<'j>> {
@@ -7458,7 +7508,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                     Some(at) if rs_typed => typed.split_off(at),
                     _ => String::new(),
                 };
-                let near: Vec<Rc<RsUses>> = (near.split('\x05'))
+                // The `use`s around the call, as written: what a chain binds to depends on them.
+                let near_key = near;
+                let near: Vec<Rc<RsUses>> = (near_key.split('\x05'))
                     .filter_map(|n| n.parse::<usize>().ok())
                     .map(|n| {
                         let uses = || Rc::new(rs_uses(r.call_text.get(n).map_or("", |t| t)));
@@ -7468,8 +7520,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // Rust: `Foo::new().m()`: the receiver is what `Foo::new` returns.
                 let mut made_here = false;
                 if rs_typed && let Some(rest) = typed.strip_prefix(RS_MADE) {
-                    let new = || self.rs_made(&r.file, rest, corpus);
-                    let made = *rs_mades.entry(rest.to_string()).or_insert_with(new);
+                    let new = || self.rs_made(&r.file, rest, &near, corpus);
+                    let key = format!("{rest}{near_key}");
+                    let made = *rs_mades.entry(key).or_insert_with(new);
                     rs_typed = made.is_some();
                     let (ty, file) = made.unwrap_or(("", &r.file));
                     typed = ty.to_string();

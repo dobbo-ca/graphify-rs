@@ -55,6 +55,49 @@ pub(crate) const RS_LITERAL_RECV: &str = "\x00lit";
 pub(crate) const RS_MADE: char = '\x0b';
 /// See [`RS_MADE`].
 pub(crate) const RS_FREE: char = '\x0c';
+/// Before each method that a chain calls on what [`RS_MADE`] makes (`Foo::new().build().m()`). With
+/// an empty function name the chain starts at a value of the type itself (`self`, `Foo {}`).
+pub(crate) const RS_THEN: char = '\x10';
+
+/// Before the key of a `->` type that is a type parameter: it names the bound, and the caller may
+/// put another type there, so no method of a chain follows it.
+pub(crate) const RS_GENERIC: char = '\x11';
+
+/// Whether the value `v` is written `&mut`, also in parentheses.
+fn rs_by_mut(mut v: Node<'_>) -> bool {
+    loop {
+        let inner = match v.kind() {
+            "parenthesized_expression" => v.named_child(0),
+            "reference_expression" => {
+                if (0..v.child_count())
+                    .filter_map(|i| v.child(i))
+                    .any(|c| c.kind() == "mutable_specifier")
+                {
+                    return true;
+                }
+                v.child_by_field_name("value")
+            }
+            _ => None,
+        };
+        let Some(x) = inner else { return false };
+        v = x;
+    }
+}
+
+/// How the method `f` takes `self`: `Some(true)` for `&mut self`, `Some(false)` for `self` and
+/// `&self`, `None` for a written type (`self: Arc<Self>`) or no `self`.
+fn rs_self_by_mut(f: Node<'_>) -> Option<bool> {
+    let ps = f.child_by_field_name("parameters")?;
+    let p = (0..ps.named_child_count())
+        .filter_map(|i| ps.named_child(i))
+        .find(|p| p.kind() == "self_parameter")?;
+    let has = |kind| {
+        (0..p.child_count())
+            .filter_map(|i| p.child(i))
+            .any(|c| c.kind() == kind)
+    };
+    Some(has("&") && has("mutable_specifier"))
+}
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -2966,7 +3009,55 @@ impl Ex<'_> {
                 "field_expression" => {
                     if let Some(value) = n.child_by_field_name("value") {
                         let x = rs_bare_value(value);
+                        // #1019: `a().b().m()`: the methods between `m` and what starts the chain.
+                        let (mut start, mut hops) = (x, Vec::new());
+                        // `(&mut x).f()` takes `&mut self` first, which the hop does not know.
+                        let mut by_mut = false;
+                        // Upstream follows 16. A longer chain stops at a method, and binds nothing.
+                        while hops.len() < 16
+                            && start.kind() == "call_expression"
+                            && let Some(f) = start.child_by_field_name("function")
+                            && f.kind() == "field_expression"
+                            && let Some(of) = f.child_by_field_name("value")
+                        {
+                            hops.push(field_text(f, "field", src));
+                            by_mut |= rs_by_mut(of);
+                            start = rs_bare_value(of);
+                        }
+                        let chain = || -> Option<String> {
+                            let of = |key: String| {
+                                (!key.is_empty()).then(|| format!("{RS_MADE}{RS_MADE}{key}"))
+                            };
+                            if by_mut {
+                                return None;
+                            }
+                            let mut ty = match start.kind() {
+                                "self" => own_type
+                                    // In `impl Tr for &S`, `rustc` picks for a `&&S`.
+                                    .filter(|t| t.kind() != "reference_type")
+                                    .filter(|t| !bounds.contains_key(&*node_text(*t, src)))
+                                    .zip(rs_self_by_mut(f))
+                                    .and_then(|(t, by_mut)| {
+                                        let mark = if by_mut { "\x08" } else { "" };
+                                        let key = type_of(t);
+                                        of(key.clone())
+                                            .filter(|_| !key.starts_with(['\x02', '\x07']))
+                                            .map(|_| format!("{RS_MADE}{RS_MADE}{mark}{key}"))
+                                    }),
+                                "struct_expression" => (start.child_by_field_name("name"))
+                                    .and_then(|t| of(key_at(t, Some(&ups())))),
+                                "call_expression" => (start.child_by_field_name("function"))
+                                    .and_then(|callee| made_by(callee, &ups())),
+                                _ => None,
+                            }?;
+                            for hop in hops.iter().rev() {
+                                ty.push(RS_THEN);
+                                ty.push_str(hop);
+                            }
+                            Some(ty)
+                        };
                         let ty = match x.kind() {
+                            _ if !hops.is_empty() => chain(),
                             "struct_expression" => x.child_by_field_name("name").map(|t| {
                                 let ty = key_at(t, Some(&ups()));
                                 match ty.is_empty() {
@@ -3055,7 +3146,18 @@ impl Ex<'_> {
                 // The call of an `async fn` makes a future.
                 && !rs_is_async(f)
             {
-                out.insert("->".to_string(), ty);
+                // `-> R`, `-> &R`: a type parameter.
+                let mut inner = t;
+                while inner.kind() == "reference_type"
+                    && let Some(x) = inner.child_by_field_name("type")
+                {
+                    inner = x;
+                }
+                let mark = match bounds.contains_key(&*node_text(inner, src)) {
+                    true => RS_GENERIC.to_string(),
+                    false => String::new(),
+                };
+                out.insert("->".to_string(), format!("{mark}{ty}"));
             }
         }
         out
