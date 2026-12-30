@@ -55,6 +55,9 @@ pub(crate) const RS_LITERAL_RECV: &str = "\x00lit";
 pub(crate) const RS_MADE: char = '\x0b';
 /// See [`RS_MADE`].
 pub(crate) const RS_FREE: char = '\x0c';
+/// Before each method that a chain calls on what [`RS_MADE`] makes (`Foo::new().build().m()`). With
+/// an empty function name the chain starts at a value of the type itself (`self`, `Foo {}`).
+pub(crate) const RS_THEN: char = '\x10';
 
 /// Go `rustCallKinds`, named by [`register_kinds`].
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -2966,7 +2969,42 @@ impl Ex<'_> {
                 "field_expression" => {
                     if let Some(value) = n.child_by_field_name("value") {
                         let x = rs_bare_value(value);
+                        // #1019: `a().b().m()`: the methods between `m` and what starts the chain.
+                        let (mut start, mut hops) = (x, Vec::new());
+                        // Upstream follows 16. A longer chain stops at a method, and binds nothing.
+                        while hops.len() < 16
+                            && start.kind() == "call_expression"
+                            && let Some(f) = start.child_by_field_name("function")
+                            && f.kind() == "field_expression"
+                            && let Some(of) = f.child_by_field_name("value")
+                        {
+                            hops.push(field_text(f, "field", src));
+                            start = rs_bare_value(of);
+                        }
+                        let chain = || -> Option<String> {
+                            let of = |key: String| {
+                                (!key.is_empty()).then(|| format!("{RS_MADE}{RS_MADE}{key}"))
+                            };
+                            let mut ty = match start.kind() {
+                                "self" => own_type
+                                    // In `impl Tr for &S`, `rustc` picks for a `&&S`.
+                                    .filter(|t| t.kind() != "reference_type")
+                                    .filter(|t| !bounds.contains_key(&*node_text(*t, src)))
+                                    .and_then(|t| of(type_of(t))),
+                                "struct_expression" => (start.child_by_field_name("name"))
+                                    .and_then(|t| of(key_at(t, Some(&ups())))),
+                                "call_expression" => (start.child_by_field_name("function"))
+                                    .and_then(|callee| made_by(callee, &ups())),
+                                _ => None,
+                            }?;
+                            for hop in hops.iter().rev() {
+                                ty.push(RS_THEN);
+                                ty.push_str(hop);
+                            }
+                            Some(ty)
+                        };
                         let ty = match x.kind() {
+                            _ if !hops.is_empty() => chain(),
                             "struct_expression" => x.child_by_field_name("name").map(|t| {
                                 let ty = key_at(t, Some(&ups()));
                                 match ty.is_empty() {
