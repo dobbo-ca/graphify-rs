@@ -5,9 +5,11 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use crate::goerr::{link_error, path_error};
 
@@ -50,6 +52,45 @@ impl Write for TempFile {
     }
 }
 
+/// The temp files of this process that are not renamed or removed yet.
+static IN_FLIGHT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn in_flight() -> MutexGuard<'static, Vec<PathBuf>> {
+    IN_FLIGHT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// D-1250: removes the temp files of the writes in progress, for a process that is about to
+/// exit. No temp file is made while the caller holds the result.
+pub fn abandon_temps() -> impl Drop {
+    let temps = in_flight();
+    for tmp in temps.iter() {
+        let _ = fs::remove_file(tmp);
+    }
+    temps
+}
+
+/// D-1250: removes the `.gfy-<n>` files in `dir` that a killed process left. A live writer
+/// holds a lock on its temp file, so that one stays; so does every file on a file system
+/// with no locks.
+#[allow(clippy::disallowed_methods)] // the order of the removals is not observable
+pub fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let number = name.to_str().and_then(|n| n.strip_prefix(".gfy-"));
+        if number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            // not a link, and not a FIFO that would block the open
+            && e.file_type().is_ok_and(|t| t.is_file())
+            && let Ok(f) = File::open(e.path())
+            && f.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(e.path());
+        }
+    }
+}
+
 /// Go `writeAtomic`. The temp file is removed on every path but a successful rename (Go's
 /// deferred `os.Remove`).
 fn write_temp(
@@ -64,6 +105,7 @@ fn write_temp(
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
+    in_flight().retain(|t| *t != tmp);
     result
 }
 
@@ -98,6 +140,8 @@ fn create_temp(dir: &Path) -> io::Result<TempFile> {
     for _ in 0..10_000 {
         let n = seed.hash_one(NEXT.fetch_add(1, Ordering::Relaxed)) as u32;
         let name = dir.join(format!(".gfy-{n}"));
+        // one step for `abandon_temps`: no file without its entry
+        let mut temps = in_flight();
         match OpenOptions::new()
             .read(true)
             .write(true)
@@ -105,7 +149,17 @@ fn create_temp(dir: &Path) -> io::Result<TempFile> {
             .mode(0o600)
             .open(&name)
         {
-            Ok(f) => return Ok(TempFile { f, name }),
+            Ok(f) => {
+                temps.push(name.clone());
+                drop(temps);
+                // For `remove_stale_temps`, which can take the file before the lock does.
+                let _ = f.lock();
+                if f.metadata().is_ok_and(|m| m.nlink() == 0) {
+                    in_flight().retain(|t| *t != name);
+                    continue;
+                }
+                return Ok(TempFile { f, name });
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(path_error("open", &name, &e)),
         }

@@ -154,6 +154,14 @@ fn module_operand(n: Node<'_>) -> Option<Node<'_>> {
     })
 }
 
+/// The `struct` a module expression is built on, through its wrappers.
+fn anon_struct(mut n: Node<'_>) -> Option<Node<'_>> {
+    while n.kind() != "structure" {
+        n = module_operand(n)?;
+    }
+    Some(n)
+}
+
 /// OCaml keeps values and modules apart.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Space {
@@ -405,9 +413,30 @@ struct Ocaml<'t> {
     declared: HashSet<String>,
     /// The start of each signature that seals a module (`module M : sig .. end`).
     sealing: HashSet<u32>,
+    /// D-1251: the start of each `struct` that no name or `include` exports, and the offset
+    /// where its names leave the scope.
+    hidden: HashMap<u32, u32>,
 }
 
 impl<'t> Ocaml<'t> {
+    /// Where a definition in `up` leaves the scope.
+    fn until(&self, up: Node<'_>) -> u32 {
+        let hidden = (up.kind() == "structure").then(|| self.hidden.get(&up.start_byte()));
+        hidden
+            .flatten()
+            .copied()
+            .unwrap_or_else(|| visible_until(up))
+    }
+
+    /// Hides the names of the `struct` of `module`, if it has one, from `until` (its own end
+    /// when `None`).
+    fn hide(&mut self, module: Node<'_>, until: Option<u32>) {
+        if let Some(s) = anon_struct(module) {
+            let until = until.unwrap_or_else(|| s.end_byte());
+            self.hidden.insert(s.start_byte(), until);
+        }
+    }
+
     fn edge(&mut self, from: &str, to: &str, relation: Relation, confidence: Confidence, loc: Loc) {
         if to.is_empty() {
             return;
@@ -493,7 +522,7 @@ impl<'t> Ocaml<'t> {
                     if let Some(name) = name {
                         inner = self.declare(&owner, &name, "value", at);
                         let target = Target::Node(inner.clone());
-                        (self.scopes).bind(Space::Value, &owner, &name, (from, END), target);
+                        (self.scopes).bind(Space::Value, &owner, &name, (from, until), target);
                     } else if until < END {
                         (self.scopes).bind_locals(node, &owner, (from, until), src);
                     }
@@ -620,7 +649,7 @@ impl<'t> Ocaml<'t> {
                     }
                 }
                 (_, "module_definition") => {
-                    let (from, until) = (visible_from(node), visible_until(up));
+                    let (from, until) = (visible_from(node), self.until(up));
                     let role = || Role::Module { from, until };
                     push_bindings(&mut next, node, "module_binding", role, &owner, &scope);
                 }
@@ -635,7 +664,7 @@ impl<'t> Ocaml<'t> {
                 }
                 (_, "value_definition") => {
                     let top = matches!(up.kind(), "compilation_unit" | "structure");
-                    let (from, until) = (visible_from(node), visible_until(up));
+                    let (from, until) = (visible_from(node), self.until(up));
                     let role = || Role::Let { top, from, until };
                     push_bindings(&mut next, node, "let_binding", role, &owner, &scope);
                 }
@@ -668,11 +697,32 @@ impl<'t> Ocaml<'t> {
                             .into_iter()
                             .find(|c| c.is_named())
                             .map(|m| (node.start_byte(), node.end_byte(), m, false)),
-                        "include_module" => node
-                            .child_by_field_name("module")
-                            .map(|m| (node.end_byte(), END, m, true)),
+                        "include_module" => node.child_by_field_name("module").map(|m| {
+                            // In a hidden `struct` it is an `open` that ends with it.
+                            let outer = (up.kind() == "structure")
+                                .then(|| self.hidden.get(&up.start_byte()).copied())
+                                .flatten();
+                            if outer.is_some() {
+                                self.hide(m, outer);
+                            }
+                            (node.end_byte(), outer.unwrap_or(END), m, outer.is_none())
+                        }),
                         _ => None,
                     };
+                    match kind {
+                        "package_expression" => {
+                            for c in children(node) {
+                                self.hide(c, None);
+                            }
+                        }
+                        // The argument of a functor, not the functor.
+                        "module_application" => {
+                            for c in children(node).into_iter().skip(1) {
+                                self.hide(c, None);
+                            }
+                        }
+                        _ => {}
+                    }
                     if let Some((from, until, module, include)) = open {
                         (self.scopes.opened.entry(owner.clone()).or_default()).push(Open {
                             from,
@@ -779,6 +829,7 @@ pub(crate) fn extract_ocaml(rel_path: &str, src: &[u8], interface: bool) -> Opti
             owners: HashMap::new(),
             declared: HashSet::new(),
             sealing: HashSet::new(),
+            hidden: HashMap::new(),
         };
         let sites = o.walk(root, src);
         o.calls(sites, src);

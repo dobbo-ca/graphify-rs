@@ -2,7 +2,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use crate::fsutil::write_file_atomic;
+use crate::fsutil::{abandon_temps, remove_stale_temps, write_atomic, write_file_atomic};
 use crate::testutil::TempDir;
 
 #[test]
@@ -47,4 +47,39 @@ pub(super) fn names(dir: &TempDir) -> Vec<String> {
     }
     v.sort();
     v
+}
+
+/// D-1250: only the temp file of a writer that is gone is removed.
+#[test]
+fn stale_temps_are_removed_and_live_ones_stay() {
+    let dir = TempDir::new();
+    dir.write(".gfy-123", b"left");
+    dir.write(".gfy-notes", b"user");
+    write_atomic(&dir.path().join("graph.json"), 0o644, |w| {
+        remove_stale_temps(dir.path());
+        w.write_all(b"new")
+    })
+    .unwrap();
+    assert_eq!(names(&dir), [".gfy-notes", "graph.json"]);
+}
+
+/// D-1250: a process that exits in a write leaves no temp file. A child process, as
+/// `abandon_temps` takes the temp files of every thread.
+#[test]
+fn an_exit_in_a_write_leaves_no_temp() {
+    if let Some(path) = std::env::var_os("GFY_TEST_ABANDON") {
+        let _ = write_atomic(path.as_ref(), 0o644, |_| {
+            let _held = abandon_temps();
+            std::process::exit(7)
+        });
+    }
+    let dir = TempDir::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["an_exit_in_a_write_leaves_no_temp", "--test-threads=1"])
+        .env("GFY_TEST_ABANDON", dir.path().join("graph.json"))
+        .output()
+        .unwrap()
+        .status;
+    assert_eq!(status.code(), Some(7));
+    assert_eq!(names(&dir), Vec::<String>::new());
 }

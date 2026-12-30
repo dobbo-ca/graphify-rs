@@ -539,3 +539,50 @@ fn hostile_scopes_stop_at_a_limit() {
         assert!(!x.edges.iter().any(|e| e.relation.as_str() == "calls"));
     }
 }
+
+/// #1043, D-1251: a struct that no name or `include` exports keeps its names to itself.
+#[test]
+fn anonymous_structs_keep_their_names() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "let m = (module struct let g y = y let h = g 1 end : S)\nlet run () = g 1",
+            &["h g"],
+        ),
+        (
+            "let m = (module struct include struct let g y = y end end : S)\nlet run () = g 1",
+            &[],
+        ),
+        (
+            "let m = (module struct module N = struct let g y = y end end : S)\nlet run () = N.g 1",
+            &[],
+        ),
+        (
+            "module B = struct let g y = y end\nlet m = (module struct include B end : S)\nlet run () = g 1",
+            &[],
+        ),
+        (
+            "module M = F (struct let g y = y end)\nlet run () = g 1",
+            &[],
+        ),
+        // These export.
+        (
+            "include struct let g y = y end\nlet run () = g 1",
+            &["run g"],
+        ),
+        (
+            "include (struct let g y = y end : S)\nlet run () = g 1",
+            &["run g"],
+        ),
+        (
+            "include struct include struct let g y = y end end\nlet run () = g 1",
+            &["run g"],
+        ),
+        (
+            "module M = struct let g y = y end\nlet run () = M.g 1",
+            &["run m_g"],
+        ),
+    ];
+    for (src, want) in cases {
+        assert_eq!(local_calls(&format!("{src}\n")), *want, "{src}");
+    }
+}
