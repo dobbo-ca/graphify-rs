@@ -42,6 +42,7 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
         b.flush_bound_calls(&ids, &nested);
         b.scala.ids = ids;
         b.scala_decide(root, &local, src);
+        b.scala_member_imports(root, src);
         b.res
     })
 }
@@ -391,6 +392,21 @@ impl Builder {
                 qual,
             });
         }
+    }
+
+    /// D-1230: `i path` for what each import names, one in a class body too (no `imps` entry
+    /// records that): a bare call keeps a method of a type that an import names.
+    fn scala_member_imports(&mut self, root: Node<'_>, src: &[u8]) {
+        if self.res.calls.is_empty() {
+            return;
+        }
+        let imports = scala_imports(root, src);
+        let named = imports.names.iter().map(|(n, p)| format!("{p}.{n}"));
+        let mut specs: Vec<String> = named.chain(imports.wildcards.clone()).collect();
+        specs.sort();
+        specs.dedup();
+        let tagged = specs.into_iter().map(|s| format!("i {s}"));
+        self.res.java_ovl.extend(tagged);
     }
 
     /// Decides each marked reference. A type that a body around declares is that node (#985,

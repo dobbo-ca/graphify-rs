@@ -555,6 +555,10 @@ pub struct Result {
     /// D-266: the ids among `rust_only` of the Ruby constants that hold a new class
     /// (`Point = Struct.new(:x)`).
     pub rb_classes: Vec<String>,
+    /// D-1231: the ids of the Ruby types whose body can change method lookup (`include`, `alias`,
+    /// `define_method`), and `""` when the file can change that of another file's type (a
+    /// refinement, `Other.class_eval`, a constant alias).
+    pub rb_unsafe: Vec<String>,
     /// D-300: what a Rust file mounts and binds: `x` for a plain `mod x;` at the top, `!x` for a
     /// top-level mod that is inline or has `#[path]`, `a/b` for `mod b;` in an inline `mod a`,
     /// `?x` for one in a block, `~x` for a plain one in a macro, `=p` for a `#[path = "p"]`, `+n` for a name that a
@@ -648,6 +652,7 @@ gostd::json_fields!(decode Result, "extract.Result", {
     sh_script => "ShScript" omitempty,
     rust_only => "RustOnly" omitempty,
     rb_classes => "RbClasses" omitempty,
+    rb_unsafe => "RbUnsafe" omitempty,
     rs_mods => "RsMods" omitempty,
     no_recursion => "NoRecursion" omitempty,
     razor_injects => "RazorInjects" omitempty,

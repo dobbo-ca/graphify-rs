@@ -52,7 +52,7 @@ use super::python::{
     PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_ORDER_RECV, PY_PROP_RECV,
     py_spec_stem,
 };
-use super::ruby::{RbConsts, ruby_const_calls};
+use super::ruby::{RB_CLASS_RECV, RB_NEW_RECV, RbConsts, ruby_const_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_FREE, RS_GENERIC, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV,
     RS_MACRO_RECV, RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS,
@@ -3135,7 +3135,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     // D-248 (upstream build.py): a specific relation on the pair wins over `uses`.
     push_unlinked(&mut edges, py_uses);
     // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
-    push_unlinked(&mut edges, ruby_const_calls(results));
+    push_unlinked(&mut edges, ruby_const_calls(results, &supers, &open_super));
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
@@ -7541,6 +7541,12 @@ impl<'a, 'j> Binder<'a, 'j> {
                     };
                     c.recv = recv;
                 }
+                // D-1231: `ruby_const_calls` binds a typed Ruby receiver, by its class only.
+                if (c.recv.starts_with(RB_NEW_RECV) || c.recv == RB_CLASS_RECV)
+                    && langfamily::of(&r.file) == "ruby"
+                {
+                    continue;
+                }
                 // resolve_java_chains binds these.
                 if java && c.recv.starts_with('#') {
                     continue;
@@ -10685,8 +10691,9 @@ fn file_names_of(r: &Result) -> FileNames<'_> {
             names.fns.insert(&n.id);
         }
     }
-    let wild = r.java_ovl.iter().filter_map(|s| s.strip_prefix("w "));
-    for spec in r.imps.iter().map(|i| i.spec.as_str()).chain(wild) {
+    let tagged =
+        (r.java_ovl.iter()).filter_map(|s| s.strip_prefix("w ").or_else(|| s.strip_prefix("i ")));
+    for spec in r.imps.iter().map(|i| i.spec.as_str()).chain(tagged) {
         let spec = spec.trim_end_matches(['*', '_', '.']);
         names.imported.extend(spec.rsplit('.').take(2));
     }

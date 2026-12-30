@@ -188,6 +188,30 @@ fn plain_calls_of_an_inherited_or_enclosing_method_stay() {
             "A.go()",
             "A.help()",
         ),
+        (
+            "M.scala",
+            "class A { import U._\n  def go(): Unit = { help() } }\nobject U { def help(): Unit = {} }\n",
+            "A.go()",
+            "U.help()",
+        ),
+        (
+            "C.swift",
+            "protocol P {}\nextension P { func help() {} }\nclass A { func go() { help() } }\nextension A: P {}\n",
+            ".go()",
+            ".help()",
+        ),
+        (
+            "A.java",
+            "class O { void help() {} void go() { new Object() { void x() { help(); } }; } }\nclass B { void help() {} }\n",
+            "O.go()",
+            "O.help()",
+        ),
+        (
+            "u.cpp",
+            "void ns::help() {}\nvoid ns::go() { help(); }\n",
+            "ns.go()",
+            "ns.help()",
+        ),
     ] {
         check(&[(file, src)], &[[from, "calls", to]], &[]);
     }

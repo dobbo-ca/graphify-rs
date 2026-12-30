@@ -15,7 +15,6 @@ use arborist_grammars::ruby;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
-use super::javascript::TS_RETURNED_RECV;
 use super::lua::first_named;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Relation, file_of, rel};
@@ -83,6 +82,9 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
         };
         rb.walk(root, None, false, src);
         rb.late_nodes(root, src);
+        if ruby_unsafe_file(root, src) {
+            rb.b.res.rb_unsafe.push(String::new());
+        }
         rb.b.res
     })
 }
@@ -175,13 +177,7 @@ impl Rb {
             "call" => {
                 // require/include inside a class body still counts as a file import.
                 if top {
-                    ruby_require(
-                        &mut self.b,
-                        n,
-                        owner.map_or("", |o| o.0),
-                        &self.ruby_methods,
-                        src,
-                    );
+                    ruby_require(&mut self.b, n, owner.map_or("", |o| o.0), src);
                 }
                 // `private def x`: the definition is an argument, still a class member.
                 if owner.is_some()
@@ -309,6 +305,17 @@ impl Rb {
         let Some(body) = ruby_body(n) else {
             return;
         };
+        if (0..body.child_count())
+            .filter_map(|i| body.child(i))
+            .any(|s| {
+                matches!(s.kind(), "alias" | "undef")
+                    || s.kind() == "call"
+                        && s.child_by_field_name("receiver").is_none()
+                        && changes_lookup(&field_text(s, "method", src))
+            })
+        {
+            self.b.res.rb_unsafe.push(type_id.clone());
+        }
         // D-231: `include`/`extend`/`prepend <Const>` in the body, or in its `class << self`, mixes
         // the module in; resolve binds the full path lexically, as upstream.
         let sing = (0..body.child_count())
@@ -498,28 +505,49 @@ impl Rb {
         if let Some(m) = body.parent() {
             add_idents(m.child_by_field_name("parameters"), src, &mut locals);
         }
+        // D-1231: the class of a local whose every binding is `K.new` of one `K`.
+        let mut types: HashMap<String, Option<String>> =
+            locals.iter().map(|l| (l.clone(), None)).collect();
         walk_kinds(Some(body), mask(&RUBY_LOCAL_KINDS), |c| {
             match c.kind() {
                 "assignment" | "operator_assignment" => {
                     if let Some(l) = c.child_by_field_name("left")
                         && l.kind() == "identifier"
                     {
-                        locals.insert(node_text(l, src).into_owned());
+                        let name = node_text(l, src).into_owned();
+                        let class = (c.kind() == "assignment")
+                            .then(|| c.child_by_field_name("right"))
+                            .flatten()
+                            .and_then(|r| ruby_new_class(r, src));
+                        let t = types.entry(name.clone()).or_insert_with(|| class.clone());
+                        if *t != class {
+                            *t = None;
+                        }
+                        locals.insert(name);
                     }
                 }
                 "left_assignment_list"
                 | "block_parameters"
                 | "lambda_parameters"
-                | "exception_variable" => add_idents(Some(c), src, &mut locals),
-                "for" => add_idents(c.child_by_field_name("pattern"), src, &mut locals),
+                | "exception_variable" => {
+                    add_idents(Some(c), src, &mut locals);
+                    let mut bound = HashSet::default();
+                    add_idents(Some(c), src, &mut bound);
+                    types.extend(bound.into_iter().map(|l| (l, None)));
+                }
+                "for" => {
+                    let mut bound = HashSet::default();
+                    add_idents(c.child_by_field_name("pattern"), src, &mut bound);
+                    types.extend(bound.iter().map(|l| (l.clone(), None)));
+                    locals.extend(bound);
+                }
                 _ => {}
             }
             true
         });
-        let own_type = body
-            .parent()
-            .and_then(enclosing_type)
-            .map(|t| qualified_name(t, src));
+        let around = body.parent().and_then(enclosing_type);
+        let own_class = !class_method && around.is_some_and(|t| t.kind() == "class");
+        let own_type = around.map(|t| qualified_name(t, src));
         let b = &mut self.b;
         let ruby_methods = &self.ruby_methods;
         let own = &self.own;
@@ -546,7 +574,7 @@ impl Rb {
                             {
                                 b.call_recv(caller_id, &node_text(m, src), "self", line(c));
                             }
-                            _ => ruby_record_call(b, c, caller_id, ruby_methods, src),
+                            _ => ruby_record_call(b, c, caller_id, &types, own_class, src),
                         }
                     }
                 }
@@ -617,13 +645,7 @@ fn add_idents(n: Option<Node<'_>>, src: &[u8], locals: &mut HashSet<String>) {
 
 /// Go `rubyRequire`: `require 'x'` / `require_relative 'x'` record the quoted path as the import
 /// spec. If `caller_id` is non-empty, a non-require call is a call site (a call in a class body).
-fn ruby_require(
-    b: &mut Builder,
-    n: Node<'_>,
-    caller_id: &str,
-    ruby_methods: &HashSet<String>,
-    src: &[u8],
-) {
+fn ruby_require(b: &mut Builder, n: Node<'_>, caller_id: &str, src: &[u8]) {
     let Some(method) = n.child_by_field_name("method") else {
         return;
     };
@@ -641,7 +663,7 @@ fn ruby_require(
     let mixin = matches!(&*name, "include" | "extend" | "prepend")
         && n.child_by_field_name("receiver").is_none();
     if !caller_id.is_empty() && !mixin {
-        ruby_record_call(b, n, caller_id, ruby_methods, src);
+        ruby_record_call(b, n, caller_id, &HashMap::default(), false, src);
     }
 }
 
@@ -744,7 +766,14 @@ impl RbConsts {
 /// `class Rack::Request` only that class encloses it, not `Rack` (`Module.nesting`, #928).
 /// #928: `App::Utils.clean` is likewise a call of the class or module method `clean` of the one
 /// path found; a method that only an instance has gives no edge.
-pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
+/// D-1231 (#996): `K.new.m` and `x.m` after `x = K.new` call the instance method `m` of that one
+/// class or of its bases, `self.class.m` the singleton method `m` of the caller's class or of its
+/// bases; `supers` and `open_super` are the `inherits` edges of the corpus.
+pub(crate) fn ruby_const_calls(
+    results: &[Cow<'_, Result>],
+    supers: &std::collections::HashMap<String, Vec<String>, impl std::hash::BuildHasher>,
+    open_super: &std::collections::HashSet<String, impl std::hash::BuildHasher>,
+) -> Vec<Edge> {
     let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
     // last segment -> (path, id) of each class
     let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
@@ -774,6 +803,67 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             }
         }
     }
+    // (class, name) -> the method, and whether an instance and whether the class answers it.
+    let mut typed: HashMap<(&str, &str), Vec<(&str, bool, bool)>> = HashMap::default();
+    let mut label_of: HashMap<&str, &str> = HashMap::default();
+    let mut unsafe_types: HashSet<&str> = HashSet::default();
+    for r in ruby() {
+        unsafe_types.extend(r.rb_unsafe.iter().map(String::as_str));
+        let mut kinds: HashMap<&str, (&str, bool, bool)> = HashMap::default();
+        for d in &r.defs {
+            let k = kinds
+                .entry(d.id.as_str())
+                .or_insert((&d.name, false, false));
+            k.1 |= !d.is_static;
+            k.2 |= d.is_static;
+        }
+        for e in r.edges.iter().filter(|e| e.relation == Relation::METHOD) {
+            if let Some(&(name, inst, stat)) = kinds.get(e.target.as_str()) {
+                let v = typed.entry((&e.source, name)).or_default();
+                v.push((&e.target, inst, stat));
+            }
+        }
+    }
+    for &(path, id) in classes.values().flatten() {
+        label_of.insert(id, path);
+    }
+    // The method `name` of the class `path`, else of its one base, and so on up. `None` when two
+    // answer, or a base is not surely the one looked up.
+    let inherited = |path: &str, name: &str, instance: bool| -> Option<&str> {
+        let mut path = path;
+        // Bounded so a cyclic chain can't hang.
+        for depth in 0..16 {
+            let last = path.rsplit("::").next().unwrap_or_default();
+            let ids = (classes.get(last).into_iter().flatten()).filter(|(p, _)| *p == path);
+            let mut found: Option<&str> = None;
+            let mut base: Option<&str> = None;
+            let mut shut = false;
+            for &(_, id) in ids {
+                for &(m, inst, stat) in typed.get(&(id, name)).into_iter().flatten() {
+                    if if instance { inst } else { stat } {
+                        if found.is_some_and(|f| f != m) {
+                            return None;
+                        }
+                        found = Some(m);
+                    }
+                }
+                shut |= open_super.contains(id) || unsafe_types.contains(id);
+                for b in supers.get(id).into_iter().flatten() {
+                    let b = label_of.get(b.as_str()).copied()?;
+                    shut |= base.is_some_and(|old| old != b);
+                    base = Some(b);
+                }
+            }
+            if let Some(m) = found {
+                return (depth == 0 || !unsafe_types.contains("")).then_some(m);
+            }
+            if shut {
+                return None;
+            }
+            path = base?;
+        }
+        None
+    };
     let mut out = Vec::new();
     for r in ruby() {
         let labels: HashMap<&str, &str> = r
@@ -793,25 +883,53 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
         }
         for c in &r.calls {
             let c = r.call(c);
-            let name = c.recv.strip_prefix("::").unwrap_or(&c.recv);
             // A call in a class body has no function to come from.
             let in_def = labels
                 .get(c.caller_id.as_str())
                 .is_some_and(|l| l.ends_with("()"));
+            let mut edge = |target: &str| {
+                if target != c.caller_id {
+                    out.push(Edge {
+                        source: c.caller_id.as_str().into(),
+                        target: target.into(),
+                        relation: Relation::CALLS,
+                        confidence: Confidence::EXTRACTED,
+                        source_file: file_of(&r.file),
+                        source_location: c.loc,
+                        ..Edge::default()
+                    });
+                }
+            };
+            if in_def && c.recv == RB_CLASS_RECV {
+                let class = outer.get(c.caller_id.as_str()).and_then(|t| labels.get(t));
+                if let Some(m) = class.and_then(|p| inherited(p, &c.callee, false)) {
+                    edge(m);
+                }
+                continue;
+            }
+            let typed_recv = c.recv.strip_prefix(RB_NEW_RECV);
+            let written = typed_recv.unwrap_or(&c.recv);
+            let name = written.strip_prefix("::").unwrap_or(written);
             if !in_def || !is_const(name) {
                 continue;
             }
             let last = name.rsplit("::").next().unwrap_or_default();
             let hits = classes.get(last).into_iter().flatten().filter(|(p, _)| {
                 p.strip_suffix(name)
-                    .is_some_and(|ns| ns.is_empty() || name == c.recv && ns.ends_with("::"))
+                    .is_some_and(|ns| ns.is_empty() || name == written && ns.ends_with("::"))
             });
             let hits: Vec<_> = hits.collect();
             let Some((path, _)) = hits.first() else {
                 continue;
             };
             // A type reopened in another file is a node there too.
-            let targets: Vec<&str> = if c.callee == "new" {
+            let targets: Vec<&str> = if typed_recv.is_some() {
+                (hits.iter().all(|(p, _)| p == path))
+                    .then(|| inherited(path, &c.callee, true))
+                    .flatten()
+                    .into_iter()
+                    .collect()
+            } else if c.callee == "new" {
                 hits.iter().map(|(_, id)| *id).collect()
             } else if hits.iter().all(|(p, _)| p == path) {
                 (hits.iter())
@@ -823,9 +941,6 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             let [target] = targets[..] else {
                 continue;
             };
-            if target == c.caller_id {
-                continue;
-            }
             let ns = path.strip_suffix(name).unwrap_or_default();
             let mut nesting = std::iter::successors(outer.get(c.caller_id.as_str()), |t| {
                 outer.get(**t).filter(|o| *o != *t)
@@ -833,15 +948,7 @@ pub(crate) fn ruby_const_calls(results: &[Cow<'_, Result>]) -> Vec<Edge> {
             if !ns.is_empty() && !nesting.any(|t| labels.get(t).copied() == ns.strip_suffix("::")) {
                 continue;
             }
-            out.push(Edge {
-                source: c.caller_id.into(),
-                target: target.into(),
-                relation: Relation::CALLS,
-                confidence: Confidence::EXTRACTED,
-                source_file: file_of(&r.file),
-                source_location: c.loc,
-                ..Edge::default()
-            });
+            edge(target);
         }
     }
     out
@@ -888,49 +995,114 @@ fn ruby_first_string_arg(n: Node<'_>, src: &[u8]) -> String {
     String::new()
 }
 
+/// D-1231: the receiver code of `K.new.m`, or of `x.m` after `x = K.new`: the path of `K` follows.
+pub(crate) const RB_NEW_RECV: &str = "\x00rbnew:";
+/// D-1231: the receiver code of `self.class.m` in an instance method of a class.
+pub(crate) const RB_CLASS_RECV: &str = "\x00rbclass";
+
+/// The path of `K` when `n` is `K.new(...)`.
+fn ruby_new_class(n: Node<'_>, src: &[u8]) -> Option<String> {
+    if n.kind() != "call" || field_text(n, "method", src) != "new" {
+        return None;
+    }
+    n.child_by_field_name("receiver")
+        .filter(|r| matches!(r.kind(), "constant" | "scope_resolution"))
+        .map(|r| node_text(r, src).into_owned())
+}
+
+/// Upstream `_RUBY_LOOKUP_MUTATORS`.
+fn changes_lookup(name: &str) -> bool {
+    matches!(
+        name,
+        "alias_method"
+            | "attr"
+            | "attr_accessor"
+            | "attr_reader"
+            | "attr_writer"
+            | "define_method"
+            | "define_singleton_method"
+            | "include"
+            | "extend"
+            | "module_function"
+            | "prepend"
+            | "refine"
+            | "remove_method"
+            | "undef_method"
+            | "using"
+    )
+}
+
+/// Whether the file can change the method lookup of a type from outside its body.
+fn ruby_unsafe_file(root: Node<'_>, src: &[u8]) -> bool {
+    let is_path = |n: Option<Node<'_>>| {
+        n.is_some_and(|n| matches!(n.kind(), "constant" | "scope_resolution"))
+    };
+    let mut found = false;
+    walk(Some(root), |n| {
+        found |= match n.kind() {
+            "call" => {
+                let m = field_text(n, "method", src);
+                matches!(&*m, "refine" | "using")
+                    || is_path(n.child_by_field_name("receiver"))
+                        && (changes_lookup(&m)
+                            || matches!(
+                                &*m,
+                                "class_eval" | "class_exec" | "module_eval" | "module_exec"
+                            ))
+            }
+            "assignment" | "operator_assignment" => {
+                is_path(n.child_by_field_name("left")) && is_path(n.child_by_field_name("right"))
+            }
+            _ => false,
+        };
+        !found
+    });
+    found
+}
+
 /// Go `rubyRecordCall`: a `call` node's callee. Both bare calls (`f(...)`) and method calls
 /// (`x.f(...)`) record the method name from the `method` field.
-/// A receiver that is not a constant or `self` (`x.f`, `@x.f`) binds by the bare name of a method
-/// defined in the file, as upstream does; the typed receivers stay with `resolve`.
+/// A receiver is a constant, `self`, or (D-1231) typed: `K.new`, a local that holds one, or
+/// `self.class` (`own_class`: the caller is an instance method of a class). Any other receiver
+/// names no class, so the call is not recorded.
 fn ruby_record_call(
     b: &mut Builder,
     c: Node<'_>,
     caller_id: &str,
-    ruby_methods: &HashSet<String>,
+    types: &HashMap<String, Option<String>>,
+    own_class: bool,
     src: &[u8],
 ) {
     let Some(method) = c.child_by_field_name("method") else {
         return;
     };
-    if matches!(method.kind(), "identifier" | "constant") {
-        let name = node_text(method, src);
-        let recv = recv_text(Some(c), Some(method), src);
-        if let Some(r) = c.child_by_field_name("receiver")
-            && ruby_methods.contains(&*name)
-            // #442: `@io.puts` in `def puts` keeps its receiver, so it is no self-call.
-            && !in_method_named(c, &name, src)
-            && match r.kind() {
-                "self" => false,
-                "identifier" | "constant" | "scope_resolution" => {
-                    !node_text(r, src).starts_with(gostd::unicode::is_upper)
-                }
-                _ => true,
-            }
-        {
-            // #928: of the file only, also when it has several.
-            b.call_recv(caller_id, &name, TS_RETURNED_RECV, line(c));
-        } else {
-            b.call_recv(caller_id, &name, &recv, line(c));
-        }
+    if !matches!(method.kind(), "identifier" | "constant") {
+        return;
     }
-}
-
-/// Whether the nearest method around `n` is `name`.
-fn in_method_named(n: Node<'_>, name: &str, src: &[u8]) -> bool {
-    std::iter::successors(n.parent(), |p| p.parent())
-        .find(|p| matches!(p.kind(), "method" | "singleton_method"))
-        .and_then(ruby_name_node)
-        .is_some_and(|m| node_text(m, src) == name)
+    let name = node_text(method, src);
+    let recv = match c.child_by_field_name("receiver") {
+        None => String::new(),
+        Some(r) => match r.kind() {
+            "self" | "constant" | "scope_resolution" => recv_text(Some(c), Some(method), src),
+            "identifier" => match types.get(&*node_text(r, src)) {
+                Some(Some(class)) => format!("{RB_NEW_RECV}{class}"),
+                _ => return,
+            },
+            "call" => match ruby_new_class(r, src) {
+                Some(class) => format!("{RB_NEW_RECV}{class}"),
+                None if own_class
+                    && field_text(r, "method", src) == "class"
+                    && r.child_by_field_name("receiver")
+                        .is_some_and(|s| s.kind() == "self") =>
+                {
+                    RB_CLASS_RECV.to_string()
+                }
+                None => return,
+            },
+            _ => return,
+        },
+    };
+    b.call_recv(caller_id, &name, &recv, line(c));
 }
 
 /// Whether `c` is the `method` or the `receiver` field of the `call` node `p`.
