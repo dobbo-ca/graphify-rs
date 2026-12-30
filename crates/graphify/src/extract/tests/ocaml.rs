@@ -473,3 +473,69 @@ fn long_alias_chain_does_not_overflow() {
             .any(|n| n.label == "run")
     );
 }
+
+/// A `val` of an inline signature is not in scope in the structure it seals or in the body of a
+/// functor, and an `open` of an anonymous structure or a signature ends with it (D-1220, D-1221).
+#[test]
+fn signatures_and_anonymous_structs_do_not_leak() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "let hash x = x\nmodule Make (K : sig val hash : int -> int end) = struct let run x = hash x end",
+            &["make_run hash"],
+        ),
+        (
+            "let h x = x\nmodule M : sig val h : int -> int end = struct let go x = h x let h x = go x end",
+            &["m_go h", "m_h m_go"],
+        ),
+        (
+            "module M : sig val f : int -> int end = struct external f : int -> int = \"f\" end\nlet run () = M.f 1",
+            &["run m_f"],
+        ),
+        (
+            "let f x = x\nmodule B = struct let f x = x end\ninclude struct open B let g x = f x end\nlet run () = f 1",
+            &["g b_f", "run f"],
+        ),
+        (
+            "let f x = x\nmodule B = struct let f x = x end\nmodule M : sig open B end = struct let run () = f 1 end",
+            &["m_run f"],
+        ),
+    ];
+    for (src, want) in cases {
+        assert_eq!(local_calls(&format!("{src}\n")), *want, "{src}");
+    }
+}
+
+/// D-1222: an id does not grow with the depth of the modules.
+#[test]
+fn deep_modules_keep_ids_bounded() {
+    let src = format!(
+        "{}let x = 1 {}\n",
+        "module Abcdefgh=struct ".repeat(2_000),
+        "end ".repeat(2_000)
+    );
+    let x = run(&[("s.ml", &src)]);
+    assert!(x.nodes.iter().any(|n| n.label == "x"));
+    assert!(x.nodes.iter().all(|n| n.id.len() <= 600));
+}
+
+/// D-1223: a call that would search too far gets no edge.
+#[test]
+fn hostile_scopes_stop_at_a_limit() {
+    let many = format!(
+        "module M = struct end\n{}let a = f 1\n",
+        "open M\n".repeat(1_100)
+    );
+    let deep = format!(
+        "let f x = x\n{}let a = f 1 {}\n",
+        "module N = struct ".repeat(70),
+        "end ".repeat(70)
+    );
+    let rebound = format!(
+        "let t x = x\n{}let a = t 1\n",
+        "let g t = t\n".repeat(4_100)
+    );
+    for src in [many, deep, rebound] {
+        let x = run(&[("s.ml", &src)]);
+        assert!(!x.edges.iter().any(|e| e.relation.as_str() == "calls"));
+    }
+}
