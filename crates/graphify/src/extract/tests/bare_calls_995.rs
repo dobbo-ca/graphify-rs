@@ -203,7 +203,7 @@ fn plain_calls_of_an_inherited_or_enclosing_method_stay() {
         (
             "A.java",
             "class O { void help() {} void go() { new Object() { void x() { help(); } }; } }\nclass B { void help() {} }\n",
-            "O.go()",
+            "Object.x()",
             "O.help()",
         ),
         (

@@ -759,6 +759,9 @@ impl RbConsts {
     }
 }
 
+/// D-1231: (class, name) to the methods, and whether an instance and whether the class answers.
+type Typed<'a> = HashMap<(&'a str, &'a str), Vec<(&'a str, bool, bool)>>;
+
 /// D-266: `Repo.new` in a method or function is a call of the class `Repo` (upstream
 /// `ruby_resolution.py`): the one class of the corpus whose path is, or ends with, the written
 /// one (`::Repo` is it). None or several bind nothing, nor does one in a namespace that does not
@@ -803,9 +806,10 @@ pub(crate) fn ruby_const_calls(
             }
         }
     }
-    // (class, name) -> the method, and whether an instance and whether the class answers it.
-    let mut typed: HashMap<(&str, &str), Vec<(&str, bool, bool)>> = HashMap::default();
+    let mut typed: Typed<'_> = HashMap::default();
     let mut label_of: HashMap<&str, &str> = HashMap::default();
+    // path -> its nodes: one, or one per file that reopens it.
+    let mut by_path: HashMap<&str, Vec<&str>> = HashMap::default();
     let mut unsafe_types: HashSet<&str> = HashSet::default();
     for r in ruby() {
         unsafe_types.extend(r.rb_unsafe.iter().map(String::as_str));
@@ -826,6 +830,7 @@ pub(crate) fn ruby_const_calls(
     }
     for &(path, id) in classes.values().flatten() {
         label_of.insert(id, path);
+        by_path.entry(path).or_default().push(id);
     }
     // The method `name` of the class `path`, else of its one base, and so on up. `None` when two
     // answer, or a base is not surely the one looked up.
@@ -833,12 +838,10 @@ pub(crate) fn ruby_const_calls(
         let mut path = path;
         // Bounded so a cyclic chain can't hang.
         for depth in 0..16 {
-            let last = path.rsplit("::").next().unwrap_or_default();
-            let ids = (classes.get(last).into_iter().flatten()).filter(|(p, _)| *p == path);
             let mut found: Option<&str> = None;
             let mut base: Option<&str> = None;
             let mut shut = false;
-            for &(_, id) in ids {
+            for &id in by_path.get(path).into_iter().flatten() {
                 for &(m, inst, stat) in typed.get(&(id, name)).into_iter().flatten() {
                     if if instance { inst } else { stat } {
                         if found.is_some_and(|f| f != m) {
