@@ -479,7 +479,11 @@ impl<'t> Ocaml<'t> {
         if *id == **owner || *self.owners.entry(id.clone()).or_insert(what.clone()) != what {
             id = salt_id(&id, &format!("{kind} {name}"));
         }
-        self.declared.insert(name.into());
+        // D-1280: a private name does not stop a call of another file's definition of it.
+        let private = self.at < self.open_end;
+        if !private {
+            self.declared.insert(name.into());
+        }
         self.b.add_node(&id, name, loc);
         let relation = match kind {
             "method" => Relation::METHOD,
@@ -488,7 +492,7 @@ impl<'t> Ocaml<'t> {
         };
         self.edge(owner, &id, relation, Confidence::EXTRACTED, loc);
         let id: Rc<str> = id.into();
-        *self.private.entry(id.clone()).or_insert(true) &= self.at < self.open_end;
+        *self.private.entry(id.clone()).or_insert(true) &= private;
         id
     }
 

@@ -635,4 +635,17 @@ fn open_struct_is_walked_and_not_exported() {
         .filter(|e| e.starts_with("run@c.ml calls"))
         .collect();
     assert_eq!(calls, ["run@c.ml calls g@b.ml ?", "run@c.ml calls k ?"]);
+    // Nor does it take a call of its own file that it does not have in scope.
+    for src in [
+        "module A = struct open struct let g y = y end end\nlet run () = B.g 1\n",
+        "module A = struct open struct let g y = y end end\nlet run () = g 1\n",
+        "module A = struct open (B : sig val g : int -> int end) end\nlet run () = g 1\n",
+    ] {
+        let x = run(&[("a.ml", src), ("b.ml", "let g y = y\n")]);
+        let calls = edges(&x);
+        assert!(
+            calls.contains(&"run@a.ml calls g@b.ml ?".to_string()),
+            "{src}: {calls:?}"
+        );
+    }
 }
