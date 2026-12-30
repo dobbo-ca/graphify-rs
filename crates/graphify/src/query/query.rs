@@ -299,6 +299,11 @@ impl Link {
             .chain(self.also_seen.iter().map(|s| s.source_location.as_str()))
     }
 
+    /// The `method` edge from a class to the constructor it writes (D-1270).
+    pub(crate) fn is_constructor(&self) -> bool {
+        self.relation == "method" && self.context.as_str() == "constructor"
+    }
+
     pub(crate) fn is_call(&self) -> bool {
         is_call(&self.relation, &self.context)
     }

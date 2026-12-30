@@ -934,6 +934,14 @@ fn partial_notes(v: &View<'_>, files: &BTreeSet<&str>, stderr: Out<'_>) -> Resul
     Ok(())
 }
 
+/// The constructors that the class `id` writes.
+fn constructors<'a>(v: &View<'a>, id: &str) -> Vec<&'a str> {
+    (v.g.links.iter())
+        .filter(|l| l.source == id && l.is_constructor())
+        .map(|l| l.target.as_str())
+        .collect()
+}
+
 /// `(file, line, other end's label, other end's id)` of every call edge into (`incoming`) or out
 /// of `id`, sorted and unique.
 fn call_rows(v: &View<'_>, id: &str, incoming: bool) -> Vec<(String, Option<u32>, String, String)> {
@@ -946,10 +954,19 @@ fn call_rows_if(
     incoming: bool,
     tests: bool,
 ) -> Vec<(String, Option<u32>, String, String)> {
+    // D-1270: a construction of a class is a call of its constructor.
+    let ctors = if incoming {
+        constructors(v, id)
+    } else {
+        Vec::new()
+    };
     let mut rows: Vec<_> =
         v.g.links
             .iter()
-            .filter(|l| is_call(l) && (if incoming { &l.target } else { &l.source }) == id)
+            .filter(|l| {
+                let end = if incoming { &l.target } else { &l.source };
+                is_call(l) && (end == id || ctors.contains(&end.as_str()))
+            })
             .filter(|l| tests || !is_test_path(&l.source_file))
             .flat_map(|l| {
                 let other = if incoming { &l.source } else { &l.target };
@@ -1084,7 +1101,13 @@ fn chain(
     if goals.is_empty() {
         return not_found(v, stderr, to);
     }
-    let goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
+    // D-1270: a chain to a class ends at its constructor.
+    let mut goal: HashSet<&str> = goals.iter().map(|n| n.id.as_str()).collect();
+    let ctors: Vec<&str> = (v.g.links.iter())
+        .filter(|l| l.is_constructor() && goal.contains(l.source.as_str()))
+        .map(|l| l.target.as_str())
+        .collect();
+    goal.extend(ctors);
     let mut start: Vec<&str> = starts.iter().map(|n| n.id.as_str()).collect();
     start.sort();
     let mut adj: HashMap<&str, Vec<&Link>> = HashMap::new();

@@ -3414,7 +3414,62 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     rust_constructions(&nodes, &mut edges);
     super::idsalt::fold_cs_nested(&cs_halves, &mut nodes, &mut edges);
     super::sql::bind_schemas(&mut nodes, &mut edges);
+    // After every pass that adds a call.
+    redirect_constructions(results, &mut edges);
     (nodes, edges)
+}
+
+/// The constructor method of the language `file` is read as. Java (D-128) and C# (D-127) bind a
+/// construction in their own passes.
+fn constructor_name(file: &str) -> Option<&'static str> {
+    Some(match to_lower(lang_ext(file)).as_ref() {
+        ".py" | ".pyi" => "__init__",
+        ".js" | ".jsx" | ".mjs" | ".cjs" | ".ts" | ".tsx" | ".mts" | ".cts" => "constructor",
+        ".php" | ".phtml" => "__construct",
+        ".rb" | ".rake" => "initialize",
+        _ => return None,
+    })
+}
+
+/// #1007, upstream `_redirect_construction_calls_to_constructors`: a `calls` edge on a class that
+/// writes a constructor moves to the constructor, unless the constructor would then call itself.
+/// The `method` edge of a constructor gets the context `constructor`, so that the queries on the
+/// class find its callers (D-1270). The graph build merges the edges that become one.
+fn redirect_constructions(results: &[Cow<'_, Result>], edges: &mut [Vec<Edge>]) {
+    // Method id -> its constructor name; `init` can share the id of `__init__`. A JS/TS
+    // `static constructor()` is no constructor; one node can hold it and the real one.
+    let names: HashMap<&str, &str> = (results.iter().flat_map(|r| &r.defs))
+        .filter(|d| !d.is_static || d.is_instance)
+        .filter(|d| {
+            matches!(d.name.as_str(), "__init__" | "constructor" | "initialize")
+                || d.name.eq_ignore_ascii_case("__construct")
+        })
+        .map(|d| (d.id.as_str(), d.name.as_str()))
+        .collect();
+    let mut ctor_of: HashMap<Text, Text> = HashMap::default();
+    for e in (edges.iter_mut().flatten()).filter(|e| e.relation == Relation::METHOD) {
+        let Some(want) = constructor_name(e.source_file.as_str()) else {
+            continue;
+        };
+        // PHP method names match in any ASCII case.
+        let is_ctor = names
+            .get(e.target.as_str())
+            .is_some_and(|n| *n == want || want == "__construct" && n.eq_ignore_ascii_case(want));
+        if is_ctor {
+            e.context = "constructor";
+            ctor_of.insert(e.source, e.target);
+        }
+    }
+    if ctor_of.is_empty() {
+        return;
+    }
+    for e in (edges.iter_mut().flatten()).filter(|e| e.relation == Relation::CALLS) {
+        if let Some(&ctor) = ctor_of.get(&e.target)
+            && ctor != e.source
+        {
+            e.target = ctor;
+        }
+    }
 }
 
 /// #845: a Rust call of a type (`Point(1, 2)`) is a `references` edge with context

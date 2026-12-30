@@ -2743,7 +2743,9 @@ fn test_new_calls_the_constructed_class() {
         ),
     ]);
     let want = ["Caller.a()", "Caller.b()", "f()", "{closure#1}()"];
-    let want: BTreeSet<_> = want.map(|c| (c.to_string(), "Bar".to_string())).into();
+    let want: BTreeSet<_> = want
+        .map(|c| (c.to_string(), "Bar.__construct()".to_string()))
+        .into();
     assert_eq!(pairs(&ext, "calls"), want);
     assert!(!label_set(&ext).contains("DateTime"));
 }
