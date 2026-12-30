@@ -88,9 +88,9 @@ fn a_construction_calls_the_written_constructor() {
     );
     d.write(
         "a.rb",
-        "class R\n  def initialize\n  end\nend\nclass V\nend\n\
+        "class R\n  def initialize\n  end\n  def go\n  end\nend\nclass V\nend\n\
          class W\n  def self.initialize\n  end\nend\n\
-         def build\n  R.new\n  V.new\n  W.new\nend\n",
+         def build\n  R.new\n  V.new\n  W.new\nend\ndef typed\n  R.new.go\nend\n",
     );
     d.write(".graphifyrc", "language.inc = php\n");
     d.write(
@@ -112,6 +112,9 @@ fn a_construction_calls_the_written_constructor() {
     assert_call(&c, "a.rb:build()", "a.rb:R.initialize()", true);
     assert_call(&c, "a.rb:build()", "a.rb:V", true);
     assert_call(&c, "a.rb:build()", "a.rb:W", true);
+    // #1049 types the receiver of `R.new.go`.
+    assert_call(&c, "a.rb:typed()", "a.rb:R.initialize()", true);
+    assert_call(&c, "a.rb:typed()", "a.rb:R.go()", true);
     assert_call(&c, "b.inc:inc()", "b.inc:I.__construct()", true);
 
     // Both lines of the two constructions, and the subclass, under the class name.
