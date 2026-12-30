@@ -175,3 +175,44 @@ fn test_php_base_bound_by_name_alone_stays_inferred() {
     has(&e, "Category.a() calls Model.title() INFERRED");
     has(&e, "Category.b() calls Model.title() INFERRED");
 }
+
+// D-1240: review of #1047. A method of an anonymous class has no node: its calls are credited to
+// the method around it, so `$this`, `self` and `parent` there are not sure.
+#[test]
+fn test_php_anonymous_class_calls_stay_inferred() {
+    let e = corpus(&[
+        (
+            "Model.php",
+            "<?php\nnamespace App;\nclass Model { function __construct() {} function title() {} }\n",
+        ),
+        (
+            "Category.php",
+            "<?php\nnamespace App;\nclass Category extends Model {\n  function inh() { return new class extends Other { function __construct() { parent::__construct(); } function go() { $this->title(); } }; }\n  function own() { return new class { function save() {} function go() { $this->save(); self::save(); } }; }\n  function clo() { return function () { return new class { function go() { $this->save(); } }; }; }\n  function arg() { return new class($this->save()) {}; }\n  function save() {}\n}\n",
+        ),
+    ]);
+    for bad in ["inh() calls", "own() calls", "{closure#1}() calls"] {
+        assert!(
+            !e.iter()
+                .any(|e| e.contains(bad) && e.ends_with("EXTRACTED")),
+            "{e:#?}"
+        );
+    }
+    has(&e, "Category.arg() calls Category.save() EXTRACTED");
+}
+
+// D-1240: review of #1047. The class around a closure is the one of its own file.
+#[test]
+fn test_php_closure_in_guarded_class_is_not_sure_of_a_namesake() {
+    let e = corpus(&[
+        (
+            "compat.php",
+            "<?php\nif (!class_exists('Poly')) { class Poly { function run() { return function () { $this->m(); }; } function m() {} } }\n",
+        ),
+        ("Poly.php", "<?php\nclass Poly { function m() {} }\n"),
+    ]);
+    assert!(
+        !e.iter()
+            .any(|e| e.starts_with("{closure") && e.ends_with("EXTRACTED")),
+        "{e:#?}"
+    );
+}

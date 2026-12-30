@@ -735,8 +735,17 @@ fn php_calls(
         return;
     }
     let mask = *PHP_CALL_KINDS.get().expect("register_kinds");
+    // The bytes of the body of the outermost anonymous class the walk is in.
+    let mut anon = 0..0;
     walk_kinds(body, mask, |c| {
         match c.kind() {
+            "anonymous_class" => {
+                if !anon.contains(&c.start_byte())
+                    && let Some(body) = kids(c).find(|k| k.kind() == "declaration_list")
+                {
+                    anon = body.start_byte()..body.end_byte();
+                }
+            }
             "anonymous_function" | "arrow_function" | "function_definition" => return false,
             k if PHP_TYPES.contains(&k) => return false,
             "class_constant_access_expression" => {
@@ -763,6 +772,16 @@ fn php_calls(
                     && nm.kind() == "name"
                 {
                     let mut recv = recv_text(Some(c), Some(nm), src);
+                    // D-1240: a method of an anonymous class has no node, so the method around
+                    // it gets the call: the class that these name there is not sure.
+                    if anon.contains(&c.start_byte())
+                        && matches!(recv.as_str(), "$this" | "self" | "static" | "parent")
+                    {
+                        let name = node_text(nm, src);
+                        b.res
+                            .no_recursion
+                            .push(format!("{caller_id}\0{name}\0anon"));
+                    }
                     // The resolver looks in the type, for `parent` in its bases.
                     if let Some(o) = &owner
                         && match recv.as_str() {
@@ -1326,6 +1345,7 @@ pub(super) fn register_kinds() {
         "interface_declaration",
         "trait_declaration",
         "enum_declaration",
+        "anonymous_class",
     ]));
     let _ = PHP_CLOSURE_KINDS.set(arborist_grammars::php::language().kind_mask(&[
         "anonymous_function",

@@ -7921,9 +7921,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                         }
                         tgt.clone_from(&hits[0]);
                         // D-1240: `$this`, `self`, `static` and `parent` name the class too.
+                        // The class around a closure is in its file, not a namesake.
                         if php_static
                             || php
                                 && self_recv(&c.recv).is_some()
+                                && text(id_file, &cls[0]) == r.file
                                 && (text(owner, &tgt) == cls[0].as_str()
                                     || self.named_chain(&cls[0], &tgt))
                         {
@@ -9159,6 +9161,15 @@ impl<'a, 'j> Binder<'a, 'j> {
                     if lexical_call {
                         conf = Confidence::EXTRACTED;
                     }
+                }
+                // D-1240: a call from a method of a PHP anonymous class (see `php_calls`).
+                if has_ext(&r.file, ".php")
+                    && self_recv(&c.recv).is_some()
+                    && self
+                        .no_recursion
+                        .contains(format!("{}\0{}\0anon", c.caller_id, c.callee).as_str())
+                {
+                    conf = Confidence::INFERRED;
                 }
                 let score = if macro_arg
                     || ind && has_ext(&r.file, ".py")
