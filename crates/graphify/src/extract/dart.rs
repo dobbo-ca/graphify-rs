@@ -57,6 +57,8 @@ re! {
     GENERIC_CALL = r"\b\w+<([a-zA-Z0-9_.]+(?:<[a-zA-Z0-9_.,\s<>]+>)?)\s*>\s*\(";
     TYPE_PARAM = r"^\s*(?:covariant\s+)?([A-Za-z_]\w*)";
     DECL_BODY = r"^\s*(?:(?:async|sync)\*?\s*)?(?:\{|=>)";
+    // A `class`, `mixin`, `enum` or `extension` before the `{` of a type body.
+    TYPE_BODY = r"(?:^|[^\w$])(?:(?:class|mixin|enum)\s+[\w$]|extension(?:\s+[\w$]|\s*<))";
     DECL_PREFIX = r"(?:typedef|class|mixin|enum|extension\s+type)\s+$";
     EXPR_PREFIX = r"(?:\b(?:return|await|throw|yield|new|const|else)|[.=(\[,:?&|!+\-*/])$";
 }
@@ -78,6 +80,24 @@ const BUILTINS: [&str; 8] = [
 ];
 const CONTAINERS: [&str; 6] = ["String", "List", "Map", "Set", "Future", "Stream"];
 const KEYWORDS: [&str; 6] = ["if", "for", "while", "switch", "catch", "return"];
+
+/// The words no type can be named: in a function body, one before a name starts a statement.
+const NON_TYPE_WORDS: &str = "assert break case catch class const continue default do else enum \
+    extends false final finally for if in is new null rethrow return super switch this throw true \
+    try var void while with abstract as covariant deferred export extension external factory get \
+    implements import interface late library mixin operator part required set static typedef \
+    await yield";
+
+/// Whether the `ty` of a typed local of a function body names a type.
+fn names_a_type(ty: &str) -> bool {
+    let word = ty.split('<').next().unwrap_or("");
+    let word = trim_space(word.rsplit('.').next().unwrap_or("")).trim_end_matches('?');
+    word.starts_with(|c: char| c == '_' || is_letter(c))
+        && word
+            .chars()
+            .all(|c| c == '_' || is_letter(c) || is_number(c))
+        && !NON_TYPE_WORDS.split(' ').any(|w| w == word)
+}
 
 /// A builtin scalar or collection: no type of the corpus.
 fn is_collection_or_builtin(name: &str) -> bool {
@@ -336,6 +356,113 @@ fn triple_end(s: &[u8], from: usize, q: u8) -> Option<usize> {
     escaped
 }
 
+/// `code` with every string literal blanked, same offsets. By a stack: `${...}` nests strings.
+fn without_strings(src: &str) -> String {
+    let code = src.as_bytes();
+    let mut out = code.to_vec();
+    // Each open string: its quote, 1 or 3 of them, raw, and the braces open in its `${`.
+    let mut open: Vec<(u8, usize, bool, usize)> = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        let c = code[i];
+        let string = open.last().copied();
+        let mut next = i + 1;
+        if let Some((q, len, raw, 0)) = string {
+            if c == b'\\' && !raw {
+                next = i + 2;
+            } else if code[i..].starts_with(&[q; 3][..len]) {
+                next = i + len;
+                open.pop();
+            } else if c == b'\n' && len == 1 {
+                // Left open: the newline ends it, and is read again outside.
+                open.pop();
+                continue;
+            } else if !raw && code[i..].starts_with(b"${") {
+                next = i + 2;
+                if let Some(s) = open.last_mut() {
+                    s.3 = 1;
+                }
+            }
+        } else if c == b'"' || c == b'\'' {
+            let len = if code[i..].starts_with(&[c; 3]) { 3 } else { 1 };
+            let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+            let raw = i > 0 && code[i - 1] == b'r' && !(i > 1 && ident(code[i - 2]));
+            next = i + len;
+            open.push((c, len, raw, 0));
+        } else if let Some(s) = open.last_mut() {
+            match c {
+                b'{' => s.3 += 1,
+                b'}' => s.3 -= 1,
+                _ => {}
+            }
+        }
+        if string.is_some() || !open.is_empty() {
+            let end = next.min(code.len());
+            out[i..end].fill(b' ');
+        }
+        i = next;
+    }
+    // A string is blanked whole, so no character is cut.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// The outermost `{...}` that are no type bodies, in order: what they hold are statements, though
+/// a top-level function's sit at a declaration's indent. None if the brackets do not balance, so
+/// that the indent alone decides.
+fn body_spans(masked: &str) -> Vec<(usize, usize)> {
+    let code = without_strings(masked);
+    let mut spans = Vec::new();
+    // Each open brace: whether a type body, and the `(` and `[` open around it.
+    let mut stack: Vec<(bool, usize)> = Vec::new();
+    // `boundary`: just past the last `;`, or `{` or `}` outside parentheses.
+    let (mut bodies, mut from, mut boundary, mut parens) = (0, 0, 0, 0);
+    for (i, c) in code.bytes().enumerate() {
+        match c {
+            b'(' | b'[' => parens += 1,
+            b')' | b']' if parens == 0 => return Vec::new(),
+            b')' | b']' => parens -= 1,
+            b';' => boundary = i + 1,
+            b'{' => {
+                // Each search starts after the last one ended, so together they are linear.
+                let is_type =
+                    parens == 0 && bodies == 0 && TYPE_BODY.raw().match_string(&code[boundary..i]);
+                if !is_type {
+                    if bodies == 0 {
+                        from = i;
+                    }
+                    bodies += 1;
+                }
+                stack.push((is_type, parens));
+                if parens == 0 {
+                    boundary = i + 1;
+                }
+                parens = 0;
+            }
+            b'}' => {
+                let Some((is_type, outer)) = stack.pop().filter(|_| parens == 0) else {
+                    return Vec::new();
+                };
+                parens = outer;
+                if !is_type {
+                    bodies -= 1;
+                    if bodies == 0 {
+                        spans.push((from, i + 1));
+                    }
+                }
+                if parens == 0 {
+                    boundary = i + 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if stack.is_empty() && parens == 0 {
+        spans
+    } else {
+        Vec::new()
+    }
+}
+
 /// What the line-anchored patterns may re-read: a `[^)]+` or `[^>]+` they enter stays alive past
 /// the matches behind it, and each of those reads on to the closer. So the sum, over the brackets
 /// they can enter, of the bytes to the closer: a `(` where only a declaration's words stand since
@@ -399,6 +526,8 @@ struct Dart<'a> {
     stops: Vec<usize>,
     arrows: Vec<usize>,
     parens: Vec<usize>,
+    /// [`body_spans`].
+    bodies: Vec<(usize, usize)>,
     res: Result,
     seen: HashSet<String>,
     /// The extents of each type parameter; [`Dart::index_type_spans`] sorts them.
@@ -529,6 +658,11 @@ impl Dart<'_> {
         let brace = next_at(&self.stops, start)?;
         let arrowed = arrow && next_at(&self.arrows, start).is_some_and(|a| a < brace);
         (self.text.as_bytes()[brace] == b'{' && !arrowed).then_some(brace)
+    }
+
+    fn in_body(&self, offset: usize) -> bool {
+        let i = self.bodies.partition_point(|&(from, _)| from < offset);
+        i > 0 && offset < self.bodies[i - 1].1
     }
 
     /// [`matching_brace`], or nothing once the budget is spent.
@@ -848,12 +982,19 @@ impl Dart<'_> {
                 continue;
             }
             let name = self.get(&m, 2);
+            // A local is no declaration of the file; its type is still one the file uses.
+            let local = self.in_body(Self::start(&m, if name.is_empty() { 3 } else { 2 }));
+            if local && (name.is_empty() || !names_a_type(&ty)) {
+                continue;
+            }
             if !name.is_empty() {
                 if KEYWORDS.contains(&name.as_str()) {
                     continue;
                 }
                 let n = self.line_at(Self::start(&m, 2));
-                self.define(file_id, &make_id(&[stem, &name]), &name, n);
+                if !local {
+                    self.define(file_id, &make_id(&[stem, &name]), &name, n);
+                }
                 if !ty.is_empty() && !is_collection_or_builtin(&ty) {
                     let clean = ty.split('<').next().unwrap_or("");
                     let clean = trim_space(clean.rsplit('.').next().unwrap_or(""));
@@ -885,7 +1026,9 @@ impl Dart<'_> {
         let mut found: Vec<(usize, usize, String)> = Vec::new();
         for m in self.all(&METHOD) {
             let (start, end) = m[0].unwrap_or_default();
-            if TYPEDEF_LINE.match_string(&self.text[start..end]) {
+            // The second: a statement, e.g. `return f(x);`.
+            if TYPEDEF_LINE.match_string(&self.text[start..end]) || self.in_body(Self::start(&m, 1))
+            {
                 continue;
             }
             let raw = self.get(&m, 1);
@@ -1054,6 +1197,7 @@ pub(crate) fn extract_dart(rel: &str, src: &[u8]) -> Result {
         stops: offsets(&text, |c| c == '{' || c == ';'),
         arrows: text.match_indices("=>").map(|(i, _)| i).collect(),
         parens: offsets(&text, |c| c == ')'),
+        bodies: body_spans(&clean),
         text,
         masked: clean,
         res: Result {

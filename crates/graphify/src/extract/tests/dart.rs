@@ -267,3 +267,44 @@ fn dart_stub_binds_from_an_upper_case_extension() {
     assert_eq!(target, Some("event_dart_added"), "{:#?}", edges(&ext));
     assert!(!ext.nodes.iter().any(|n| n.id == "added"));
 }
+
+// #994: the body of a top-level function sits at the two spaces of a declaration.
+#[test]
+fn dart_statements_of_a_function_body_are_no_declarations() {
+    let defined = |src: &str| -> BTreeSet<String> {
+        let r = file_from_bytes("a.dart", src.as_bytes());
+        let label = |id: &str| {
+            let node = r.nodes.iter().find(|n| n.id == id);
+            node.map(|n| n.label.to_string()).unwrap_or_default()
+        };
+        r.edges
+            .iter()
+            .filter(|e| matches!(e.relation.as_str(), "defines" | "references"))
+            .map(|e| format!("{} {}", e.relation.as_str(), label(e.target.as_str())))
+            .collect()
+    };
+    let want = |s: &[&str]| -> BTreeSet<String> { s.iter().map(|s| s.to_string()).collect() };
+    let body = "int run() {\n  return compute(1);\n  await connect();\n  throw error;\n  \
+                yield n;\n  final doubled = x * 2;\n  AuthService auth = load();\n  \
+                void retry(int n) {}\n  print('{');\n  final a = \"${f(\"}\")}\";\n  \
+                final b = '''\n}\n''';\n  final c = r'\\';\n}\n";
+    assert_eq!(
+        defined(body),
+        want(&["defines run", "references AuthService"])
+    );
+    // Type bodies keep their members.
+    let types = "class C extends Cubit<({bool loading})> {\n  int seed = 0;\n}\n\
+                 extension<T> on List<T> {\n  T head() => first;\n}\n\
+                 mixin M {\n  int level = 0;\n}\n\
+                 enum E {\n  a;\n\n  final int weight = 1;\n}\n\
+                 extension type Meters(int v) {\n  void twice() {}\n}\n";
+    let got = defined(types);
+    for name in ["seed", "head", "level", "weight", "twice"] {
+        assert!(got.contains(&format!("defines {name}")), "{name}: {got:?}");
+    }
+    // Cut off mid-body: the indent alone decides.
+    assert!(defined("void main() {\n  final x = 1;\n").contains("defines x"));
+    // Nested interpolations take no stack.
+    let deep = "\"${".repeat(100_000);
+    assert!(!file_from_bytes("a.dart", deep.as_bytes()).over_budget);
+}
