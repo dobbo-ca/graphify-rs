@@ -56,17 +56,18 @@ fn test_budget_setting() {
 #[test]
 fn test_budget_scales_with_size() {
     crate::extract::kinds::register_kinds();
-    // About 98,000 steps in a row at the last byte, and no endless retry.
-    let kt = "<".repeat(12000);
+    // About 49,000 steps in a row at the last byte, and no endless retry. Small enough to stay
+    // under arborist's work cap (stack and tree visits), which the budget does not scale.
+    let kt = "<".repeat(5000);
     let r = with_budget(65536, || file_from_bytes("a.kt", kt.as_bytes()));
     assert!(
         !r.over_budget,
-        "12000 bytes of kotlin \"<\": stopped, want a parse"
+        "5000 bytes of kotlin \"<\": stopped, want a parse"
     );
     let r = with_budget(16384, || file_from_bytes("a.kt", kt.as_bytes()));
     assert!(
         r.over_budget,
-        "12000 bytes of kotlin \"<\" at a quarter of the limit: parsed, want a stop"
+        "5000 bytes of kotlin \"<\" at a quarter of the limit: parsed, want a stop"
     );
     // A file of 64 KB or more gets the plain limit.
     let big = format!("{}{STALL}", "x = 1;\n".repeat(1 << 16));
