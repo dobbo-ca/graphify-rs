@@ -556,7 +556,7 @@ struct TypeRefs {
     /// 0gc.95 (D-144): the traits a PHP type uses, for `php_trait_methods`.
     php_traits: Vec<(String, String)>,
     /// D-361: (class, base) where the source itself names the base.
-    py_bases: HashSet<Key2>,
+    named_bases: HashSet<Key2>,
     stubs: Vec<Node>,
     stub_seen: HashSet<String>,
     /// D-247: the stub a Rust file's capitalised `use`d name got, by (file, the module node's
@@ -586,7 +586,7 @@ impl TypeRefs {
             all.cs_unsure.extend(p.cs_unsure);
             all.cs_bases.extend(p.cs_bases);
             all.php_traits.extend(p.php_traits);
-            all.py_bases.extend(p.py_bases);
+            all.named_bases.extend(p.named_bases);
             for n in p.stubs {
                 if all.stub_seen.insert(n.id.to_string()) {
                     all.stubs.push(n);
@@ -2533,8 +2533,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                         .collect();
                     py.path(r, &segs, None) == PyName::Def(tgt.clone())
                 });
-            if py_sure {
-                out.py_bases.insert(k2(&t.from_id, &tgt));
+            // D-1240 (#1018): a JS/TS base binds by the file or an import only
+            // ([`JsModules::supertype`]); a PHP base or trait is named by its full class name.
+            let sure = py_sure
+                || bound && js && t.relation == "inherits"
+                || bound
+                    && langfamily::of(&t.file) == "php"
+                    && matches!(t.relation.as_str(), "inherits" | "mixes_in")
+                    && {
+                        let full = if t.qual.is_empty() { &t.name } else { &t.qual };
+                        matches!(php_class(&php_types, full, &t.file)[..], [id] if id.as_str() == tgt)
+                    };
+            if sure {
+                out.named_bases.insert(k2(&t.from_id, &tgt));
             }
             let confidence = if by_name {
                 Confidence::INFERRED
@@ -2587,7 +2598,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         cs_unsure,
         cs_bases,
         php_traits: trait_list,
-        py_bases,
+        named_bases,
         stubs,
         stub_seen: _,
         rs_use_stub,
@@ -2915,7 +2926,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         namesakes: [&global_c, &global]
             .map(|index| many(index).map(|n| (n, OnceLock::new())).collect()),
         path_files,
-        py_bases: &py_bases,
+        named_bases: &named_bases,
         anon: &anon,
         arities: &arities,
         py_fixtures: &py_fixtures,
@@ -6165,8 +6176,9 @@ struct Binder<'a, 'j> {
     namesakes: [HashMap<&'a str, OnceLock<Namesakes<'a>>>; 2],
     /// Each token of the path of a file with a definition, to those files.
     path_files: HashMap<&'a str, Vec<&'a str>>,
-    /// D-361: (class, base) of each Python base the source names.
-    py_bases: &'a HashSet<Key2>,
+    /// D-361, D-1240: (class, base) of each Python, JS/TS or PHP base, and PHP trait, that the
+    /// source names.
+    named_bases: &'a HashSet<Key2>,
     /// D-242: the Java anonymous classes.
     anon: &'a HashSet<&'a str>,
     /// D-242: see [`java_arities`].
@@ -6353,16 +6365,23 @@ impl<'a, 'j> Binder<'a, 'j> {
         s
     }
 
-    /// D-361: whether every step from the class `cls` to the owner of `tgt` is a lone base that
-    /// the source names. A method of `cls` itself takes no step: its confidence is #339's.
-    fn py_named_chain(&self, cls: &str, tgt: &str) -> bool {
+    /// D-361, D-1240: whether every step from the class `cls` to the owner of `tgt` is a lone
+    /// base that the source names, or the last one a trait it names. A method of `cls` itself
+    /// takes no step: its confidence is #339's.
+    fn named_chain(&self, cls: &str, tgt: &str) -> bool {
         let own = text(self.owner, tgt);
         let mut c = cls;
         for _ in 0..16 {
-            let [base] = ids(self.supers, c) else {
+            let bases = ids(self.supers, c);
+            // A PHP trait is no base.
+            if c != own && self.named_bases.contains(&k2(c, own)) && !bases.iter().any(|b| b == own)
+            {
+                return true;
+            }
+            let [base] = bases else {
                 return false;
             };
-            if c == own || !self.py_bases.contains(&k2(c, base)) {
+            if c == own || !self.named_bases.contains(&k2(c, base)) {
                 return false;
             }
             if base == own {
@@ -7901,7 +7920,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                             continue;
                         }
                         tgt.clone_from(&hits[0]);
-                        if php_static {
+                        // D-1240: `$this`, `self`, `static` and `parent` name the class too.
+                        if php_static
+                            || php
+                                && self_recv(&c.recv).is_some()
+                                && (text(owner, &tgt) == cls[0].as_str()
+                                    || self.named_chain(&cls[0], &tgt))
+                        {
                             conf = Confidence::EXTRACTED;
                         }
                     }
@@ -8118,7 +8143,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                         [self.nested, self.stubs],
                         &fits,
                     );
-                    if !ind && self.py_named_chain(self_class(), &tgt) {
+                    if !ind && self.named_chain(self_class(), &tgt) {
                         conf = Confidence::EXTRACTED;
                     }
                 } else {
@@ -9117,7 +9142,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 };
                 // D-423 (#339): a call that the file's own names resolve is EXTRACTED, as
                 // upstream: a bare call (in Rust, of no method), or `self.m()` of the caller's
-                // own class. A Go receiver call, a PHP `self::f()` and a macro-argument call stay guesses.
+                // own class. A Go receiver call and a macro-argument call stay guesses.
                 if relation == Relation::CALLS
                     && !macro_arg
                     && !shadowed_name
@@ -9128,8 +9153,6 @@ impl<'a, 'j> Binder<'a, 'j> {
                     } else {
                         is_self
                             && !has_ext(&r.file, ".go")
-                            // upstream defers PHP `self::f()` to the cross-file pass
-                            && !has_ext(&r.file, ".php")
                             && !text(owner, &tgt).is_empty()
                             && text(owner, &tgt) == self_class()
                     };

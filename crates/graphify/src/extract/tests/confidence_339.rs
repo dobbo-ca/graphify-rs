@@ -81,3 +81,97 @@ fn test_rust_shadowed_calls_stay_inferred_and_macro_names_bind_nothing() {
     has(&e, "t() calls helper() INFERRED");
     has(&e, "t() calls direct() EXTRACTED");
 }
+
+/// The edges of a corpus.
+fn corpus(files: &[(&str, &str)]) -> Vec<String> {
+    crate::extract::kinds::register_kinds();
+    let results: Vec<_> = files
+        .iter()
+        .map(|(f, src)| file_from_bytes(f, src.as_bytes()))
+        .collect();
+    let paths: Vec<String> = files.iter().map(|(f, _)| f.to_string()).collect();
+    let ext = resolve(&results, &paths, 1);
+    let label = |id: &str| {
+        ext.nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map_or("", |n| n.label.as_str())
+    };
+    ext.edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| {
+            format!(
+                "{} calls {} {}",
+                label(&e.source),
+                label(&e.target),
+                e.confidence.as_str()
+            )
+        })
+        .collect()
+}
+
+// D-1240 (#1018): as upstream 0.9.132.
+#[test]
+fn test_js_ts_inherited_calls_through_named_bases_are_extracted() {
+    for ext in ["ts", "js"] {
+        let e = corpus(&[
+            (&format!("base.{ext}"), "export class Base { ping() {} }\n"),
+            (
+                &format!("mid.{ext}"),
+                "import { Base } from './base';\nexport class Mid extends Base {}\n",
+            ),
+            (
+                &format!("child.{ext}"),
+                "import { Mid } from './mid';\nexport class Child extends Mid {\n  run() { super.ping(); }\n  go() { this.ping(); }\n}\n",
+            ),
+        ]);
+        has(&e, "Child.run() calls Base.ping() EXTRACTED");
+        has(&e, "Child.go() calls Base.ping() EXTRACTED");
+    }
+}
+
+// D-1240 (#1018): as upstream.
+#[test]
+fn test_php_this_self_static_and_parent_calls_are_extracted() {
+    let e = corpus(&[
+        (
+            "Model.php",
+            "<?php\nnamespace App;\nclass Model { function title() {} static function make() {} }\n",
+        ),
+        (
+            "Saves.php",
+            "<?php\nnamespace App;\ntrait Saves { function store() {} function twice() { $this->store(); } }\n",
+        ),
+        (
+            "Category.php",
+            "<?php\nnamespace App;\nclass Category extends Model {\n  use Saves;\n  function a() { return parent::title(); }\n  function b() { return $this->title(); }\n  function c() { return self::make(); }\n  function d() { return static::make(); }\n  function e() { $this->save(); }\n  function f() { $this->store(); }\n  function g() { return function () { $this->save(); }; }\n  function h(Model $m) { $m->title(); }\n  function save() {}\n}\n",
+        ),
+    ]);
+    has(&e, "Category.a() calls Model.title() EXTRACTED");
+    has(&e, "Category.b() calls Model.title() EXTRACTED");
+    has(&e, "Category.c() calls Model.make() EXTRACTED");
+    has(&e, "Category.d() calls Model.make() EXTRACTED");
+    has(&e, "Category.e() calls Category.save() EXTRACTED");
+    has(&e, "Category.f() calls Saves.store() EXTRACTED");
+    has(&e, "Saves.twice() calls Saves.store() EXTRACTED");
+    has(&e, "Category.h() calls Model.title() INFERRED");
+    has(&e, "{closure#1}() calls Category.save() EXTRACTED");
+}
+
+// D-1240: a base of a plain name that the class's namespace lacks is a guess.
+#[test]
+fn test_php_base_bound_by_name_alone_stays_inferred() {
+    let e = corpus(&[
+        (
+            "Model.php",
+            "<?php\nnamespace Other;\nclass Model { function title() {} }\n",
+        ),
+        (
+            "Category.php",
+            "<?php\nnamespace App;\nclass Category extends Model { function a() { parent::title(); } function b() { $this->title(); } }\n",
+        ),
+    ]);
+    has(&e, "Category.a() calls Model.title() INFERRED");
+    has(&e, "Category.b() calls Model.title() INFERRED");
+}

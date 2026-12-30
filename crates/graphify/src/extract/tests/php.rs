@@ -1168,7 +1168,7 @@ fn test_same_namespace_static_call_is_extracted_not_inferred() {
     assert_eq!(edge.confidence_score, 0.0);
 }
 
-// pins Go v0.12.0 (INFERRED); upstream 0.9.107 emits EXTRACTED -> P3
+// D-1240: EXTRACTED, as upstream (Go: INFERRED)
 // php test (ihc.34): needs resolve
 #[test]
 fn test_self_and_static_scope_resolve_to_enclosing_class() {
@@ -1195,7 +1195,7 @@ fn test_self_and_static_scope_resolve_to_enclosing_class() {
     ));
     assert!(!has_edge(&ext, "Widget.build()", "calls", "Decoy.helper()"));
     let edge = find_edge(&ext, "Widget.build()", "calls", "Widget.helper()").unwrap();
-    assert_eq!(edge.confidence, Confidence::INFERRED);
+    assert_eq!(edge.confidence, Confidence::EXTRACTED);
 }
 
 // php test (ihc.34): needs resolve
