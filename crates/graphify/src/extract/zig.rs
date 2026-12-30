@@ -145,6 +145,8 @@ fn zig_type<'t>(
 ) {
     b.def(type_id, name, name, line(container));
     s.fields(container, type_id, src);
+    // Another file cannot name the methods of a nested type by their ids (D-1121).
+    let nested = s.parent.get(type_id).is_some_and(|p| *p != b.file_id);
 
     // Upstream `zig.py:90-117`: the `container_field` members of an enum or tagged union
     // (`union(enum)`, `union(Tag)`: a `(` child) are cases; a bare union's or struct's are not.
@@ -200,6 +202,7 @@ fn zig_type<'t>(
             id: (&mid).into(),
             name: mname.as_str().into(),
             file: (&b.file).into(),
+            private: nested,
             ..Def::default()
         });
         s.function(m, &mname, mid, type_id.into());
@@ -349,7 +352,7 @@ fn zig_calls<'t>(b: &mut Builder, s: &Scan<'t>, src: &[u8]) {
         if body.is_none() {
             continue;
         }
-        t.bind_locals(f.node, &f.scope);
+        t.bind_locals(f.node);
         walk_kinds(body, mask, |c| {
             let Some(func) = c.child_by_field_name("function") else {
                 return true;
@@ -437,7 +440,7 @@ enum Ty {
 struct Import {
     /// The `@import` path when it names a `.zig` file.
     spec: Option<String>,
-    /// The last name after the `@import`.
+    /// The names after the `@import`, joined by `.`.
     name: Option<String>,
 }
 
@@ -560,7 +563,7 @@ impl<'a, 't> Types<'a, 't> {
     }
 
     /// One walk that carries the parents down: `Node::parent` walks from the root.
-    fn bind_locals(&mut self, func: Node<'t>, scope: &str) {
+    fn bind_locals(&mut self, func: Node<'t>) {
         self.locals.clear();
         self.local_types.clear();
         self.annotated.clear();
@@ -573,14 +576,9 @@ impl<'a, 't> Types<'a, 't> {
                     if let (Some(name), Some(block)) = (n.child_by_field_name("name"), grandparent)
                     {
                         let name = node_text(name, self.src).into_owned();
-                        let ty = n
+                        let decl = n
                             .child_by_field_name("type")
-                            .filter(|t| node_text(*t, self.src) != "anytype");
-                        let decl = match ty {
-                            Some(node) => Some(Decl::Expr { node, typed: true }),
-                            // `self: anytype` is the type that holds the method.
-                            None => (name == "self").then(|| Decl::Type(scope.into())),
-                        };
+                            .map(|node| Decl::Expr { node, typed: true });
                         self.bind(name, block, decl);
                     }
                 }
@@ -713,7 +711,11 @@ impl<'a, 't> Types<'a, 't> {
                     }
                     Ty::Std => Some(Ty::Std),
                     Ty::Module(m) => Some(Ty::Module(Import {
-                        name: Some(member),
+                        // The whole path: the resolver binds a top-level type only.
+                        name: Some(match m.name {
+                            Some(outer) => format!("{outer}.{member}"),
+                            None => member,
+                        }),
                         ..m
                     })),
                     Ty::Value(_) => None, // the type of the field is in another file
@@ -734,11 +736,16 @@ impl<'a, 't> Types<'a, 't> {
             for _ in 0..ZIG_BLOCK_HOPS {
                 let Some(l) = i.map(|i| &v[i]) else { break };
                 if pos < l.end {
-                    return match l.decl {
+                    let t = match l.decl {
                         Some(Decl::Expr { node, typed }) => self.decl(node, typed, scope, depth),
                         Some(Decl::Type(ref id)) => Some(Ty::Local(id.clone())),
                         None => None,
                     };
+                    // `self`/`this` of no known type (`anytype`, `@ptrCast`, `create(Self)`)
+                    // is the type that holds the method.
+                    return t.or_else(|| {
+                        matches!(name.as_str(), "self" | "this").then(|| Ty::Local(scope.into()))
+                    });
                 }
                 i = l.up;
             }

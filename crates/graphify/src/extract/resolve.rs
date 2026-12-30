@@ -7364,8 +7364,13 @@ impl<'a, 'j> Binder<'a, 'j> {
                     } else {
                         make_id(&[&file, ty, &c.callee])
                     };
+                    // A nested type (`x.A.Writer`, or one that holds the plain id of `x.Writer`)
+                    // is not told apart from its namesakes by id: no edge.
                     let found = ids2(self.local, &file, &c.callee);
-                    if let Some(&tgt) = found.iter().find(|id| id.as_str() == want) {
+                    if !ty.contains('.')
+                        && !self.private.contains(want.as_str())
+                        && let Some(&tgt) = found.iter().find(|id| id.as_str() == want)
+                    {
                         add(
                             &mut edges,
                             Edge {

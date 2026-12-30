@@ -577,3 +577,66 @@ fn test_zig_hostile_nesting_ends_1004() {
         crate::extract::file_from_bytes("a.zig", src.as_bytes());
     }
 }
+
+/// Re-check of #1031: `self`/`this` from an untyped value is the holding type.
+#[test]
+fn test_zig_untyped_self_keeps_its_edge_1004() {
+    kinds::register_kinds();
+    for body in [
+        "const self = try a.create(Self); self.reset();",
+        "const self = @fieldParentPtr(Self, \"n\", p); self.reset();",
+        "const self = @as(*Self, @ptrCast(@alignCast(p))); self.reset();",
+        "const this = p.get(); this.reset();",
+    ] {
+        let src = format!(
+            "const std = @import(\"std\");\nconst Server = struct {{ const Self = @This();\n\
+             pub fn create(a: std.mem.Allocator, p: anytype) void {{ {body} }}\n\
+             pub fn reset(self: *Self) void {{ _ = self; }} }};\n"
+        );
+        assert_eq!(
+            zig_edges(&[("a.zig", &src)], "calls"),
+            ["a.zig:Server.create() a.zig:Server.reset()"],
+            "{body}"
+        );
+    }
+    let span = "const B = struct { fn len(s: B) void { _ = s; }\n\
+        fn span(this: anytype) void { this.len(); } };\n";
+    assert_eq!(
+        zig_edges(&[("a.zig", span)], "calls"),
+        ["a.zig:B.span() a.zig:B.len()"]
+    );
+}
+
+/// Re-check of #1031: a nested type of another file never binds to a namesake.
+#[test]
+fn test_zig_imported_nested_type_path_has_no_edge_1004() {
+    kinds::register_kinds();
+    let write = "struct { pub fn write(self: *@This()) void { _ = self; } };";
+    let both = format!(
+        "pub const Writer = {write}\npub const Response = struct {{ pub const Writer = {write} }};\n"
+    );
+    let two = format!(
+        "pub const A = struct {{ pub const Writer = {write} }};\npub const B = struct {{ pub const Writer = {write} }};\n"
+    );
+    for (decls, user) in [
+        (
+            &both,
+            "const h = @import(\"h.zig\");\nfn f(w: *h.Response.Writer) void { w.write(); }\n",
+        ),
+        (
+            &both,
+            "const R = @import(\"h.zig\").Response;\nfn f(w: *R.Writer) void { w.write(); }\n",
+        ),
+        (
+            &two,
+            "const h = @import(\"h.zig\");\nfn f(w: *h.B.Writer) void { w.write(); }\n",
+        ),
+        (
+            &two,
+            "const h = @import(\"h.zig\");\nfn f(w: *h.Writer) void { w.write(); }\n",
+        ),
+    ] {
+        let got = zig_edges(&[("h.zig", decls), ("u.zig", user)], "calls");
+        assert!(got.is_empty(), "{user}: {got:?}");
+    }
+}
