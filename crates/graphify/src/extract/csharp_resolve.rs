@@ -1729,12 +1729,19 @@ impl CsIndex<'_> {
         let mut types = keep(own, |id| self.ns.contains_key(id));
         // #1008: the namespace the name is written with, or the one around the caller, picks the
         // type, as upstream 0.9.138.
-        if global.is_none() && !prefix.is_empty() && !types.is_empty() {
-            let t = self.path(&format!("{prefix}.{name}"), enc, file).0;
+        if !prefix.is_empty() && !types.is_empty() {
+            let t = match global {
+                // In full: the nearest declaration of exactly that namespace.
+                Some(_) => self
+                    .type_in(prefix, name, file)
+                    .unwrap_or_default()
+                    .to_string(),
+                None => self.path(&format!("{prefix}.{name}"), enc, file).0,
+            };
             if self.ns.contains_key(&t) {
                 return (t, Confidence::EXTRACTED);
             }
-        } else {
+        } else if prefix.is_empty() {
             let mut ns = text(&self.ns, enc);
             loop {
                 let at = keep(&types, |id| text(&self.ns, id) == ns);

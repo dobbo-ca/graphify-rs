@@ -247,3 +247,17 @@ fn test_cs_lookups_do_not_scan_every_candidate_per_call() {
     let srcs: Vec<(&str, &str)> = srcs.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
     cs_call_edges(&srcs);
 }
+
+#[test]
+fn test_cs_global_qualified_new_with_two_copies() {
+    let app = "namespace Alpha { public class Service {} public class U { void M() { new global::Alpha.Service(); } } }\n";
+    let x = run(&[("a/App.cs", app), ("b/App.cs", app)]);
+    let file = |id| x.nodes.iter().find(|n| n.id == id).map(|n| n.source_file);
+    let mut calls: Vec<_> = (x.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| (file(e.source), file(e.target)))
+        .collect();
+    calls.sort();
+    assert_eq!(calls.len(), 2, "{:?}", x.edges);
+    assert!(calls.iter().all(|(s, t)| s == t), "{calls:?}");
+}
