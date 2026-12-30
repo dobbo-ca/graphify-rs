@@ -75,6 +75,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          # Only the four archives: the bench gate also uploads a Docker build record, which fails to unpack.
+          pattern: '{darwin,linux}-*'
       - run: ls -l artifacts
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
@@ -101,6 +103,8 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+          # Only the four archives: the bench gate also uploads a Docker build record, which fails to unpack.
+          pattern: '{darwin,linux}-*'
       - name: Extract SHA256 checksums
         id: checksums
         run: |
