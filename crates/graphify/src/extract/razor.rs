@@ -285,7 +285,7 @@ pub(crate) fn bind_csharp(
         };
         let hits: HashSet<&str> = scopes
             .iter()
-            .filter_map(|ns| cs.type_in(ns, name))
+            .filter_map(|ns| cs.type_in(ns, name, f))
             .collect();
         let mut hits = hits.into_iter();
         match (hits.next(), hits.next()) {
