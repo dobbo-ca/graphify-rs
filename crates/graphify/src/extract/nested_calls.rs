@@ -125,7 +125,7 @@ impl Nested {
 
 impl Builder {
     /// Binds the pending calls of the file to the nested methods it declares.
-    pub(crate) fn flush_nested_calls(&mut self) {
+    pub(crate) fn flush_nested_calls(&mut self) -> HashSet<(String, String, Loc)> {
         let pending = std::mem::take(&mut self.nested.pending);
         let mut seen: HashSet<(String, String)> = HashSet::default();
         let mut bound: HashSet<(String, String, Loc)> = HashSet::default();
@@ -152,15 +152,16 @@ impl Builder {
             });
         }
         if !bound.is_empty() {
-            let text = &self.res.call_text;
-            let key = |c: &super::extract::Call| {
-                (
+            let text = std::mem::take(&mut self.res.call_text);
+            self.drop_calls(|_, c| {
+                bound.contains(&(
                     text[c.caller_id as usize].clone(),
                     text[c.callee as usize].clone(),
                     c.loc,
-                )
-            };
-            self.res.calls.retain(|c| !bound.contains(&key(c)));
+                ))
+            });
+            self.res.call_text = text;
         }
+        bound
     }
 }
