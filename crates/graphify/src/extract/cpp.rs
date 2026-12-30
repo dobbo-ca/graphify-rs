@@ -499,6 +499,10 @@ impl Cpp {
             }
             for name in names.into_iter().filter(|x| !x.is_empty()) {
                 facts.push(format!("N\t{name}\t{target}"));
+                // D-1143: a member or local alias of the name leaves `name::T` unsure.
+                if scoped {
+                    facts.push(format!("QB\t?::{name}\t"));
+                }
             }
             true
         });
@@ -601,6 +605,16 @@ impl Cpp {
                 path.push_str("::");
             }
             self.b.res.cpp_types.push(format!("QN\t{id}\t{path}{name}"));
+            // D-1143: what `name::T` can be looked up in.
+            if let Some(t) = target.filter(|t| {
+                matches!(
+                    t.kind(),
+                    "type_identifier" | "qualified_identifier" | "template_type"
+                )
+            }) {
+                let t = cpp_fold_spaces(&node_text(t, src));
+                self.b.res.cpp_types.push(format!("QB\t{path}{name}\t{t}"));
+            }
         }
     }
 
@@ -1183,6 +1197,10 @@ impl Cpp {
                     cpp_template_name(Some(base), src).unwrap_or_else(|| bname.clone())
                 };
                 self.b.res.cpp_types.push(format!("B\t{name}\t{written}"));
+                // D-1143: the base of this class, by its full path.
+                if !self.t_params.contains(&bname) {
+                    self.b.res.cpp_types.push(format!("QB\t{qpath}\t{written}"));
+                }
                 if !self.t_params.contains(&bname) {
                     // The arguments: the base can be a specialization.
                     let args = if written.ends_with('>') { &written } else { "" };

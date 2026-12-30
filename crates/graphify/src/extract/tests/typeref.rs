@@ -203,3 +203,52 @@ fn qualified_lookups_stay_linear() {
     refs(&[("big.cc", &src)]);
     assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_specialization_that_can_own_the_arguments_ends_the_search() {
+    let h = (
+        "a.hpp",
+        "template <class T> struct Traits { struct State { T t; }; };\n\
+         template <> struct Traits<int> { int other; };\n\
+         template <class T> struct Traits<T*> { struct State { int x; }; };\n",
+    );
+    let r = refs(&[
+        h,
+        (
+            "use.cc",
+            "void f(Traits<int>::State* s) {}\nvoid g(Traits<char*>::State* s) {}\n\
+             void h(Traits<char>::State* s) {}\n",
+        ),
+    ]);
+    assert!(has(&r, "use.cc:f()", ":State"), "{r:?}");
+    assert!(!has(&r, "use.cc:g()", "a.hpp:State"), "{r:?}");
+    assert!(has(&r, "use.cc:h()", "a.hpp:State"), "{r:?}");
+}
+
+#[test]
+fn a_base_or_alias_needs_the_one_qualified_owner() {
+    let lib = (
+        "lib.h",
+        "struct Base { struct Iter { int i; }; };\n\
+         namespace a { struct Derived : Base { int d; }; using D = Base; }\n\
+         namespace b { struct Derived { int d; }; }\n\
+         struct Two { struct Iter { int j; }; };\nstruct Both : Base, Two { int k; };\n\
+         struct Out : Base, ext::Thing { int k; };\n",
+    );
+    let r = refs(&[
+        lib,
+        (
+            "use.cc",
+            "void ok(a::Derived::Iter* p) {}\nvoid alias(a::D::Iter* p) {}\n\
+             void other(b::Derived::Iter* p) {}\nvoid foreign(c::D::Iter* p) {}\n\
+             void either(Derived::Iter* p) {}\nvoid two(Both::Iter* p) {}\n\
+             void out(Out::Iter* p) {}\n",
+        ),
+    ]);
+    for f in ["ok", "alias"] {
+        assert!(has(&r, &format!("use.cc:{f}()"), "lib.h:Iter"), "{f} {r:?}");
+    }
+    for f in ["other", "foreign", "either", "two", "out"] {
+        assert!(has(&r, &format!("use.cc:{f}()"), ":Iter"), "{f} {r:?}");
+    }
+}

@@ -47,6 +47,8 @@ type OneOf<'a> = HashMap<(String, &'a str), Option<&'a str>>;
 pub(crate) struct QualIndex<'a> {
     types: OneOf<'a>,
     usings: OneOf<'a>,
+    /// The end of a full path -> the one class or alias it names, `None` for two.
+    owners: HashMap<String, Option<&'a str>>,
 }
 
 fn one<'a>(m: &mut OneOf<'a>, key: (String, &'a str), v: &'a str) {
@@ -61,28 +63,30 @@ fn suffixes<'s>(segs: &'s [&str]) -> impl Iterator<Item = String> + 's {
     (2..=segs.len().min(17)).map(|n| segs[segs.len() - n..].join("::"))
 }
 
-/// `q` without its template arguments.
-fn without_args(q: &str) -> String {
-    let mut depth = 0usize;
-    q.chars()
-        .filter(|&c| {
-            match c {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.saturating_sub(1);
-                    return false;
-                }
-                _ => {}
+/// The scopes of `q`: a `::` inside template arguments splits nothing.
+fn scopes(q: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0usize, 0);
+    for (i, c) in q.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && i >= from && q[i..].starts_with("::") => {
+                out.push(&q[from..i]);
+                from = i + 2;
             }
-            depth == 0
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    out.push(&q[from..]);
+    out
 }
 
 #[derive(Default)]
 pub(crate) struct CppTypes<'a> {
     /// D-1141: the qualified names of a type node.
     qualified: HashMap<&'a str, Vec<&'a str>>,
+    /// D-1143: the bases of a class and the targets of a type alias, by full path.
+    derives: HashMap<&'a str, Vec<&'a str>>,
     /// (class, field) to a type; "" once two types were declared. A smart pointer is `~T`.
     fields: HashMap<(&'a str, &'a str), Cow<'a, str>>,
     /// (function id, name) to its parameter or local; `None` when there are two or more.
@@ -550,6 +554,9 @@ impl<'a> CppTypes<'a> {
                 }
                 ["K", name, tag] => {
                     x.c_typedefs.entry(name).or_default().push((file, tag));
+                }
+                ["QB", path, target] => {
+                    x.derives.entry(path).or_default().push(target);
                 }
                 ["QN", id, path] => {
                     x.qualified.entry(id).or_default().push(path);
@@ -1049,6 +1056,22 @@ impl<'a> CppTypes<'a> {
                 }
             }
         }
+        let paths = self.qualified.values().flatten();
+        for &path in paths.chain(self.derives.keys()) {
+            let segs: Vec<&str> = path
+                .split("::")
+                .filter(|s| !s.starts_with("@anon"))
+                .collect();
+            for n in 1..=segs.len().min(16) {
+                let old = x
+                    .owners
+                    .entry(segs[segs.len() - n..].join("::"))
+                    .or_insert(Some(path));
+                if *old != Some(path) {
+                    *old = None;
+                }
+            }
+        }
         // `using impl::Sock;` in `api`: `api::Sock` is `impl::Sock`.
         for (scope, name, kind) in self.usings.values().flatten() {
             if *kind != "f" || scope.is_empty() || scope.starts_with("f:") {
@@ -1064,9 +1087,10 @@ impl<'a> CppTypes<'a> {
     }
 
     /// D-1141: the node that `qual::name`, written in `file`, names: the file's own one first,
-    /// `None` for more than one. When no qualified name ends with it, in turn: the primary
-    /// template of a specialization, what a `using` declaration names, the target of a type
-    /// alias and the bases of a class (`Derived::Iter` is `Base::Iter`).
+    /// `None` for more than one. When no qualified name ends with it, it is looked for behind a
+    /// specialization ([`Self::spec`]), a `using` declaration, and the type alias or the bases
+    /// of the one class `qual` names (`Derived::Iter` is `Base::Iter`); all of those must agree
+    /// on one node.
     pub(crate) fn qualified_target(
         &self,
         x: &QualIndex<'a>,
@@ -1077,21 +1101,33 @@ impl<'a> CppTypes<'a> {
         // ponytail: a bounded search; a chain longer than this keeps its stub.
         const STEPS: usize = 16;
         let mut tries = vec![qual.to_string()];
-        let mut at = 0;
+        let (mut at, mut found) = (0, None);
         while at < tries.len() {
             let q = tries[at].clone();
             at += 1;
-            let wanted = format!("{q}::{name}");
-            let key = (wanted, file);
-            if let Some(&hit) = x.types.get(&key) {
-                return hit;
+            let mut key = (format!("{q}::{name}"), file);
+            let mut hit = x.types.get(&key);
+            if hit.is_none() {
+                key.1 = "";
+                hit = x.types.get(&key);
             }
-            let key = (key.0, "");
-            if let Some(&hit) = x.types.get(&key) {
-                return hit;
+            if let Some(&hit) = hit {
+                // Two nodes of the name, or a second one through another path.
+                let hit = hit?;
+                if found.is_some_and(|f| f != hit) {
+                    return None;
+                }
+                found = Some(hit);
+                continue;
             }
             let mut next: Vec<String> = Vec::new();
-            next.push(without_args(&q));
+            // A specialization or a partial one that can own the arguments ends the search.
+            let segs = scopes(&q);
+            let spec: Vec<Cow<'_, str>> = segs.iter().map(|s| self.spec(s)).collect();
+            if spec.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            next.push(spec.join("::"));
             if let Some(&Some(to)) = x.usings.get(&key)
                 && let Some((to, last)) = to.rsplit_once("::")
                 && last == name
@@ -1101,23 +1137,27 @@ impl<'a> CppTypes<'a> {
             if let Some(&Some(to)) = x.usings.get(&(q.clone(), "")) {
                 next.push(to.to_string());
             }
-            let last = q.rsplit("::").next().unwrap_or(&q);
-            if let Some(to) = self.alias.get(last).filter(|to| !to.starts_with('~')) {
-                next.push(to.to_string());
+            if let Some(&owner) = x.owners.get(&q) {
+                for &to in self.derives.get(owner?).into_iter().flatten() {
+                    // A base outside the corpus, or two of its name, can declare `name`.
+                    let bare = to.split('<').next().unwrap_or(to);
+                    if to.len() > CPP_QUALIFIER_MAX || !matches!(x.owners.get(bare), Some(Some(_)))
+                    {
+                        return None;
+                    }
+                    next.push(to.to_string());
+                }
             }
-            let bases = self.bases.get(last).into_iter().flatten().take(STEPS);
-            next.extend(bases.map(ToString::to_string));
             for n in next {
-                if !n.is_empty()
-                    && n.len() <= CPP_QUALIFIER_MAX
-                    && tries.len() < STEPS
-                    && !tries.contains(&n)
-                {
+                if n.len() <= CPP_QUALIFIER_MAX && !tries.contains(&n) {
+                    if tries.len() == STEPS {
+                        return None;
+                    }
                     tries.push(n);
                 }
             }
         }
-        None
+        found
     }
 
     /// Whether `id` is a class forward declaration that folds into its definition.
