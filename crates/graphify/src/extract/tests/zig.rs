@@ -205,3 +205,255 @@ fn test_zig_import_of_a_corpus_file_ends_on_the_file_932() {
     );
     assert!(!nodes.contains(&[String::new(), "a".to_string()]));
 }
+
+/// The `relation` edges of `files`, as `file:label file:label`.
+fn zig_edges(files: &[(&str, &str)], relation: &str) -> Vec<String> {
+    let (_, edges) = super::super::tests::util::resolve_src(files);
+    let mut got: Vec<String> = (edges.iter())
+        .filter(|e| e[1] == relation)
+        .map(|e| format!("{} {}", e[0], e[2]))
+        .collect();
+    got.sort();
+    got.dedup();
+    got
+}
+
+/// #1003: two nested types of one name stay two nodes with their own methods.
+#[test]
+fn test_zig_nested_types_of_one_name_1003() {
+    kinds::register_kinds();
+    let run = |src: &str| {
+        let r = crate::extract::file_from_bytes("a.zig", src.as_bytes());
+        let mut got: Vec<String> = (r.edges.iter())
+            .filter(|e| matches!(e.relation.as_str(), "calls" | "method" | "case_of"))
+            .map(|e| format!("{} {} {}", e.source, e.relation.as_str(), e.target))
+            .collect();
+        got.sort();
+        got
+    };
+    let ty = "struct { const Inner = struct { pub fn init() Inner { return .{}; } };\n\
+              pub fn go() void { _ = Inner.init(); } };\n";
+    assert_eq!(
+        run(&format!("const A = {ty}const B = {ty}")),
+        [
+            "a_zig_a method a_zig_a_go",
+            "a_zig_a_go calls a_zig_inner_init",
+            "a_zig_b method a_zig_b_go",
+            "a_zig_b_go calls a_zig_b_inner_init",
+            "a_zig_b_inner method a_zig_b_inner_init",
+            "a_zig_inner method a_zig_inner_init",
+        ]
+    );
+    // A top-level type keeps the plain id, though declared last; enums, unions and error sets.
+    let src = "const A = struct { const Inner = enum { x }; const U = union(enum) { u };\n\
+               const E = error{Bad}; };\n\
+               const B = struct { const U = union(enum) { u }; const E = error{Bad}; };\n\
+               const Inner = enum { y };\n";
+    assert_eq!(
+        run(src),
+        [
+            "a_zig_a_inner case_of a_zig_a_inner_x",
+            "a_zig_b_e case_of a_zig_b_e_bad",
+            "a_zig_b_u case_of a_zig_b_u_u",
+            "a_zig_e case_of a_zig_e_bad",
+            "a_zig_inner case_of a_zig_inner_y",
+            "a_zig_u case_of a_zig_u_u",
+        ]
+    );
+}
+
+/// #1004, upstream `test_zig_member_call_binds_to_its_receivers_type` and its table. Where
+/// upstream guesses the only declarer of a method, there is no edge (D-1121).
+#[test]
+fn test_zig_member_call_by_receiver_type_1004() {
+    kinds::register_kinds();
+    let types = "\nconst std = @import(\"std\");\nconst other = @import(\"other.zig\");\nconst Arena = std.heap.ArenaAllocator;\n\nconst Parser = struct {\n    pub fn init() Parser { return .{}; }\n    pub fn deinit(self: *Parser) void { _ = self; }\n    pub fn next(self: *Parser) void { _ = self; }\n};\n\nconst Lexer = struct {\n    const Self = @This();\n    pub fn init() !Self { return .{}; }\n    pub fn deinit(self: *Self) void { _ = self; }\n    pub fn reset(self: *Self) void { self.deinit(); }\n};\n";
+    let cases: &[(&str, &[&str])] = &[
+        ("fn caller() void { _ = Lexer.init(); }", &["Lexer.init()"]),
+        (
+            "fn caller() void { var l = try Lexer.init(); defer l.deinit(); }",
+            &["Lexer.deinit()", "Lexer.init()"],
+        ),
+        (
+            "fn caller() void { var l: Lexer = .init(); l.deinit(); }",
+            &["Lexer.deinit()", "Lexer.init()"],
+        ),
+        (
+            "fn caller() void { var l: Lexer = try .init(); }",
+            &["Lexer.init()"],
+        ),
+        (
+            "fn caller() void { var l = Lexer{}; l.deinit(); }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "fn caller(l: ?*Lexer) void { l.?.deinit(); }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "const L = Lexer;\nfn caller() void { _ = L.init(); }",
+            &["Lexer.init()"],
+        ),
+        (
+            "fn make() Lexer { return .{}; }\nfn caller() void { var l = make(); l.deinit(); }",
+            &["Lexer.deinit()", "make()"],
+        ),
+        (
+            "fn get() ?Lexer { return null; }\nfn caller() void { var l = get() orelse return; l.deinit(); }",
+            &["get()", "Lexer.deinit()"],
+        ),
+        (
+            "const Pair = struct { p: Parser, l: ?*Lexer };\nfn caller(x: *Pair) void { x.l.?.deinit(); }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "const Mode = enum { on, off, fn deinit(m: Mode) void { _ = m; } };\nfn caller() void { Mode.on.deinit(); }",
+            &["Mode.deinit()"],
+        ),
+        (
+            "fn caller() void { { var a = Parser{}; a.deinit(); } { var a = Lexer{}; a.deinit(); } }",
+            &["Lexer.deinit()", "Parser.deinit()"],
+        ),
+        (
+            "fn caller(x: anytype) void { { var a = Lexer{}; a.deinit(); } if (x) |a| { a.deinit(); } }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "fn caller(x: anytype) void { if (x) |a| { _ = a; } else { var a = Lexer{}; a.deinit(); } }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "fn caller(f: *const fn (l: Parser) void, l: *Lexer) void { l.deinit(); }",
+            &["Lexer.deinit()"],
+        ),
+        (
+            "fn caller() void { var a = std.heap.ArenaAllocator.init(x); a.deinit(); }",
+            &[],
+        ),
+        (
+            "fn caller() void { var a = Arena.init(x); a.deinit(); }",
+            &[],
+        ),
+        (
+            "fn caller(it: *std.mem.TokenIterator) void { it.next(); }",
+            &[],
+        ),
+        ("fn caller() void { _ = other.Thing.init(); }", &[]),
+        ("fn caller() void { other.sub.Thing.next(); }", &[]),
+        (
+            "const up = @import(\"../std.zig\");\nfn caller() void { var it = up.mem.split(x); it.next(); }",
+            &[],
+        ),
+        (
+            "const Own = struct { it: std.mem.TokenIterator };\nfn caller(o: *Own) void { o.it.next(); }",
+            &[],
+        ),
+        (
+            "const Own = struct { gpa: std.mem.Allocator };\nfn caller(o: *Own) void { var it = std.io.lines(o.gpa); it.next(); }",
+            &[],
+        ),
+        ("fn caller() void { const S = struct {}; S.next(); }", &[]),
+        ("fn caller(x: anytype) void { x.next(); x.deinit(); }", &[]),
+        (
+            "fn helper() void {}\nfn caller(x: anytype) void { x.helper(); }",
+            &[],
+        ),
+        ("fn caller(h: *other.Handle) void { h.parser.next(); }", &[]),
+        (
+            "fn caller(a: std.mem.Allocator) void { const p = a.create(Parser); p.next(); }",
+            &[],
+        ),
+        (
+            "fn caller(x: anytype) void { if (x) |v| { v.next(); } else { const v = std.a; } }",
+            &[],
+        ),
+        ("fn caller() void { const x = .{}; x.next(); }", &[]),
+        (
+            "fn caller(f: *const fn (Lexer) void) void { _ = Lexer.init(); }",
+            &["Lexer.init()"],
+        ),
+    ];
+    for (body, want) in cases {
+        let src = format!("{types}{body}\n");
+        let got: Vec<String> = zig_edges(&[("z.zig", &src)], "calls")
+            .iter()
+            .filter_map(|e| e.strip_prefix("z.zig:caller() z.zig:"))
+            .map(str::to_string)
+            .collect();
+        let mut want = want.to_vec();
+        want.sort();
+        assert_eq!(got, want, "{body}");
+    }
+    // Self-referential aliases and a long chain end.
+    for body in [
+        "const a = a.b;\nfn caller() void { a.c.deinit(); }".to_string(),
+        "const a = b;\nconst b = a;\nfn caller() void { a.deinit(); }".to_string(),
+        format!(
+            "fn caller(l: *Lexer) void {{ l{}.deinit(); }}",
+            ".x".repeat(200)
+        ),
+    ] {
+        let src = format!("{types}{body}\n");
+        let got = zig_edges(&[("z.zig", &src)], "calls");
+        assert!(
+            got.iter().all(|e| !e.starts_with("z.zig:caller()")),
+            "{got:?}"
+        );
+    }
+}
+
+/// Upstream `test_zig_file_that_is_a_struct_resolves_self_calls`.
+#[test]
+fn test_zig_file_struct_self_calls_1004() {
+    kinds::register_kinds();
+    let src = "const Self = @This();\nlexer: Lexer,\n\
+        const Lexer = struct { pub fn flush(self: *Lexer) void { _ = self; } };\n\
+        pub fn flush(self: *Self) void { _ = self; }\n\
+        pub fn a(self: *Self) void { self.flush(); }\n\
+        pub fn b(self: *Self) void { self.lexer.flush(); }\n";
+    assert_eq!(
+        zig_edges(&[("Queue.zig", src)], "calls"),
+        [
+            "Queue.zig:a() Queue.zig:flush()",
+            "Queue.zig:b() Queue.zig:Lexer.flush()",
+        ]
+    );
+}
+
+/// #1004: the type decides, not a file of the receiver's name; a file is a struct too.
+#[test]
+fn test_zig_receiver_named_like_a_file_1004() {
+    kinds::register_kinds();
+    let lexer = "const Self = @This();\npub fn next(self: *Self) void { self.peek(); }\n\
+                 pub fn peek(self: *Self) void { _ = self; }\n";
+    let own = zig_edges(&[("lexer.zig", lexer)], "calls");
+    assert_eq!(own, ["lexer.zig:next() lexer.zig:peek()"]);
+    let other = "const Other = @import(\"other.zig\").Other;\n\
+        pub fn a(lexer: *Other) void { lexer.next(); }\n\
+        pub fn b(x: anytype) void { x.lexer.next(); }\n";
+    let got = zig_edges(&[("lexer.zig", lexer), ("b.zig", other)], "calls");
+    assert_eq!(got, ["lexer.zig:next() lexer.zig:peek()"]);
+    // An imported type still binds across files, by its name.
+    let user = "const Lexer = @import(\"lexer.zig\").Lexer;\n\
+                pub fn a(l: *Lexer) void { l.go(); }\n";
+    let decl = "pub const Lexer = struct { pub fn go(self: *Lexer) void { _ = self; } };\n";
+    let got = zig_edges(&[("x.zig", decl), ("u.zig", user)], "calls");
+    assert_eq!(got, ["u.zig:a() x.zig:Lexer.go()"]);
+}
+
+/// Upstream `test_zig_same_named_nested_types_stay_apart`.
+#[test]
+fn test_zig_calls_through_the_owner_of_a_nested_type_1003() {
+    kinds::register_kinds();
+    let inner = "const Inner = struct { pub fn init() Inner { return .{}; } };\n";
+    let src = format!(
+        "const A = struct {{ {inner} }};\nconst B = struct {{ {inner} }};\n{inner}\
+         fn both() void {{ _ = A.Inner.init(); _ = B.Inner.init(); }}\n"
+    );
+    let r = crate::extract::file_from_bytes("z.zig", src.as_bytes());
+    let got: Vec<&str> = (r.edges.iter())
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| &*e.target)
+        .collect();
+    assert_eq!(got, ["z_zig_a_inner_init", "z_zig_b_inner_init"]);
+}
