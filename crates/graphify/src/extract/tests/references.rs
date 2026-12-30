@@ -922,18 +922,18 @@ geo::Point Shape::far(Other o) { return geo::Point(); }
     check_edges(
         &edges,
         &[
-            // Point and Base have two definitions in the corpus: no unique type to bind.
+            // Base has two definitions: no unique type. `geo::Point` names one (D-1141).
             ["shape.cpp:Shape", "inherits", ":Base"],
             ["shape.cpp:Shape", "inherits", ":Missing"],
             ["shape.cpp:Shape", "references", "types.hpp:Dep"],
             ["shape.cpp:Shape", "references", ":vector"],
-            ["shape.cpp:Shape", "references", ":Point"],
+            ["shape.cpp:Shape", "references", "types.hpp:Point"],
             ["shape.cpp:Shape", "references", ":Unknown"],
-            ["shape.cpp:Shape.center()", "references", ":Point"],
+            ["shape.cpp:Shape.center()", "references", "types.hpp:Point"],
             ["shape.cpp:Shape.center()", "references", ":string"],
-            ["shape.cpp:ident()", "references", ":Point"],
+            ["shape.cpp:ident()", "references", "types.hpp:Point"],
             ["shape.cpp:Shape.far()", "references", ":Other"],
-            ["shape.cpp:Shape.far()", "references", ":Point"],
+            ["shape.cpp:Shape.far()", "references", "types.hpp:Point"],
         ],
         &[],
     );

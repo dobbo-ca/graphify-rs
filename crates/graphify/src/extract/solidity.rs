@@ -16,8 +16,8 @@ use gostd::unicode::{is_letter, is_number};
 
 use super::builder::{Builder, line, node_text, parse_root, walk};
 use super::extract::{Def, Result};
-use super::resolve::alnum;
 use crate::fasthash::{HashMap, HashSet};
+use crate::idutil::label_name;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node as GraphNode, Relation, rel as rel_of};
 
@@ -1640,7 +1640,7 @@ pub(crate) fn bind(
     // The type an `inherits` or `using` names, in the file or its direct imports; else, as
     // upstream `_rewire_unique_stub_nodes` does first, the one type-like node of that name or,
     // for a name no contract inherits, the one function (`using {f} for T`).
-    let stubs: HashSet<String> = types.iter().map(|t| alnum(t.3)).collect();
+    let stubs: HashSet<String> = types.iter().map(|t| label_name(t.3)).collect();
     let bases: HashSet<&str> = (edges.iter().flatten())
         .filter(|e| e.relation == rel_of("inherits"))
         .map(|e| e.target.as_str())
@@ -1650,10 +1650,14 @@ pub(crate) fn bind(
     for n in nodes.iter().flatten() {
         let l = n.label.as_str();
         let function = l.ends_with(')');
-        if n.file_type != "code" || n.source_file.is_empty() || l.contains('.') {
+        if n.file_type != "code"
+            || n.source_file.is_empty()
+            || l.contains('.')
+            || crate::langfamily::is_yaml(&n.source_file)
+        {
             continue;
         }
-        let name = alnum(l);
+        let name = label_name(l);
         if stubs.contains(&name) {
             let at = (n.id.as_str(), n.source_file.as_str());
             named.entry((name, function)).or_default().push(at);
@@ -1665,10 +1669,11 @@ pub(crate) fn bind(
         let target = match c.visible_types(file, name, false)[..] {
             [target] => target,
             _ => {
-                let one = |function| match named.get(&(alnum(name), function)).map(Vec::as_slice) {
-                    Some(&[at]) => Some(at),
-                    _ => None,
-                };
+                let one =
+                    |function| match named.get(&(label_name(name), function)).map(Vec::as_slice) {
+                        Some(&[at]) => Some(at),
+                        _ => None,
+                    };
                 let found = one(false).or_else(|| one(true).filter(|_| !bases.contains(stub)));
                 match found {
                     Some((target, to)) if !crate::langfamily::cross(file, to) => target,

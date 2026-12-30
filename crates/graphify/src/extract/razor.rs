@@ -12,7 +12,7 @@ use gostd::strings::trim_space;
 use super::builder::{go_text, py_lines};
 use super::csharp_resolve::CsIndex;
 use super::extract::Result;
-use super::resolve::alnum;
+use crate::idutil::label_name;
 use crate::idutil::make_id;
 use crate::langfamily;
 use crate::model::{Confidence, Edge, Loc, Node, Relation, file_of, line};
@@ -413,18 +413,19 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
         return;
     }
     // Only the names of the stubs are looked up.
-    let names: HashSet<String> = named.iter().map(|&id| alnum(stubs[id])).collect();
+    let names: HashSet<String> = named.iter().map(|&id| label_name(stubs[id])).collect();
     let mut real: HashMap<String, Vec<&Node>> = HashMap::default();
     for n in nodes.iter().flatten() {
         let l = n.label.as_str();
         if n.file_type == "code"
             && !n.is_package()
             && !n.source_file.is_empty()
+            && !langfamily::is_yaml(&n.source_file)
             && !l.ends_with(')')
             && !l.starts_with('.')
             && !l.contains('.')
         {
-            let k = alnum(l);
+            let k = label_name(l);
             if names.contains(&k) {
                 real.entry(k).or_default().push(n);
             }
@@ -432,13 +433,15 @@ pub(crate) fn rewire_injects(nodes: &mut [Vec<Node>], edges: &mut [Vec<Edge>]) {
     }
     let remap: HashMap<String, (String, String)> = named
         .iter()
-        .filter_map(|&id| match real.get(&alnum(stubs[id])).map(Vec::as_slice) {
-            Some([one]) if one.id != id => Some((
-                id.to_string(),
-                (one.id.to_string(), one.source_file.to_string()),
-            )),
-            _ => None,
-        })
+        .filter_map(
+            |&id| match real.get(&label_name(stubs[id])).map(Vec::as_slice) {
+                Some([one]) if one.id != id => Some((
+                    id.to_string(),
+                    (one.id.to_string(), one.source_file.to_string()),
+                )),
+                _ => None,
+            },
+        )
         .collect();
     drop(real);
     if remap.is_empty() {

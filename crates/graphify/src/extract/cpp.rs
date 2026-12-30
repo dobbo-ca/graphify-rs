@@ -16,6 +16,7 @@ use super::cpp_blank::{
     Excluded, blank_decl_macros, blank_define_comments, blank_qml_macros, cond_views, find,
     has_cuda_specifier,
 };
+use super::cpp_resolve::CPP_QUALIFIER_MAX;
 use super::extract::{Def, Result};
 use super::lua::first_named;
 use crate::idutil::make_id;
@@ -55,6 +56,8 @@ struct Cpp {
     scope: String,
     /// The full path of that type (`ns::Outer::Inner`).
     tpath: String,
+    /// D-1141: `tpath` with the scopes that out-of-line class definitions write.
+    qpath: String,
 }
 
 /// A namespace or file scope variable waiting for the end of the file, like a `LateField`.
@@ -77,6 +80,7 @@ struct LateNested {
     outer_id: String,
     outer_key: String,
     outer_path: String,
+    outer_qpath: String,
     start: u32,
     end: u32,
     t_params: HashSet<String>,
@@ -205,11 +209,13 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             late_nested: VecDeque::new(),
             scope: String::new(),
             tpath: String::new(),
+            qpath: String::new(),
         };
 
         c.cpp_items(root, src);
         c.cpp_string_tests(src);
         c.cpp_alias_facts(root, src);
+        c.cpp_namespace_aliases(root, src);
         c.cpp_usings(root, src);
         c.cpp_flush_nested(root, src);
         c.cpp_reserve_stubs();
@@ -493,6 +499,10 @@ impl Cpp {
             }
             for name in names.into_iter().filter(|x| !x.is_empty()) {
                 facts.push(format!("N\t{name}\t{target}"));
+                // D-1143: a member or local alias of the name leaves `name::T` unsure.
+                if scoped {
+                    facts.push(format!("QB\t?::{name}\t"));
+                }
             }
             true
         });
@@ -589,6 +599,21 @@ impl Cpp {
             let id = self.b.id(&[&name]);
             if !self.b.seen.contains(&id) {
                 self.b.def(&id, &name, &name, line(n));
+            }
+            let mut path = self.nsp.join("::");
+            if !path.is_empty() {
+                path.push_str("::");
+            }
+            self.b.res.cpp_types.push(format!("QN\t{id}\t{path}{name}"));
+            // D-1143: what `name::T` can be looked up in.
+            if let Some(t) = target.filter(|t| {
+                matches!(
+                    t.kind(),
+                    "type_identifier" | "qualified_identifier" | "template_type"
+                )
+            }) {
+                let t = cpp_fold_spaces(&node_text(t, src));
+                self.b.res.cpp_types.push(format!("QB\t{path}{name}\t{t}"));
             }
         }
     }
@@ -814,37 +839,137 @@ impl Cpp {
     }
 
     /// Go `cppTypeRefs`: records a references edge from id to the type t names and to its
-    /// template arguments. `ns::T` gives T, `struct S` and a primitive type give nothing, and a
-    /// template parameter in scope names no type.
+    /// template arguments. `struct S` and a primitive type give nothing, and a template
+    /// parameter in scope names no type.
     fn cpp_type_refs(&mut self, id: &str, t: Option<Node<'_>>, src: &[u8], loc: Loc) {
-        self.cpp_type_refs_in(id, t, src, loc, false);
+        self.cpp_type_refs_in(id, t, src, loc, "");
     }
 
-    /// `cpp_type_refs`, `std` when the name is written `std::`-qualified: the reference then
-    /// carries the qualifier `std`, which the resolver gives a stub of its own (0gc.79).
-    fn cpp_type_refs_in(&mut self, id: &str, t: Option<Node<'_>>, src: &[u8], loc: Loc, std: bool) {
+    /// `cpp_type_refs` for a name written with the qualifier `q` (D-1141): `a::b` for
+    /// `a::b::T`, and `std` for every `std::` name, which gets a stub of its own (0gc.79).
+    fn cpp_type_refs_in(&mut self, id: &str, t: Option<Node<'_>>, src: &[u8], loc: Loc, q: &str) {
         let Some(t) = t else { return };
         match t.kind() {
             "type_identifier" => {
                 let name = node_text(t, src);
                 if !self.t_params.contains(&*name) && !self.dialect_qualifier(&name) {
-                    if std {
-                        self.b.ref_q(id, &name, "references", "std", loc);
-                    } else {
+                    if q.is_empty() {
                         self.b.ref_(id, &name, "references", false, loc);
+                    } else {
+                        self.b.ref_q(id, &name, "references", q, loc);
                     }
                 }
             }
             "qualified_identifier" => {
                 let text = node_text(t, src);
-                let std = std || text.trim_start_matches("::").starts_with("std::");
-                self.cpp_type_refs_in(id, t.child_by_field_name("name"), src, loc, std);
+                let std = q == "std" || text.trim_start_matches("::").starts_with("std::");
+                // A scope that is no plain name (`T::x`, `decltype(v)::x`) leaves the tail bare.
+                let (mut name, mut scopes, mut plain) = (t, Vec::new(), true);
+                while name.kind() == "qualified_identifier" {
+                    if let Some(s) = name.child_by_field_name("scope") {
+                        match self.cpp_scope_name(s, src) {
+                            Some(s) => scopes.push(s),
+                            None => plain = false,
+                        }
+                    }
+                    let Some(next) = name.child_by_field_name("name") else {
+                        return;
+                    };
+                    name = next;
+                }
+                let q = if std {
+                    "std".to_string()
+                } else if plain {
+                    scopes.join("::")
+                } else {
+                    String::new()
+                };
+                self.cpp_type_refs_in(id, Some(name), src, loc, &q);
             }
             "template_type" => {
-                self.cpp_type_refs_in(id, t.child_by_field_name("name"), src, loc, std);
+                self.cpp_type_refs_in(id, t.child_by_field_name("name"), src, loc, q);
                 self.cpp_template_args(id, t, src, loc);
             }
             _ => {}
+        }
+    }
+
+    /// D-1141: a scope of a qualified type name. A specialization keeps its arguments
+    /// (`Traits<int>`), one that names a template parameter does not; `None` for a template
+    /// parameter and for no plain name.
+    fn cpp_scope_name(&self, s: Node<'_>, src: &[u8]) -> Option<String> {
+        let param = |w: &str| self.t_params.contains(w);
+        match s.kind() {
+            "namespace_identifier" | "type_identifier" => {
+                let s = node_text(s, src);
+                (!param(&s)).then(|| s.into_owned())
+            }
+            "template_type" => match cpp_template_name(Some(s), src) {
+                Some(full) if !cpp_words(&full).any(param) => Some(full),
+                _ => s
+                    .child_by_field_name("name")
+                    .map(|n| node_text(n, src).into_owned()),
+            },
+            _ => None,
+        }
+    }
+
+    /// D-1141, upstream `_cpp_namespace_aliases`: `N::T` with `namespace N = a::b;` anywhere in
+    /// the file is `a::b::T`. An alias with two targets stays as written.
+    fn cpp_namespace_aliases(&mut self, root: Node<'_>, src: &[u8]) {
+        let mut found: HashMap<String, Option<String>> = HashMap::default();
+        walk(Some(root), |n| {
+            if n.kind() != "namespace_alias_definition" {
+                return true;
+            }
+            let Some(name) = n.child_by_field_name("name") else {
+                return false;
+            };
+            let target = (0..n.named_child_count())
+                .filter_map(|i| n.named_child(i))
+                .find(|c| {
+                    c.start_byte() > name.start_byte()
+                        && matches!(
+                            c.kind(),
+                            "namespace_identifier" | "nested_namespace_specifier"
+                        )
+                });
+            if let Some(t) = target {
+                let t = gostd::strings::fields(&node_text(t, src)).concat();
+                let t = t.trim_start_matches(':').to_string();
+                let old = found
+                    .entry(node_text(name, src).into_owned())
+                    .or_insert_with(|| Some(t.clone()));
+                if old.as_ref() != Some(&t) {
+                    *old = None;
+                }
+            }
+            false
+        });
+        if found.is_empty() {
+            return;
+        }
+        for r in &mut self.b.res.type_refs {
+            if r.relation != "references" || r.qual.is_empty() {
+                continue;
+            }
+            let mut q = r.qual.to_string();
+            // Chained aliases; the bound stops a cycle.
+            for _ in 0..8 {
+                let (head, rest) = q.split_at(q.find("::").unwrap_or(q.len()));
+                let Some(Some(target)) = found.get(head) else {
+                    break;
+                };
+                // Every reference holds a copy: a long target stays as written.
+                if target.len() + rest.len() > CPP_QUALIFIER_MAX {
+                    break;
+                }
+                q = format!("{target}{rest}");
+            }
+            if q == "std" || q.starts_with("std::") {
+                q = "std".to_string();
+            }
+            r.qual = q.as_str().into();
         }
     }
 
@@ -980,6 +1105,36 @@ impl Cpp {
             self.spec_types.insert(full.clone());
             name = full;
         }
+        let mut path = match outer {
+            None => self.nsp.join("::"),
+            Some(_) => self.tpath.clone(),
+        };
+        if !path.is_empty() {
+            path.push_str("::");
+        }
+        path.push_str(&name);
+        // D-1141: `class Widget::Impl {..}` is `Widget::Impl`, not `Impl`.
+        let mut qpath = match outer {
+            None => self.nsp.join("::"),
+            Some(_) => self.qpath.clone(),
+        };
+        let mut written = n.child_by_field_name("name");
+        while let Some(x) = written.filter(|x| x.kind() == "qualified_identifier") {
+            if let Some(s) = x
+                .child_by_field_name("scope")
+                .and_then(|s| self.cpp_scope_name(s, src))
+            {
+                if !qpath.is_empty() {
+                    qpath.push_str("::");
+                }
+                qpath.push_str(&s);
+            }
+            written = x.child_by_field_name("name");
+        }
+        if !qpath.is_empty() {
+            qpath.push_str("::");
+        }
+        qpath.push_str(&name);
         let type_id = match outer {
             None => {
                 let id = self.b.id(&[&name]);
@@ -1018,6 +1173,9 @@ impl Cpp {
             }
         };
 
+        // D-1141: the qualified name a written `A::T` is compared with.
+        self.b.res.cpp_types.push(format!("QN\t{type_id}\t{qpath}"));
+
         for i in 0..n.named_child_count() {
             let Some(c) = n.named_child(i) else { continue };
             if c.kind() != "base_class_clause" {
@@ -1039,6 +1197,10 @@ impl Cpp {
                     cpp_template_name(Some(base), src).unwrap_or_else(|| bname.clone())
                 };
                 self.b.res.cpp_types.push(format!("B\t{name}\t{written}"));
+                // D-1143: the base of this class, by its full path.
+                if !self.t_params.contains(&bname) {
+                    self.b.res.cpp_types.push(format!("QB\t{qpath}\t{written}"));
+                }
                 if !self.t_params.contains(&bname) {
                     // The arguments: the base can be a specialization.
                     let args = if written.ends_with('>') { &written } else { "" };
@@ -1063,17 +1225,10 @@ impl Cpp {
                 .cpp_types
                 .push(format!("C\t{name}\t{}:{}", self.b.file, cpp_span(n).0));
             let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
-            let mut path = match outer {
-                None => self.nsp.join("::"),
-                Some(_) => self.tpath.clone(),
-            };
-            if !path.is_empty() {
-                path.push_str("::");
-            }
-            path.push_str(&name);
             // D-260: each definition of a class, by its full path.
             self.b.res.cpp_types.push(format!("K\t{path}"));
             let saved_path = std::mem::replace(&mut self.tpath, path);
+            let saved_qpath = std::mem::replace(&mut self.qpath, qpath);
             let saved = std::mem::replace(&mut self.scope, key);
             if n.kind() == "enum_specifier" {
                 self.cpp_enumerators(body, &type_id, src);
@@ -1081,6 +1236,7 @@ impl Cpp {
             self.cpp_members(body, &type_id, &name, src);
             self.scope = saved;
             self.tpath = saved_path;
+            self.qpath = saved_qpath;
         }
         Some(type_id)
     }
@@ -1473,6 +1629,7 @@ impl Cpp {
             outer_id: outer_id.to_string(),
             outer_key: self.scope.clone(),
             outer_path: self.tpath.clone(),
+            outer_qpath: self.qpath.clone(),
             start: spec.start_byte(),
             end: spec.end_byte(),
             t_params: self.t_params.clone(),
@@ -1700,6 +1857,7 @@ impl Cpp {
             };
             let t = std::mem::replace(&mut self.t_params, ln.t_params);
             self.tpath = ln.outer_path;
+            self.qpath = ln.outer_qpath;
             let inner = self.cpp_type_in(spec, src, Some(&ln.outer_key));
             self.t_params = t;
             if let Some(inner_id) = inner {

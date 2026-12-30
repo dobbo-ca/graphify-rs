@@ -5,6 +5,7 @@
 //!
 //! No node is a `Def`. Ids are `make_id`, which folds case as the Lisp reader does.
 
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
@@ -611,14 +612,6 @@ pub(crate) fn extract_commonlisp(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
-/// Upstream's label key: the ASCII letters, digits and underscores.
-fn label_key(label: &str) -> String {
-    label
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect()
-}
-
 /// An imported package or a superclass that one Common Lisp definition of its name has is that
 /// definition: a type (package, class, struct), else, unless its file inherits from it, a
 /// function. Each file binds by its own spelling, as two files share the stub of `Foo` and `foo`.
@@ -653,7 +646,7 @@ pub(crate) fn bind(
             (true, false) => &mut functions,
             _ => continue,
         };
-        into.entry(label_key(label)).or_default().insert(&n.id);
+        into.entry(label_name(label)).or_default().insert(&n.id);
     }
     let supers: HashSet<(&str, &str)> = lisp()
         .flat_map(|r| r.edges.iter().map(|e| (r.file.as_str(), e)))
@@ -667,7 +660,7 @@ pub(crate) fn bind(
     let remap: HashMap<(&str, &str), String> = (stubs.iter())
         .filter(|((_, id), _)| !defined.contains(id))
         .filter_map(|(at, label)| {
-            let key = label_key(label);
+            let key = label_name(label);
             if key.is_empty() {
                 return None;
             }

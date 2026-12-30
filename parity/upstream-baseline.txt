@@ -1,5 +1,5 @@
-== curl: upstream 16052 nodes 33842 edges, rs 17021 nodes 35000 edges
-nodes only in upstream: 17, only in rs: 986
+== curl: upstream 16052 nodes 33842 edges, rs 17022 nodes 35000 edges
+nodes only in upstream: 17, only in rs: 987
 labels differ: 595
 edges per relation (only in upstream / only in rs):
   calls: 100 / 290
@@ -9,7 +9,7 @@ edges per relation (only in upstream / only in rs):
   imports_from: 3 / 11
   indirect_call: 3 / 0
   method: 1 / 0
-  references: 107 / 176
+  references: 109 / 178
   uses: 0 / 62
 == ggo-testdata: upstream 132 nodes 138 edges, rs 154 nodes 166 edges
 nodes only in upstream: 1, only in rs: 23

@@ -3,6 +3,7 @@
 //! [`bind_stubs`] is upstream `_rewire_unique_stub_nodes` for the names a file does not define;
 //! D-1010, D-1011.
 
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -802,29 +803,24 @@ pub(crate) fn bind_stubs(
     if stubs.is_empty() {
         return;
     }
-    // Upstream `_node_label_key`.
-    let key = |label: &str| -> String {
-        label
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect()
-    };
     let mut defined: HashSet<&str> = HashSet::new();
     let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
     for n in nodes.iter().flatten().filter(|n| !n.source_file.is_empty()) {
         defined.insert(n.id.as_str());
         // A dot is a file node's label.
         if is_ocaml(&n.source_file) && !n.label.contains('.') {
-            by_name.entry(key(&n.label)).or_default().push(&n.id);
+            by_name.entry(label_name(&n.label)).or_default().push(&n.id);
         }
     }
     let remap: HashMap<(&str, &str), String> = stubs
         .into_iter()
         .filter(|(_, n)| !defined.contains(n.id.as_str()))
-        .filter_map(|(from, n)| match by_name.get(&key(&n.label))?.as_slice() {
-            [to] => Some(((from, n.id.as_str()), to.to_string())),
-            _ => None,
-        })
+        .filter_map(
+            |(from, n)| match by_name.get(&label_name(&n.label))?.as_slice() {
+                [to] => Some(((from, n.id.as_str()), to.to_string())),
+                _ => None,
+            },
+        )
         .collect();
     if remap.is_empty() {
         return;

@@ -36,8 +36,57 @@ struct Local<'a> {
 /// The `(scope, name as written, kind)` of a `using`.
 type Using<'a> = (Cow<'a, str>, &'a str, &'a str);
 
+/// The longest qualifier a reference copies or follows.
+pub(crate) const CPP_QUALIFIER_MAX: usize = 256;
+
+/// (the end of a qualified name, a file, or "" for any) -> the one value, `None` for two.
+type OneOf<'a> = HashMap<(String, &'a str), Option<&'a str>>;
+
+/// [`CppTypes::qual_index`].
+#[derive(Default)]
+pub(crate) struct QualIndex<'a> {
+    types: OneOf<'a>,
+    usings: OneOf<'a>,
+    /// The end of a full path -> the one class or alias it names, `None` for two.
+    owners: HashMap<String, Option<&'a str>>,
+}
+
+fn one<'a>(m: &mut OneOf<'a>, key: (String, &'a str), v: &'a str) {
+    let old = m.entry(key).or_insert(Some(v));
+    if *old != Some(v) {
+        *old = None;
+    }
+}
+
+/// The ends of the path `segs` that have a qualifier, the 16 shortest.
+fn suffixes<'s>(segs: &'s [&str]) -> impl Iterator<Item = String> + 's {
+    (2..=segs.len().min(17)).map(|n| segs[segs.len() - n..].join("::"))
+}
+
+/// The scopes of `q`: a `::` inside template arguments splits nothing.
+fn scopes(q: &str) -> Vec<&str> {
+    let (mut out, mut depth, mut from) = (Vec::new(), 0usize, 0);
+    for (i, c) in q.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            ':' if depth == 0 && i >= from && q[i..].starts_with("::") => {
+                out.push(&q[from..i]);
+                from = i + 2;
+            }
+            _ => {}
+        }
+    }
+    out.push(&q[from..]);
+    out
+}
+
 #[derive(Default)]
 pub(crate) struct CppTypes<'a> {
+    /// D-1141: the qualified names of a type node.
+    qualified: HashMap<&'a str, Vec<&'a str>>,
+    /// D-1143: the bases of a class and the targets of a type alias, by full path.
+    derives: HashMap<&'a str, Vec<&'a str>>,
     /// (class, field) to a type; "" once two types were declared. A smart pointer is `~T`.
     fields: HashMap<(&'a str, &'a str), Cow<'a, str>>,
     /// (function id, name) to its parameter or local; `None` when there are two or more.
@@ -506,6 +555,12 @@ impl<'a> CppTypes<'a> {
                 ["K", name, tag] => {
                     x.c_typedefs.entry(name).or_default().push((file, tag));
                 }
+                ["QB", path, target] => {
+                    x.derives.entry(path).or_default().push(target);
+                }
+                ["QN", id, path] => {
+                    x.qualified.entry(id).or_default().push(path);
+                }
                 ["J", tag] => {
                     x.broken_bodies.insert((file, tag));
                 }
@@ -966,6 +1021,143 @@ impl<'a> CppTypes<'a> {
                 }
             }
         }
+    }
+
+    /// D-1141: the index [`Self::qualified_target`] looks in, of the type nodes `types`
+    /// (id, file). A written `A::T` names a node whose qualified name ends with `A::T`, with or
+    /// without its inline namespaces; an anonymous namespace is transparent in its own file only.
+    pub(crate) fn qual_index(
+        &self,
+        types: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> QualIndex<'a> {
+        let mut x = QualIndex::default();
+        for (id, file) in types {
+            for &path in self.qualified.get(id).into_iter().flatten() {
+                let full = anon(path, file);
+                let mut forms = vec![full.to_string()];
+                if !self.inline.is_empty() && path.len() <= CPP_QUALIFIER_MAX {
+                    forms.push(self.class_path(path, file));
+                }
+                for form in forms {
+                    let segs: Vec<&str> = form.split("::").collect();
+                    let own: Vec<&str> = segs
+                        .iter()
+                        .copied()
+                        .filter(|s| !s.starts_with("@anon"))
+                        .collect();
+                    for suffix in suffixes(&own) {
+                        one(&mut x.types, (suffix, file), id);
+                    }
+                    if own.len() == segs.len() {
+                        for suffix in suffixes(&segs) {
+                            one(&mut x.types, (suffix, ""), id);
+                        }
+                    }
+                }
+            }
+        }
+        let paths = self.qualified.values().flatten();
+        for &path in paths.chain(self.derives.keys()) {
+            let segs: Vec<&str> = path
+                .split("::")
+                .filter(|s| !s.starts_with("@anon"))
+                .collect();
+            for n in 1..=segs.len().min(16) {
+                let old = x
+                    .owners
+                    .entry(segs[segs.len() - n..].join("::"))
+                    .or_insert(Some(path));
+                if *old != Some(path) {
+                    *old = None;
+                }
+            }
+        }
+        // `using impl::Sock;` in `api`: `api::Sock` is `impl::Sock`.
+        for (scope, name, kind) in self.usings.values().flatten() {
+            if *kind != "f" || scope.is_empty() || scope.starts_with("f:") {
+                continue;
+            }
+            let last = name.rsplit("::").next().unwrap_or(name);
+            let path = format!("{scope}::{last}");
+            for suffix in suffixes(&path.split("::").collect::<Vec<_>>()) {
+                one(&mut x.usings, (suffix, ""), name.trim_start_matches(':'));
+            }
+        }
+        x
+    }
+
+    /// D-1141: the node that `qual::name`, written in `file`, names: the file's own one first,
+    /// `None` for more than one. When no qualified name ends with it, it is looked for behind a
+    /// specialization ([`Self::spec`]), a `using` declaration, and the type alias or the bases
+    /// of the one class `qual` names (`Derived::Iter` is `Base::Iter`); all of those must agree
+    /// on one node.
+    pub(crate) fn qualified_target(
+        &self,
+        x: &QualIndex<'a>,
+        qual: &str,
+        name: &str,
+        file: &'a str,
+    ) -> Option<&'a str> {
+        // ponytail: a bounded search; a chain longer than this keeps its stub.
+        const STEPS: usize = 16;
+        let mut tries = vec![qual.to_string()];
+        let (mut at, mut found) = (0, None);
+        while at < tries.len() {
+            let q = tries[at].clone();
+            at += 1;
+            let mut key = (format!("{q}::{name}"), file);
+            let mut hit = x.types.get(&key);
+            if hit.is_none() {
+                key.1 = "";
+                hit = x.types.get(&key);
+            }
+            if let Some(&hit) = hit {
+                // Two nodes of the name, or a second one through another path.
+                let hit = hit?;
+                if found.is_some_and(|f| f != hit) {
+                    return None;
+                }
+                found = Some(hit);
+                continue;
+            }
+            let mut next: Vec<String> = Vec::new();
+            // A specialization or a partial one that can own the arguments ends the search.
+            let segs = scopes(&q);
+            let spec: Vec<Cow<'_, str>> = segs.iter().map(|s| self.spec(s)).collect();
+            if spec.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            next.push(spec.join("::"));
+            if let Some(&Some(to)) = x.usings.get(&key)
+                && let Some((to, last)) = to.rsplit_once("::")
+                && last == name
+            {
+                next.push(to.to_string());
+            }
+            if let Some(&Some(to)) = x.usings.get(&(q.clone(), "")) {
+                next.push(to.to_string());
+            }
+            if let Some(&owner) = x.owners.get(&q) {
+                for &to in self.derives.get(owner?).into_iter().flatten() {
+                    // A base outside the corpus, or two of its name, can declare `name`.
+                    let bare = to.split('<').next().unwrap_or(to);
+                    if to.len() > CPP_QUALIFIER_MAX || !matches!(x.owners.get(bare), Some(Some(_)))
+                    {
+                        return None;
+                    }
+                    next.push(to.to_string());
+                }
+            }
+            for n in next {
+                if n.len() <= CPP_QUALIFIER_MAX && !tries.contains(&n) {
+                    if tries.len() == STEPS {
+                        return None;
+                    }
+                    tries.push(n);
+                }
+            }
+        }
+        found
     }
 
     /// Whether `id` is a class forward declaration that folds into its definition.

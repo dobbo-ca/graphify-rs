@@ -4,7 +4,7 @@ use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
 use gostd::xtext::cases::fold;
-use gostd::xtext::norm::nfkc;
+use gostd::xtext::norm::{compose_nfc, nfkc};
 
 /// Go `nonWord` (`idutil.go:17`).
 static NON_WORD: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"[^\p{L}\p{N}_]+"));
@@ -73,6 +73,15 @@ pub(super) fn clean_unicode(s: &str) -> String {
     let s = NON_WORD.replace_all_string(&s, "_");
     let s = UNDERSCORES.replace_all_string(&s, "_");
     s.trim_matches('_').to_string()
+}
+
+/// Upstream `label_name` (`ids.py`): the name in a node label. It drops the ASCII characters
+/// outside `[A-Za-z0-9_]` and keeps every other character. D-1140: the NFC is [`compose_nfc`].
+pub fn label_name(label: &str) -> String {
+    compose_nfc(label)
+        .chars()
+        .filter(|&c| !c.is_ascii() || c.is_ascii_alphanumeric() || c == '_')
+        .collect()
 }
 
 /// Upstream `decl_salt` (`ids.py`): the id of a declaration whose plain id another spelling

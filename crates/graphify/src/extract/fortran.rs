@@ -3,6 +3,7 @@
 //! capital-F suffixes after `cpp`. [`bind`] is upstream's `_rewire_unique_stub_nodes` for the
 //! names a Fortran file does not define.
 
+use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -535,12 +536,7 @@ pub(super) fn bind(
         .filter(|e| e.relation.as_str() == "inherits")
         .map(|e| (e.source_file.as_str(), e.target.as_str()))
         .collect();
-    let key = |label: &str| -> String {
-        let label = trim_space(label).chars();
-        label
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect()
-    };
+    let key = |label: &str| label_name(trim_space(label));
     // Upstream `_CASE_INSENSITIVE_EXTS`.
     let folds = |file: &str| {
         matches!(
@@ -571,7 +567,11 @@ pub(super) fn bind(
         defined.insert(n.id.as_str());
         let (label, file) = (trim_space(&n.label), n.source_file.as_str());
         let k = key(label);
-        if k.is_empty() || n.file_type != "code" || label.starts_with('.') {
+        if k.is_empty()
+            || n.file_type != "code"
+            || label.starts_with('.')
+            || crate::langfamily::is_yaml(file)
+        {
             continue;
         }
         if label.ends_with(')') {
