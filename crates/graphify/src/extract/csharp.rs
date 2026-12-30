@@ -55,6 +55,8 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             nth: HashMap::default(),
             ifs,
             unsure: root.has_error(),
+            type_ns: HashMap::default(),
+            ns_twins: HashSet::default(),
         };
         let ifaces = cs_interface_names(root, src);
         ex.cs_collect(root, &ifaces);
@@ -161,6 +163,10 @@ struct Ex<'a> {
     ifs: Vec<std::ops::Range<usize>>,
     /// #674: whether the namespaces, types and `using` aliases read may not be those built.
     unsure: bool,
+    /// #1008: top-level type id -> the first namespace that declares it.
+    type_ns: HashMap<String, String>,
+    /// #1008: the salted ids, whose members are keyed by the id, not by the type's name.
+    ns_twins: HashSet<String>,
 }
 
 impl Ex<'_> {
@@ -450,6 +456,22 @@ impl Ex<'_> {
         }
     }
 
+    /// #1008: the id of the top-level type `name` of the namespace `ns`: the plain one for the
+    /// first namespace of the file that declares the name, a salted one (D-040) for each other.
+    fn cs_type_id(&mut self, name: &str, ns: &str) -> String {
+        let plain = self.b.id(&[name]);
+        let first = self
+            .type_ns
+            .entry(plain.clone())
+            .or_insert_with(|| ns.to_string());
+        if first == ns {
+            return plain;
+        }
+        let id = self.b.claim(plain, &format!("{name}\u{2}{ns}"));
+        self.ns_twins.insert(id.clone());
+        id
+    }
+
     /// D-124: a delegate is a body-less type node. D-200: it holds the constructor node `Name.Name()`
     /// upstream gives every type of `class_types` (`extract.py:1761`).
     fn cs_delegate(&mut self, n: Node<'_>, ns: &str) {
@@ -457,7 +479,7 @@ impl Ex<'_> {
         if name.is_empty() {
             return;
         }
-        let id = self.b.id(&[&name]);
+        let id = self.cs_type_id(&name, ns);
         self.b.def(&id, &name, &name, line(n));
         self.cs_delegate_ctor(&id, &name, n);
         self.b.res.cs_nested.push(format!("D {id}"));
@@ -485,7 +507,7 @@ impl Ex<'_> {
         if name.is_empty() {
             return;
         }
-        let type_id = self.b.id(&[&name]);
+        let type_id = self.cs_type_id(&name, ns);
         self.b.def(&type_id, &name, &name, line(n));
         let tps = cs_type_params(n, &HashSet::default(), src);
         let key = cs_arity_key(&name, tps.len());
@@ -509,7 +531,7 @@ impl Ex<'_> {
         let own = self.fields.get(&key).unwrap_or(&empty);
         let mut keys: Vec<String> = own
             .iter()
-            .filter(|(k, v)| !k.ends_with("{}") && !nested.contains(*v))
+            .filter(|(k, v)| !k.ends_with("{}") && !nested.contains(*v) && !v.starts_with('*'))
             .map(|(k, _)| k.clone())
             .collect();
         keys.extend(nested.iter().map(|k| format!("^{k}")));
@@ -864,7 +886,21 @@ impl Ex<'_> {
                     .get_or_init(|| cs_scope_of(fn_node, fields, tps, src))
                     .declared(n)
             };
-            let code = cs_recv(recv, c.start_byte(), &mut type_at, &mut declared, src);
+            let mut code = cs_recv(recv, c.start_byte(), &mut type_at, &mut declared, src);
+            if code.is_empty() {
+                // #998: a receiver with no type, for the guarded extension rung: a chain, a
+                // literal, a local typed by nothing.
+                code = match recv.kind() {
+                    "invocation_expression" => "*",
+                    "string_literal"
+                    | "verbatim_string_literal"
+                    | "raw_string_literal"
+                    | "interpolated_string_expression" => "*string",
+                    "identifier" if !first_is_upper(&node_text(recv, src)) => "*",
+                    _ => "",
+                }
+                .to_string();
+            }
             if !code.is_empty() {
                 // D-102: the argument count, for the extension arity check.
                 let argc = cs_argc(c);
@@ -931,10 +967,15 @@ impl Ex<'_> {
     /// D-127: the id of the member `mname` of `tname` with the parameter list `sig`: the first
     /// signature declared keeps the plain id, each later one (an overload) takes a salted id of
     /// its own, and a signature declared twice (behind `#if`) is one node.
-    fn cs_overload_id(&mut self, tname: &str, mname: &str, sig: String) -> String {
+    fn cs_overload_id(&mut self, type_id: &str, tname: &str, mname: &str, sig: String) -> String {
+        let twin = self.ns_twins.contains(type_id);
         let sigs = self
             .nth
-            .entry(format!("{}\0{mname}", self.cur_key))
+            .entry(format!(
+                "{}\0{mname}\0{}",
+                self.cur_key,
+                if twin { type_id } else { "" }
+            ))
             .or_default();
         let n = match sigs.iter().position(|s| *s == sig) {
             Some(i) => i + 1,
@@ -943,6 +984,13 @@ impl Ex<'_> {
                 sigs.len()
             }
         };
+        if twin {
+            if n == 1 {
+                return self.b.child_id(type_id, mname);
+            }
+            let plain = make_id(&[type_id, mname]);
+            return self.b.claim(plain, &format!("{type_id}\0{mname}\0{n}"));
+        }
         if n == 1 {
             return self.b.id(&[tname, mname]);
         }
@@ -1097,7 +1145,7 @@ impl Ex<'_> {
             self.b.res.cs_nested.push(format!("O {type_id}"));
         }
         let mut values: Vec<_> = (values.into_iter())
-            .filter(|(k, _)| !k.ends_with("[]") && !k.ends_with("{}"))
+            .filter(|(k, t)| !k.ends_with("[]") && !k.ends_with("{}") && !t.starts_with('*'))
             .map(|(k, t)| format!("H {type_id} {k} {t}"))
             .collect();
         values.sort();
@@ -1199,7 +1247,7 @@ impl Ex<'_> {
         // #930: `int IFoo.M()` is another member than `int M()`.
         let explicit = cs_explicit(m).map(|e| node_text(e, self.src));
         let key = format!("{}{mname}", explicit.as_deref().unwrap_or(""));
-        let mid = self.cs_overload_id(tname, &key, sig);
+        let mid = self.cs_overload_id(type_id, tname, &key, sig);
         self.cs_explicit_of(&mid, m);
         // D-203: upstream labels a property or indexer by its bare name (`B`, `this[]`).
         let full = if relation != Relation::METHOD {
@@ -1348,8 +1396,11 @@ fn cs_field(table: &mut HashMap<String, String>, m: Node<'_>, tps: &HashSet<Stri
         }
         _ => return,
     }
-    let typ = cs_recv_type(t, src);
-    if typ.is_empty() {
+    let typ = match cs_recv_type(t, src) {
+        typ if typ.is_empty() => cs_local_type(t, src),
+        typ => typ,
+    };
+    if !typ.starts_with('*') && !first_is_upper(&typ) {
         return;
     }
     let elem = cs_elem_type(t, tps, src);
@@ -1551,6 +1602,9 @@ fn cs_named(name: &str, at: u32, type_at: &mut dyn FnMut(&str, u32) -> String) -
         return String::new();
     }
     let u = type_at(name, at);
+    if u.starts_with('*') {
+        return u;
+    }
     if u.starts_with('%') {
         return format!("?{u}");
     }
@@ -1690,6 +1744,8 @@ fn cs_scope_of<'f>(
             // A lambda or a block hides the field only inside itself (#870).
             if let Some(f) = fields.get(k)
                 && f != v
+                // D-1150: a keyword-typed field hides no typed local or parameter.
+                && !f.starts_with('*')
                 && (scope.start_byte(), scope.end_byte()) == (body.start_byte(), body.end_byte())
                 && !matches!(
                     scope.kind(),
@@ -1821,7 +1877,8 @@ fn cs_scope_of<'f>(
                     let typ = cs_recv_type(n.child_by_field_name("type"), src);
                     let name = node_text(name, src);
                     // Its scope is a branch, not all of `scope`.
-                    if fields.get(name.as_ref()).is_some_and(|f| *f != typ) {
+                    let other = |f: &String| *f != typ && !f.starts_with('*');
+                    if fields.get(name.as_ref()).is_some_and(other) {
                         s.poison.insert(name.to_string());
                     }
                     bind(&mut s, &name, &typ, scope, "");
@@ -2140,6 +2197,14 @@ fn cs_deferred_call(inv: Node<'_>, src: &[u8]) -> String {
 /// `@^Outer.Inner|T`, which binds by its path when that ends on a nested type (told from its
 /// namesakes) and else as `T`, the [`cs_recv_type`] it had before; any other type as that.
 fn cs_local_type(t: Option<Node<'_>>, src: &[u8]) -> String {
+    // #998: a keyword type is `*string`, `int?` is `*int`.
+    let inner = match t {
+        Some(n) if n.kind() == "nullable_type" => n.child_by_field_name("type"),
+        t => t,
+    };
+    if let Some(p) = inner.filter(|t| t.kind() == "predefined_type") {
+        return format!("*{}", node_text(p, src));
+    }
     fn segs(n: Node<'_>, src: &[u8]) -> Option<Vec<String>> {
         match n.kind() {
             "identifier" => Some(vec![node_text(n, src).into_owned()]),
@@ -2698,8 +2763,17 @@ fn cs_this_type(m: Node<'_>, tps: &HashSet<String>, src: &[u8]) -> Option<String
     if !kids(p).any(|k| node_text(k, src) == "this") {
         return None;
     }
-    let (tail, _, _) = cs_read_type_name(p.child_by_field_name("type"), src);
-    (!tail.is_empty() && !tps.contains(&tail)).then_some(tail)
+    let t = p.child_by_field_name("type")?;
+    let (tail, _, _) = cs_read_type_name(Some(t), src);
+    if tail.is_empty() {
+        return None;
+    }
+    // #998: `this T`, of any receiver, is `*`.
+    if tps.contains(&tail) {
+        return Some("*".to_string());
+    }
+    let array = if t.kind() == "array_type" { "[]" } else { "" };
+    Some(format!("{tail}{array}"))
 }
 
 /// D-102: the argument counts `x.M(rest)` of the extension method `m` accepts, as (fewest, most;
@@ -3342,3 +3416,7 @@ fn cs_using_target(text: &str) -> (char, String) {
 #[cfg(test)]
 #[path = "tests/upstream_csharp_partial.rs"]
 mod upstream_csharp_partial_tests;
+
+#[cfg(test)]
+#[path = "tests/csharp_nearest_new_ext.rs"]
+mod csharp_nearest_new_ext_tests;

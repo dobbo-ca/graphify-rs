@@ -44,8 +44,11 @@ pub(crate) struct CsIndex<'a> {
     namespaces: HashSet<String>,
     /// type name -> type ids, by file, once per upstream node
     by_name: HashMap<String, Vec<String>>,
-    /// name\0namespace -> first such id of by_name
-    by_ns: HashMap<String, String>,
+    /// name\0namespace -> the ids of by_name, by path segment
+    by_ns: HashMap<String, Vec<String>>,
+    /// #1000: name\0namespace of several declarations -> how many are in a file, in a directory
+    /// and below one, so that `nearest` scans none of them
+    near: HashMap<String, CsNear>,
     /// cs_key of type name -> type ids
     by_key: HashMap<String, Vec<String>>,
     /// type id\0cs_key of method name -> method ids
@@ -95,6 +98,12 @@ pub(crate) struct CsIndex<'a> {
     /// D-102: type id\0cs_key of method name -> the extension methods of that type
     /// (method id, fewest and most arguments `x.M(rest)` takes; `usize::MAX` for `params`)
     ext: HashMap<String, Vec<(String, usize, usize)>>,
+    /// #998: cs_key of method name -> every extension method of that name
+    by_ext: HashMap<String, HashMap<String, Vec<Ext>>>,
+    /// #998: of those, the `this T` and `this object` ones
+    any_ext: HashMap<String, Vec<Ext>>,
+    /// #998: cs_key of every method name that is not only an extension
+    regular: HashSet<String>,
     /// D-127: method id -> (fewest, most) arguments it takes; `usize::MAX` for `params`
     sig: HashMap<String, (usize, usize)>,
     /// D-392: method id -> its visibility to a bare call: 0, 1 from its own type and the ones in it
@@ -143,6 +152,58 @@ pub(crate) struct CsIndex<'a> {
     test: HashMap<String, bool>,
 }
 
+/// #998: an extension method: its id, the name of its `this` type (`*` for a type parameter) and
+/// the fewest and most arguments `x.M(rest)` takes.
+#[derive(Clone)]
+struct Ext {
+    id: String,
+    this: String,
+    low: usize,
+    max: usize,
+}
+
+/// Upstream `_CSHARP_BCL_MEMBER_NAMES`: names a BCL type can own, never bound on a receiver whose
+/// members are not known.
+const CS_BCL_MEMBERS: &str = " Add Any Cast Clear Compare CompareTo Concat Contains CopyTo Count \
+    Dispose Equals First ForEach Format GetEnumerator GetHashCode GetType GetValue IndexOf Insert \
+    Join Keys Last Length Parse Remove Replace Select Split Substring ToArray ToDictionary ToLower \
+    ToList ToString ToUpper Trim TryParse Values Where ";
+
+const CS_KEYWORDS: [&str; 17] = [
+    "bool", "byte", "sbyte", "char", "decimal", "double", "float", "int", "uint", "nint", "nuint",
+    "long", "ulong", "short", "ushort", "object", "string",
+];
+
+/// The keyword of a built-in type (`System.Boolean` is `bool`), else the name.
+fn cs_keyword(name: &str) -> &str {
+    let name = name.strip_prefix("global::").unwrap_or(name);
+    match name.strip_prefix("System.").unwrap_or(name) {
+        "Boolean" => "bool",
+        "Byte" => "byte",
+        "SByte" => "sbyte",
+        "Char" => "char",
+        "Decimal" => "decimal",
+        "Double" => "double",
+        "Single" => "float",
+        "Int32" => "int",
+        "UInt32" => "uint",
+        "IntPtr" => "nint",
+        "UIntPtr" => "nuint",
+        "Int64" => "long",
+        "UInt64" => "ulong",
+        "Int16" => "short",
+        "UInt16" => "ushort",
+        "Object" => "object",
+        "String" => "string",
+        n => n,
+    }
+}
+
+/// `this T`, `this object` and `this dynamic` apply to every receiver.
+fn cs_any(this: &str) -> bool {
+    matches!(this, "*" | "object" | "Object" | "dynamic")
+}
+
 /// `m[k]` of a Go `map[string][]string`: nil (empty) when absent.
 fn list<'m>(m: &'m HashMap<String, Vec<String>>, k: &str) -> &'m [String] {
     m.get(k).map_or(&[], Vec::as_slice)
@@ -170,6 +231,7 @@ pub(crate) fn new_cs_index<'a>(
         namespaces: HashSet::default(),
         by_name: HashMap::default(),
         by_ns: HashMap::default(),
+        near: HashMap::default(),
         by_key: HashMap::default(),
         mkey: HashMap::default(),
         fields: HashMap::default(),
@@ -197,6 +259,9 @@ pub(crate) fn new_cs_index<'a>(
         upper: HashMap::default(),
         mname: HashMap::default(),
         ext: HashMap::default(),
+        by_ext: HashMap::default(),
+        any_ext: HashMap::default(),
+        regular: HashSet::default(),
         sig: HashMap::default(),
         hidden: HashMap::default(),
         values: HashMap::default(),
@@ -507,20 +572,72 @@ pub(crate) fn new_cs_index<'a>(
         ids.sort_by_key(|a| text(id_file, a));
         for id in ids.iter() {
             let k = format!("{name}\0{}", text(&x.ns, id));
-            if !x.upper.get(id).copied().unwrap_or(false) && !x.by_ns.contains_key(&k) {
-                x.by_ns.insert(k, id.clone());
+            if !x.upper.get(id).copied().unwrap_or(false) {
+                x.by_ns.entry(k).or_default().push(id.clone());
             }
         }
     }
-    for (class, m, name, low, max) in exts {
-        let t = x.resolve(&name, &class, true);
-        if t.is_empty() || t == "^" {
+    // Upstream `_definition_sort_key`: by path segment, so `app/` is before `app-feature/`.
+    for (key, ids) in &mut x.by_ns {
+        ids.sort_by_cached_key(|id| {
+            let file = text(id_file, id).split('/').collect::<Vec<_>>();
+            (file, id.clone())
+        });
+        ids.dedup();
+        if ids.len() < 2 {
             continue;
         }
-        if let Some(key) = x.mname.get(&m) {
-            let key = format!("{t}\0{key}");
-            x.ext.entry(key).or_default().push((m, low, max));
+        let near = x.near.entry(key.clone()).or_default();
+        for id in ids.iter() {
+            let file = text(id_file, id);
+            near.file.entry(file.to_string()).or_default().add(id);
+            let mut dir = file.rsplit_once('/').map_or("", |d| d.0);
+            near.dir.entry(dir.to_string()).or_default().add(id);
+            while !dir.is_empty() {
+                near.under.entry(dir.to_string()).or_default().add(id);
+                dir = dir.rsplit_once('/').map_or("", |d| d.0);
+            }
         }
+    }
+    let extensions: HashSet<&str> = exts.iter().map(|e| e.1.as_str()).collect();
+    x.regular = (x.mname.iter())
+        .filter(|(id, _)| !extensions.contains(id.as_str()))
+        .map(|(_, key)| key.clone())
+        .chain(x.mkey.iter().filter_map(|(k, ids)| {
+            let plain = ids.iter().any(|id| !extensions.contains(id.as_str()));
+            let key = k.split_once('\0')?.1;
+            plain.then(|| key.to_string())
+        }))
+        .collect();
+    for (class, m, name, low, max) in exts {
+        let Some(key) = x.mname.get(&m).cloned() else {
+            continue;
+        };
+        let t = match name.as_str() {
+            "*" => String::new(),
+            _ => x.resolve(
+                name.trim_end_matches("[]"),
+                &class,
+                true,
+                text(id_file, &class),
+            ),
+        };
+        if !t.is_empty() && t != "^" {
+            let key = format!("{t}\0{key}");
+            x.ext.entry(key).or_default().push((m.clone(), low, max));
+        }
+        let ext = Ext {
+            id: m,
+            this: name,
+            low,
+            max,
+        };
+        if cs_any(&ext.this) {
+            x.any_ext.entry(key.clone()).or_default().push(ext.clone());
+        }
+        let ns = text(&x.ns, &class).to_string();
+        let levels = x.by_ext.entry(key).or_default();
+        levels.entry(ns).or_default().push(ext);
     }
     x
 }
@@ -534,6 +651,16 @@ pub(crate) struct CsMemo {
     picks: HashMap<[String; 3], CsPick>,
     /// name -> its candidates, indexed
     cands: HashMap<String, CsCands>,
+    /// #998: callee, receiver type, caller's type, argument count -> its extension
+    exts: HashMap<(String, Option<String>, String, Option<usize>), String>,
+}
+
+/// #1000: the declarations of one `name\0namespace`, counted by where they are.
+#[derive(Default)]
+struct CsNear {
+    file: HashMap<String, CsHit>,
+    dir: HashMap<String, CsHit>,
+    under: HashMap<String, CsHit>,
 }
 
 /// Go `csPick`: a cached choice among the types of one name.
@@ -603,8 +730,30 @@ impl CsIndex<'_> {
     /// nested type, which has no node.
     // ponytail: no `using static`; aliases are seen only through types.
     /// #489: the type `name` declared in namespace `ns`.
-    pub(crate) fn type_in(&self, ns: &str, name: &str) -> Option<&str> {
-        self.by_ns.get(&format!("{name}\0{ns}")).map(String::as_str)
+    pub(crate) fn type_in(&self, ns: &str, name: &str, file: &str) -> Option<&str> {
+        self.nearest(&format!("{name}\0{ns}"), file)
+    }
+
+    /// #1000: of the declarations `name\0namespace`, the one nearest to `file`, as upstream
+    /// `_pick_nearest_candidate`: the same file, the same directory, then the most leading
+    /// directories in common, when one only has it; else the first by path.
+    fn nearest(&self, key: &str, file: &str) -> Option<&str> {
+        let ids = self.by_ns.get(key)?;
+        if let [one] = ids.as_slice() {
+            return Some(one);
+        }
+        let near = self.near.get(key)?;
+        let dir = file.rsplit_once('/').map_or("", |d| d.0);
+        let mut hit = near.file.get(file).or_else(|| near.dir.get(dir));
+        let mut up = dir;
+        while hit.is_none() && !up.is_empty() {
+            hit = near.under.get(up);
+            up = up.rsplit_once('/').map_or("", |d| d.0);
+        }
+        match hit {
+            Some(h) if h.n == 1 => Some(&h.id),
+            _ => ids.first().map(String::as_str),
+        }
     }
 
     /// The type `name` nested in the type `of`, as the file `file` sees it: of the types of one
@@ -626,7 +775,7 @@ impl CsIndex<'_> {
     fn resolve_type(&self, name: &str, from: &str, file: &str) -> String {
         match self.nested_type(from, name, file) {
             Some(id) => id.to_string(),
-            None => self.resolve(name, from, true),
+            None => self.resolve(name, from, true, file),
         }
     }
 
@@ -646,8 +795,11 @@ impl CsIndex<'_> {
         self.resolve_type(typ, o, at)
     }
 
-    fn resolve(&self, name: &str, from: &str, unique: bool) -> String {
-        let in_ns = |name: &str, ns: &str| text(&self.by_ns, &format!("{name}\0{ns}")).to_string();
+    fn resolve(&self, name: &str, from: &str, unique: bool, file: &str) -> String {
+        let in_ns = |name: &str, ns: &str| {
+            let id = self.nearest(&format!("{name}\0{ns}"), file);
+            id.unwrap_or_default().to_string()
+        };
         let ns = text(&self.ns, from);
         let mut keys: Vec<(String, String)> = Vec::new();
         let aliases = list(&self.alias, &format!("{from}\0{name}"));
@@ -757,10 +909,24 @@ impl CsIndex<'_> {
             return (self.ctor(&t, argc.unwrap_or(0)), Confidence::EXTRACTED);
         }
         let (t, conf, tw, untyped) = self.recv_type(file, caller, recv);
-        if t.is_empty() || t == "^" {
-            return (String::new(), conf);
-        }
         let key = cs_key(callee);
+        if t.is_empty() || t == "^" {
+            let ext = match self.unknown(recv, enc) {
+                Some(name) if t.is_empty() => {
+                    let at = (
+                        callee.to_string(),
+                        name.map(str::to_string),
+                        enc.to_string(),
+                        argc,
+                    );
+                    let hit = m.exts.entry(at);
+                    hit.or_insert_with(|| self.guarded(callee, name, enc, argc))
+                        .clone()
+                }
+                _ => String::new(),
+            };
+            return (ext, Confidence::INFERRED);
+        }
         let hit = self.lookup(&t, tw, &key, &self.mkey, argc);
         if hit.is_empty() && !untyped {
             let ext = self.extension(&t, &key, enc, argc);
@@ -848,7 +1014,7 @@ impl CsIndex<'_> {
         if !t.is_empty() || last.is_empty() {
             return t;
         }
-        self.resolve(last, enc, true)
+        self.resolve(last, enc, true, file)
     }
 
     /// #349: the target of a C# call that nothing else bound: the one method `callee` that the
@@ -1015,7 +1181,7 @@ impl CsIndex<'_> {
             segs = aliased.split('.').collect();
             roots.push(String::new());
         } else {
-            t = self.resolve(head, enc, false);
+            t = self.resolve(head, enc, false, file);
             let mut ns = text(&self.ns, enc);
             loop {
                 roots.push(ns.to_string());
@@ -1030,7 +1196,7 @@ impl CsIndex<'_> {
                     .iter()
                     .any(|r| self.namespaces.contains(&join(r, head)))
             {
-                t = self.resolve(head, enc, true);
+                t = self.resolve(head, enc, true, file);
             }
             if t == "^" {
                 return none;
@@ -1048,7 +1214,10 @@ impl CsIndex<'_> {
             };
             loop {
                 let Some(s) = segs.get(i) else { return none };
-                let ty = text(&self.by_ns, &format!("{s}\0{cur}")).to_string();
+                let ty = self
+                    .nearest(&format!("{s}\0{cur}"), file)
+                    .unwrap_or_default();
+                let ty = ty.to_string();
                 let sub = join(&cur, s);
                 let deeper = self.namespaces.contains(&sub);
                 i += 1;
@@ -1088,6 +1257,94 @@ impl CsIndex<'_> {
         (t, conf)
     }
 
+    /// #998: whether the members of the receiver code `recv`, of no type of the corpus, cannot be
+    /// known, and its type name when it has one: a chain, a type outside the corpus, or a static
+    /// member chain of a type. `None` for a type name and for a chain of a value.
+    fn unknown<'r>(&self, recv: &'r str, enc: &str) -> Option<Option<&'r str>> {
+        let outside = |name: &'r str| {
+            let name = name
+                .strip_prefix("@^")
+                .map_or(name, |p| p.split_once('|').map_or(p, |x| x.1));
+            let key = cs_key(name);
+            let here = !list(&self.by_key, &key).is_empty()
+                || !list(&self.nested_in, &key).is_empty()
+                || self.alias.contains_key(&format!("{enc}\0{name}"));
+            (!name.is_empty() && !here).then_some(Some(name))
+        };
+        if let Some(name) = recv.strip_prefix('*') {
+            return Some(Some(name).filter(|n| !n.is_empty()));
+        }
+        if let Some(r) = recv.strip_prefix('!') {
+            // A declared type only: a bare name is a type in source.
+            return outside(r.split_once(' ')?.0);
+        }
+        if let Some(path) = recv.strip_prefix('@') {
+            let head = cut_at(path, '.');
+            let value = !head.chars().next().is_some_and(gostd::unicode::is_upper)
+                || self.member_named(enc, head, true);
+            // D-1151: `System.IO.Path.Combine(..)` is a static call of the BCL.
+            let bcl = matches!(head, "System" | "Microsoft");
+            return (!path.starts_with('^') && !value && !bcl).then_some(None);
+        }
+        let name = recv.strip_prefix('?')?;
+        if name.contains(' ') {
+            return None;
+        }
+        match name.chars().next()? {
+            '%' => Some(None),
+            '@' if !name.starts_with("@^") => None,
+            _ => outside(name.trim_start_matches('*')),
+        }
+    }
+
+    /// #998: the one extension method `callee` for a receiver whose members are not known
+    /// (upstream `_resolve_csharp_extension_calls`): no BCL member and no other method has the
+    /// name, the nearest visible namespace that declares it decides, the `this` type is `name`
+    /// (else `this T` or `this object`; any without a name), and one declaration fits.
+    fn guarded(&self, callee: &str, name: Option<&str>, enc: &str, argc: Option<usize>) -> String {
+        let key = cs_key(callee);
+        if CS_BCL_MEMBERS.contains(&format!(" {callee} ")) || self.regular.contains(&key) {
+            return String::new();
+        }
+        let Some(levels) = self.by_ext.get(&key) else {
+            return String::new();
+        };
+        let mut ns = text(&self.ns, enc);
+        let mut level: Vec<&Ext> = Vec::new();
+        loop {
+            level.extend(levels.get(ns).into_iter().flatten());
+            if ns.is_empty() {
+                let used: HashSet<&String> = list(&self.usings, enc).iter().collect();
+                for u in used.into_iter().filter(|u| !u.is_empty()) {
+                    level.extend(levels.get(u).into_iter().flatten());
+                }
+            }
+            if !level.is_empty() || ns.is_empty() {
+                break;
+            }
+            ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+        }
+        let of = |f: &dyn Fn(&Ext) -> bool| level.iter().copied().filter(|e| f(e)).collect();
+        let applicable: Vec<&Ext> = match name {
+            None => level.clone(),
+            Some(name) => {
+                // An array receiver is typed by its element; a keyword one is no array.
+                let keyword = cs_keyword(name);
+                let exact: Vec<&Ext> = of(&|e| {
+                    cs_keyword(&e.this) == keyword
+                        || !CS_KEYWORDS.contains(&keyword)
+                            && e.this.strip_suffix("[]") == Some(name)
+                });
+                if exact.is_empty() {
+                    of(&|e| cs_any(&e.this))
+                } else {
+                    exact
+                }
+            }
+        };
+        one_fit(&applicable, argc)
+    }
+
     /// D-102: the one extension method `key` of type `t` or a base of it that a caller in type
     /// `enc` sees. An instance method of the type or a base, an open base or two candidates give
     /// none.
@@ -1125,6 +1382,13 @@ impl CsIndex<'_> {
         }
         match found[..] {
             [m] => m.clone(),
+            // #998: else the one `this T` or `this object` of the name.
+            [] => {
+                let any: Vec<&Ext> = (self.any_ext.get(key).into_iter().flatten())
+                    .filter(|e| seen_from(&e.id))
+                    .collect();
+                one_fit(&any, argc)
+            }
             _ => String::new(),
         }
     }
@@ -1459,12 +1723,51 @@ impl CsIndex<'_> {
         if prefix.is_empty() && contains(list(&self.nested_in, name), file) {
             return (String::new(), Confidence::EXTRACTED);
         }
+        let global = prefix.strip_prefix("global::");
+        let prefix = global.unwrap_or(prefix);
         let own = ids2(self.local, file, name);
-        let types = keep(own, |id| self.ns.contains_key(id));
+        let mut types = keep(own, |id| self.ns.contains_key(id));
+        // #1008: the namespace the name is written with, or the one around the caller, picks the
+        // type, as upstream 0.9.138.
+        if !prefix.is_empty() && !types.is_empty() {
+            let t = match global {
+                // In full: the nearest declaration of exactly that namespace.
+                Some(_) => self
+                    .type_in(prefix, name, file)
+                    .unwrap_or_default()
+                    .to_string(),
+                None => self.path(&format!("{prefix}.{name}"), enc, file).0,
+            };
+            if self.ns.contains_key(&t) {
+                return (t, Confidence::EXTRACTED);
+            }
+        } else if prefix.is_empty() {
+            let mut ns = text(&self.ns, enc);
+            loop {
+                let at = keep(&types, |id| text(&self.ns, id) == ns);
+                if !at.is_empty() {
+                    types = at;
+                    break;
+                }
+                if ns.is_empty() {
+                    // Two that only a `using` can tell apart.
+                    if types.len() > 1 {
+                        let used = list(&self.usings, enc);
+                        types = keep(&types, |id| contains(used, text(&self.ns, id)));
+                        if types.len() > 1 {
+                            types.clear();
+                        }
+                    }
+                    break;
+                }
+                ns = ns.rfind('.').map_or("", |i| &ns[..i]);
+            }
+        }
         let lexical = self.own_method(enc, name, file);
         let shadow = !types.is_empty() && self.shadow.contains(types[0].as_str());
         // Methods or a stub defer upstream.
-        if !types.is_empty()
+        if prefix.is_empty()
+            && !types.is_empty()
             && text(self.owner, &own[own.len() - 1]).is_empty()
             && !lexical
             && !shadow
@@ -1482,6 +1785,10 @@ impl CsIndex<'_> {
             // Nested: no node; namespace pass binds.
             return (unique(cands, in_ns), Confidence::EXTRACTED);
         }
+        if !prefix.is_empty() && !types.is_empty() {
+            // The file has the name, but not in the namespace written.
+            return (unique(cands, in_ns), Confidence::EXTRACTED);
+        }
         // Upstream's import evidence: a file alias.
         let evidence = |id: &str| {
             self.aliased
@@ -1494,7 +1801,7 @@ impl CsIndex<'_> {
         let mut tgt = String::new();
         if via {
             // Stub of X: scope or evidence.
-            tgt = self.resolve(name, enc, false);
+            tgt = self.resolve(name, enc, false, file);
             if !contains(cands, &tgt) {
                 tgt = String::new();
             }
@@ -1604,6 +1911,22 @@ impl CsIndex<'_> {
         }
         c
     }
+}
+
+/// The one of `exts` that takes `argc` arguments, or "".
+fn one_fit(exts: &[&Ext], argc: Option<usize>) -> String {
+    let mut fit = exts
+        .iter()
+        .filter(|e| argc.is_none_or(|n| e.low <= n && n <= e.max));
+    match (fit.next(), fit.next()) {
+        (Some(e), None) => e.id.clone(),
+        _ => String::new(),
+    }
+}
+
+/// `s` up to the first `c`, all of `s` without one.
+fn cut_at(s: &str, c: char) -> &str {
+    s.split_once(c).map_or(s, |x| x.0)
 }
 
 /// Go `csTestDirs`.

@@ -2,11 +2,8 @@
 //! `test_csharp_extension_resolution.py` and `test_csharp_interface_dispatch.py`, ported for
 //! graphify-go v0.12.0.
 //!
-//! Go has no extension-method binding: a member call is bound on its receiver's declared type and
-//! the type's bases only (`csharp_resolve.go` `bind`/`lookup`), and a call whose receiver has no
-//! type is not recorded at all (`csharp.go` `csCalls`), so `x.Ext()` never reaches a `this`
-//! parameter method. The resolution fixtures that only forbid an edge therefore hold, and the ones
-//! that expect an extension edge do not.
+//! Go has no extension-method binding (graphify-rs has, D-102): only the fixtures that forbid an
+//! edge are ported here.
 
 use std::collections::BTreeSet;
 
@@ -29,13 +26,8 @@ use crate::model::Extraction;
 //
 // test_csharp_extension_resolution.py (16 tests)
 //
-// Ported: the ten tests that hold without extension binding. Not ported, all "Go lacks it"
-// (extension-method binding): `test_production_binds_the_decidable_extension_calls`,
-// `test_extension_edge_is_inferred_at_the_call_site`,
-// `test_out_of_corpus_receiver_binds_through_the_guarded_rung`,
-// `test_out_of_corpus_extension_edge_is_scored_lower`,
-// `test_open_generic_extension_applies_only_as_a_wildcard`,
-// `test_chained_receiver_binds_when_the_name_is_unique`.
+// Ported: the ten tests that hold without extension binding. The binding cases of the other six
+// are in `csharp_ext_methods.rs` and `csharp_nearest_new_ext.rs` (D-102, #998).
 // ---------------------------------------------------------------------------------------------
 
 pub(super) struct Fixture {

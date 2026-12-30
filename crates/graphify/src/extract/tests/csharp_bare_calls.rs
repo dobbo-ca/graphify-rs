@@ -728,9 +728,9 @@ fn an_unseen_base_leaves_the_call_to_the_unique_name() {
     ] {
         assert_eq!(calls(&format!("{src}\n")), [want], "{src}");
     }
-    // Two types of one file and name share a node: which one has `M` is not known.
+    // #1008: two namespaces of one file are two types, so `Q.A` takes `M` from its base.
     let two = "namespace P { class A { void M(){} } } namespace Q { class A : B { void Go(){ M(); } } class B { public void M(){} } }\n";
-    assert_eq!(calls(two), NONE);
+    assert_eq!(calls(two), ["A.Go() -> B.M()"]);
 }
 
 #[test]

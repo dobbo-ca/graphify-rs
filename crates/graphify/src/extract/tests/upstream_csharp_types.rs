@@ -877,10 +877,8 @@ fn test_csharp_enclosing_namespace_file_scoped() {
 
 #[test]
 fn test_csharp_enclosing_namespace_regression_controls() {
-    // Upstream picks `CollidingType` of `Demo.Inner` by its namespace metadata and asserts the
-    // reference binds it rather than `Demo.CollidingType`. Go has no metadata and gives both
-    // declarations one node (one id per file and name), so only the binding to that one
-    // definition is asserted.
+    // Upstream picks `CollidingType` of `Demo.Inner` by its namespace and binds the reference to
+    // it rather than to `Demo.CollidingType`; #1008 gives each its own node.
     let ext = run(&[(
         "types.cs",
         concat!(
@@ -906,11 +904,12 @@ fn test_csharp_enclosing_namespace_regression_controls() {
     let imported_type = defs(&ext, "ImportedType");
     assert_eq!(imported_type.len(), 1);
 
+    assert_eq!(colliding.len(), 2);
     let ref_colliding: Vec<&Node> = targets(&ext, "references", "CollidingType")
         .into_iter()
         .filter(|n| !n.source_file.is_empty())
         .collect();
-    assert!(!ref_colliding.is_empty() && ref_colliding.iter().all(|r| r.id == colliding[0].id));
+    assert!(!ref_colliding.is_empty() && ref_colliding.iter().all(|r| r.id == colliding[1].id));
 
     // ImportedType reference must bind to Other.ImportedType.
     let ref_imported: Vec<&Node> = targets(&ext, "references", "ImportedType")
