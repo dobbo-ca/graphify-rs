@@ -578,13 +578,31 @@ impl McpServer {
                 .to_string();
         };
         let relations = arg_strings(args, "context_filter");
+        // Upstream: default true; a client may send the strings false, 0 or no.
+        let demote_docs = match args.get("demote_docs") {
+            Some(Value::Bool(v)) => *v,
+            Some(Value::String(v)) => {
+                !["false", "0", "no"].contains(&gostd::strings::to_lower(v).as_str())
+            }
+            Some(Value::Number(v)) => go_int(*v) != 0,
+            _ => true,
+        };
         let started = Instant::now();
         let g = &self.ctx.g;
         // only with seeds: without them `ask_cli` refuses ambiguous names, the tool does not
         let out = if seeds.is_empty() {
-            query::ask(g, question, dfs, depth, budget, &relations)
+            query::ask_with(g, question, dfs, depth, budget, &relations, demote_docs)
         } else {
-            match query::ask_cli(g, question, dfs, depth, budget, &relations, &seeds, true) {
+            match query::ask_cli(
+                g,
+                question,
+                dfs,
+                depth,
+                budget,
+                &relations,
+                &seeds,
+                demote_docs,
+            ) {
                 Ok(out) => {
                     out.replacen(query::NO_SEED_MATCH, "No unique node match for seeds: ", 1)
                 }
@@ -1304,6 +1322,19 @@ fn tool_defs() -> Vec<BTreeMap<String, Value>> {
                     ),
                     ("depth", typed("integer", "Traversal depth (1-6)")),
                     ("token_budget", typed("integer", "Max output tokens")),
+                    (
+                        "demote_docs",
+                        object(vec![
+                            ("type", s("boolean")),
+                            ("default", Value::Bool(true)),
+                            (
+                                "description",
+                                s(
+                                    "Rank source code above docs/config (default). Set false for a docs-first corpus so documents are not soft-demoted.",
+                                ),
+                            ),
+                        ]),
+                    ),
                     (
                         "context_filter",
                         object(vec![

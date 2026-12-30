@@ -208,3 +208,21 @@ fn update_after_a_killed_refresh_renders_again() {
     let page = fs::read_to_string(out.join("graph.html")).expect("page");
     assert!(page.contains("killed_added"));
 }
+
+/// #1014: `cluster-only --no-hulls` renders the page with the hulls off, as `export html` does.
+#[test]
+fn cluster_only_takes_no_hulls() {
+    let t = TempDir::new();
+    write(&t.join("a.py"), "def a():\n    b()\n\ndef b():\n    a()\n");
+    let run = |args: &[&str]| {
+        let r = run_in(&t.join("."), args, &[]);
+        assert_eq!(r.code, Some(0), "{args:?}: {}", r.stderr);
+        fs::read_to_string(t.join("graphify-out/graph.html")).unwrap_or_default()
+    };
+    run(&["build", "."]);
+    let on = run(&["export", "html", "."]);
+    let off = run(&["export", "html", ".", "--no-hulls"]);
+    assert_ne!(on, off);
+    assert_eq!(run(&["cluster-only", "."]), on);
+    assert_eq!(run(&["cluster-only", ".", "--no-hulls"]), off);
+}

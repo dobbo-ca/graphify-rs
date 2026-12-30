@@ -1197,3 +1197,20 @@ fn test_tool_affected_and_import_cycles() {
         "error: top_n must be an integer"
     );
 }
+
+/// #1023: `demote_docs:false` lets a document seed above the code of the same name.
+#[test]
+fn test_tool_query_graph_demote_docs() {
+    let srv = server_of(
+        r#"{"nodes":[
+          {"id":"a_doc","label":"deploy()","source_file":"docs/deploy.md","source_location":"L1"},
+          {"id":"b_src","label":"deploy()","source_file":"src/main.py","source_location":"L1"}],
+          "links":[]}"#,
+    );
+    let q =
+        |v: Value| srv.tool_query_graph(&args(&[("question", s("deploy")), ("demote_docs", v)]));
+    let plain = srv.tool_query_graph(&args(&[("question", s("deploy"))]));
+    assert_eq!(q(Value::Bool(true)), plain);
+    assert_ne!(q(Value::Bool(false)), plain);
+    assert_eq!(q(s("No")), q(Value::Bool(false)));
+}

@@ -571,3 +571,36 @@ fn ask_graphifyrc_follows_upstream_graph_root() {
     let r = go(&d, &["ask", "alpha", "--graph", g]);
     assert!(r.stdout.contains("delta()"), "{}{}", r.stdout, r.stderr);
 }
+
+/// #1016: a bad or missing value of a flag is an error, not a symbol name or "nothing impacted".
+/// #1027: a directory where upstream would build it names `build`.
+#[test]
+fn affected_flags_and_directory_hint() {
+    let t = common::TempDir::new();
+    t.write("a.py", "def a():\n    pass\n");
+    common::ok_in(t.path(), &["build", "."], &[]);
+    for (flags, says) in [
+        (&["--depth"][..], "--depth requires a value"),
+        (&["--depth="], "--depth requires a value"),
+        (&["--relation"], "--relation requires a value"),
+        (&["--relation="], "--relation requires a value"),
+        (&["--relation", ""], "--relation requires a value"),
+        (&["--depth", "0"], "--depth must be >= 1"),
+        (&["--depth=-1"], "--depth must be >= 1"),
+        (&["--dept=1"], "unknown option --dept=1"),
+    ] {
+        let args = [&["affected", "a.py"][..], flags].concat();
+        let r = common::run_in(t.path(), &args, &[]);
+        assert_eq!(r.code, Some(1), "{flags:?}: {}", r.stderr);
+        assert!(r.stderr.contains(says), "{flags:?}: {}", r.stderr);
+    }
+    common::ok_in(t.path(), &["affected", "a.py", "--depth", "1"], &[]);
+    for args in [&["."][..], &["extract", "."]] {
+        let r = common::run_in(t.path(), args, &[]);
+        assert_eq!(
+            (r.code, r.stderr.as_str()),
+            (Some(1), "use: graphify build .\n")
+        );
+    }
+    common::ok_in(t.path(), &["extract", "a.py"], &[]);
+}

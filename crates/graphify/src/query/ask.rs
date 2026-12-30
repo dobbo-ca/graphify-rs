@@ -29,6 +29,19 @@ pub fn ask(
     token_budget: i64,
     relations: &[String],
 ) -> String {
+    ask_with(g, question, dfs, depth, token_budget, relations, true)
+}
+
+/// [`ask`] with the document demotion of [`ask_cli`] as a choice (the MCP `demote_docs`).
+pub fn ask_with(
+    g: &Graph,
+    question: &str,
+    dfs: bool,
+    depth: i64,
+    token_budget: i64,
+    relations: &[String],
+    demote_docs: bool,
+) -> String {
     let run = |from: &Graph| {
         ask_inner(
             from,
@@ -39,7 +52,7 @@ pub fn ask(
             token_budget,
             relations,
             None,
-            true,
+            demote_docs,
         )
     };
     if let Some(named) = without_values(g, question, relations) {

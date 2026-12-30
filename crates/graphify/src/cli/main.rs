@@ -1201,7 +1201,7 @@ pub(crate) fn write_outputs(
     // `update` and `watch`, still under the lock. No page shows a graph with no community. Before
     // the stat sidecar: a run stopped here is not current, so the next one renders again.
     if sem.keep {
-        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, stderr)?;
+        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, false, stderr)?;
     }
     cache::save_stat(
         Path::new(&join(&[&out_dir, cache::STAT_FILE_NAME])),
@@ -1926,7 +1926,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
                     // The call-flow page names the commit too.
                     && move_commit(&root, &rep, out, &prev_stat, &flags, || {
-                        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, stderr).is_ok()
+                        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, false, stderr).is_ok()
                     })))
         {
             warn_walk_report(&rep, &scope, stderr)?;
@@ -2064,7 +2064,7 @@ impl StoredGraph {
 pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let (mut root, mut graph, mut knobs) = (None, None, Knobs::default());
-    let (mut i, mut no_viz) = (0, false);
+    let (mut i, mut no_viz, mut no_hulls) = (0, false, false);
     while i < args.len() {
         let a = args[i].as_str();
         if let Some((flag, v)) = knob_flag(&args, &mut i) {
@@ -2076,12 +2076,14 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
             graph = Some(v.to_string());
         } else if a == "--no-viz" {
             no_viz = true;
+        } else if a == "--no-hulls" {
+            no_hulls = true;
         } else if a == "--no-label" {
             // Upstream's switch for what this command never does.
         } else if a.starts_with('-') || root.is_some() {
             w!(
                 stderr,
-                "usage: graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P]\n"
+                "usage: graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P] [--no-viz] [--no-hulls]\n"
             )?;
             return Err(Error::Exit(2));
         } else {
@@ -2146,7 +2148,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
     let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
     prune_labels(&labels_path, &previous, &communities, stderr)?;
-    super::pages::refresh(&out_dir, !no_viz, true, stderr)?;
+    super::pages::refresh(&out_dir, !no_viz, true, no_hulls, stderr)?;
     w!(
         stdout,
         "re-clustered graph: {} nodes · {} edges · {} communities → {out_dir}\n",
@@ -3255,13 +3257,22 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> R
         |flag: &str, v: &str| atoi(v).map_err(|_| Error::Msg(format!("{flag} must be an integer")));
     let mut i = 0;
     while i < args.len() {
-        let (flag, value) = (args[i].as_str(), args.get(i + 1));
-        i += 2;
+        // `--flag=value` (upstream 0.9.129 for `--graph`, D-1100 for the others).
+        let (flag, value) = match args[i].split_once('=') {
+            Some((flag, v)) if flag.starts_with("--") => {
+                i += 1;
+                (flag, Some(v))
+            }
+            _ => {
+                i += 2;
+                (args[i - 2].as_str(), args.get(i - 1).map(String::as_str))
+            }
+        };
         match (flag, value) {
-            ("--graph", Some(v)) => graph = Some(v.clone()),
-            ("--output", Some(v)) => out = Some(v.clone()),
-            ("--root", Some(v)) => root = Some(v.as_str()),
-            ("--label", Some(v)) => label = Some(v.as_str()),
+            ("--graph", Some(v)) => graph = Some(v.to_string()),
+            ("--output", Some(v)) => out = Some(v.to_string()),
+            ("--root", Some(v)) => root = Some(v),
+            ("--label", Some(v)) => label = Some(v),
             ("--max-children", Some(v)) => max = int(flag, v)?,
             // Accepted and unused, as upstream.
             ("--top-k-edges", Some(v)) => {
@@ -3321,16 +3332,23 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
     while i < args.len() {
         let a = args[i].as_str();
         let next = args.get(i + 1);
-        if let (Some(v), "--depth") = (next, a) {
-            depth = depth_of(v.as_str())?;
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--depth=") {
-            depth = depth_of(v)?;
-        } else if let (Some(v), "--relation") = (next, a) {
-            relations.push(v.clone());
-            i += 1;
-        } else if let Some(v) = a.strip_prefix("--relation=") {
-            relations.push(v.to_string());
+        let (flag, inline) = a.split_once('=').map_or((a, None), |(f, v)| (f, Some(v)));
+        if flag == "--depth" || flag == "--relation" {
+            let v = inline.or_else(|| {
+                i += 1;
+                next.map(String::as_str)
+            });
+            let Some(v) = v.filter(|v| !v.is_empty()) else {
+                return Err(Error::Msg(format!("{flag} requires a value")));
+            };
+            if flag == "--relation" {
+                relations.push(v.to_string());
+            } else {
+                depth = depth_of(v)?;
+                if depth < 1 {
+                    return Err(Error::Msg("--depth must be >= 1".to_string()));
+                }
+            }
         } else if a == "-" {
             from_stdin = true;
             files.extend(read_path_list(io::stdin().lock()));
@@ -3353,7 +3371,17 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
     let listed = files.len();
     for a in &names {
         // exit 3 ambiguous, 4 no match
-        super::lookup::affected_seed(&g, a, &mut files, &mut seeds, stderr)?;
+        let mut err = Vec::new();
+        match super::lookup::affected_seed(&g, a, &mut files, &mut seeds, &mut err) {
+            // D-1101: a `--word` that names nothing (a CSS `--color` does) is a mistyped option.
+            Err(Error::Exit(super::lookup::EXIT_NOT_FOUND)) if a.starts_with("--") => {
+                return Err(Error::Msg(format!("unknown option {a}")));
+            }
+            r => {
+                w!(stderr, "{}", go_lossy(&err))?;
+                r?;
+            }
+        }
     }
     // A mistyped name beside one that matches would leave the report silently short.
     for f in super::lookup::unknown_files(&g, &files[listed..]) {
