@@ -1261,3 +1261,43 @@ fn test_typed_member_call_binds_the_inherited_method_d1231() {
     ]);
     assert!(has_edge(&ext, "process_all()", "calls", "Parent.run()"));
 }
+
+// D-1231, review of #1049: edges that the typed receivers must not lose.
+#[test]
+fn test_typed_receivers_keep_the_edges_by_name_d1231() {
+    let ext = run(&[(
+        "p.rb",
+        "Point = Struct.new(:x) do\n  def dist; x; end\nend\nclass Job\n  def inline; Point.new(1).dist; end\n  def local\n    p = Point.new(1)\n    p.dist\n  end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Job.inline()", "calls", "dist()"));
+    assert!(has_edge(&ext, "Job.local()", "calls", "dist()"));
+
+    let config = "class Config\n  def self.limit; 1; end\n  def run; self.class.limit; end\nend\n";
+    let ext = run(&[("a/config.rb", config), ("b/config.rb", config)]);
+    assert_eq!(
+        edges_of(&ext, "Config.run()", "calls", "Config.limit()").len(),
+        2
+    );
+
+    let ext = run(&[
+        (
+            "a.rb",
+            "class Base\n  def self.limit; 1; end\nend\nclass Page < Base\n  include Comparable\n  attr_reader :n\n  def run; self.class.limit; end\nend\n",
+        ),
+        ("b.rb", "Foo = Bar\n"),
+    ]);
+    assert!(has_edge(&ext, "Page.run()", "calls", "Base.limit()"));
+
+    let ext = run(&[(
+        "bin/tool",
+        "#!/usr/bin/env ruby\nclass Base\n  def audit; 1; end\nend\nclass Tool < Base\n  def self.limit; 1; end\n  def run; self.class.limit; end\nend\nmodule Box\n  class Runner\n    def go; 1; end\n  end\n  class Cli\n    def start; Runner.new.go; end\n  end\nend\ndef main\n  Tool.new.audit\nend\n",
+    )]);
+    let calls = pairs(&ext, "calls");
+    for (from, to) in [
+        ("Tool.run()", "Tool.limit()"),
+        ("Box::Cli.start()", "Box::Runner.go()"),
+        ("main()", "Base.audit()"),
+    ] {
+        assert!(has_edge(&ext, from, "calls", to), "{from}: {calls:?}");
+    }
+}

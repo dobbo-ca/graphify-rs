@@ -1119,6 +1119,12 @@ impl Cpp {
             Some(_) => self.qpath.clone(),
         };
         let mut written = n.child_by_field_name("name");
+        // D-1230: `class Foo::Impl` is inside a class that is not around it here.
+        if n.child_by_field_name("body").is_some()
+            && written.is_some_and(|x| x.kind() == "qualified_identifier")
+        {
+            self.b.res.java_ovl.push("i ?".to_string());
+        }
         while let Some(x) = written.filter(|x| x.kind() == "qualified_identifier") {
             if let Some(s) = x
                 .child_by_field_name("scope")

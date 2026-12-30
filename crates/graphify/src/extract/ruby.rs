@@ -82,6 +82,10 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
         };
         rb.walk(root, None, false, src);
         rb.late_nodes(root, src);
+        // D-1231: a script known by its shebang only: no extension tells that it is Ruby.
+        if langfamily::of(rel) != "ruby" {
+            rb.b.res.rb_unsafe.push(RB_SCRIPT.to_string());
+        }
         if ruby_unsafe_file(root, src) {
             rb.b.res.rb_unsafe.push(String::new());
         }
@@ -777,7 +781,11 @@ pub(crate) fn ruby_const_calls(
     supers: &std::collections::HashMap<String, Vec<String>, impl std::hash::BuildHasher>,
     open_super: &std::collections::HashSet<String, impl std::hash::BuildHasher>,
 ) -> Vec<Edge> {
-    let ruby = || results.iter().filter(|r| langfamily::of(&r.file) == "ruby");
+    let ruby = || {
+        results.iter().filter(|r| {
+            langfamily::of(&r.file) == "ruby" || r.rb_unsafe.iter().any(|u| u == RB_SCRIPT)
+        })
+    };
     // last segment -> (path, id) of each class
     let mut classes: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
     for r in ruby() {
@@ -828,13 +836,34 @@ pub(crate) fn ruby_const_calls(
             }
         }
     }
+    // A `def` in a `Struct.new` block is a function of the file (D-191): it answers for the
+    // factory classes of that file.
+    for r in ruby().filter(|r| !r.rb_classes.is_empty()) {
+        let methods: HashSet<&str> = (r.edges.iter())
+            .filter(|e| e.relation == Relation::METHOD)
+            .map(|e| e.target.as_str())
+            .collect();
+        for d in (r.defs.iter()).filter(|d| !methods.contains(d.id.as_str())) {
+            for class in &r.rb_classes {
+                let v = typed.entry((class, &d.name)).or_default();
+                v.push((&d.id, true, false));
+            }
+        }
+    }
     for &(path, id) in classes.values().flatten() {
         label_of.insert(id, path);
         by_path.entry(path).or_default().push(id);
     }
     // The method `name` of the class `path`, else of its one base, and so on up. `None` when two
     // answer, or a base is not surely the one looked up.
-    let inherited = |path: &str, name: &str, instance: bool| -> Option<&str> {
+    // `own` is the caller's class, when the call is on it: its node answers before a namesake.
+    let inherited = |path: &str, name: &str, instance: bool, own: Option<&str>| -> Option<&str> {
+        if let Some(own) = own {
+            let mut hits = (typed.get(&(own, name)).into_iter().flatten()).filter(|m| m.2);
+            if let Some(&(m, ..)) = hits.next() {
+                return Some(m);
+            }
+        }
         let mut path = path;
         // Bounded so a cyclic chain can't hang.
         for depth in 0..16 {
@@ -850,7 +879,8 @@ pub(crate) fn ruby_const_calls(
                         found = Some(m);
                     }
                 }
-                shut |= open_super.contains(id) || unsafe_types.contains(id);
+                // `include` and `attr_*` change the lookup of an instance only.
+                shut |= open_super.contains(id) || instance && unsafe_types.contains(id);
                 for b in supers.get(id).into_iter().flatten() {
                     let b = label_of.get(b.as_str()).copied()?;
                     shut |= base.is_some_and(|old| old != b);
@@ -858,7 +888,7 @@ pub(crate) fn ruby_const_calls(
                 }
             }
             if let Some(m) = found {
-                return (depth == 0 || !unsafe_types.contains("")).then_some(m);
+                return (depth == 0 || !instance || !unsafe_types.contains("")).then_some(m);
             }
             if shut {
                 return None;
@@ -904,8 +934,9 @@ pub(crate) fn ruby_const_calls(
                 }
             };
             if in_def && c.recv == RB_CLASS_RECV {
-                let class = outer.get(c.caller_id.as_str()).and_then(|t| labels.get(t));
-                if let Some(m) = class.and_then(|p| inherited(p, &c.callee, false)) {
+                let own = outer.get(c.caller_id.as_str()).copied();
+                let class = own.and_then(|t| labels.get(t));
+                if let Some(m) = class.and_then(|p| inherited(p, &c.callee, false, own)) {
                     edge(m);
                 }
                 continue;
@@ -928,7 +959,7 @@ pub(crate) fn ruby_const_calls(
             // A type reopened in another file is a node there too.
             let targets: Vec<&str> = if typed_recv.is_some() {
                 (hits.iter().all(|(p, _)| p == path))
-                    .then(|| inherited(path, &c.callee, true))
+                    .then(|| inherited(path, &c.callee, true, None))
                     .flatten()
                     .into_iter()
                     .collect()
@@ -1002,6 +1033,9 @@ fn ruby_first_string_arg(n: Node<'_>, src: &[u8]) -> String {
 pub(crate) const RB_NEW_RECV: &str = "\x00rbnew:";
 /// D-1231: the receiver code of `self.class.m` in an instance method of a class.
 pub(crate) const RB_CLASS_RECV: &str = "\x00rbclass";
+
+/// D-1231: the entry of `Result::rb_unsafe` that marks a Ruby script without the extension.
+const RB_SCRIPT: &str = "#!";
 
 /// The path of `K` when `n` is `K.new(...)`.
 fn ruby_new_class(n: Node<'_>, src: &[u8]) -> Option<String> {

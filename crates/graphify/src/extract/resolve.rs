@@ -2642,19 +2642,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             bs.push(base);
         }
     }
-    // D-1230: a bare Java or Swift call also reaches the default methods of an interface.
-    let mut walk_supers = Cow::Borrowed(&supers);
-    for e in &inherit {
-        if e.relation == Relation::IMPLEMENTS
-            && matches!(lang_ext(e.source_file.as_str()), ".java" | ".swift")
-        {
-            let bs = walk_supers
-                .to_mut()
-                .entry(e.source.to_string())
-                .or_default();
-            bs.push(e.target.to_string());
-        }
-    }
+    let walk_supers = related_supers(results, &supers, &inherit);
     // D-394: the bases that the calls of nested Kotlin types follow: a Java one only when its name
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
@@ -6265,7 +6253,7 @@ struct Binder<'a, 'j> {
     /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
     typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
-    /// D-1230: `supers` plus the interfaces of the Java and Swift types.
+    /// D-1230: see [`related_supers`].
     walk_supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     /// D-394: the two for the calls of nested Kotlin types.
@@ -6448,37 +6436,48 @@ impl<'a, 'j> Binder<'a, 'j> {
         k
     }
 
-    /// D-1230 (#995): the method `name` of the class of `caller` or of a base of it, else of each
-    /// class around it and its bases ("" when none is found), and every class so passed.
+    /// D-1230 (#995): the method `name` of `caller` (a type, for an initializer), of its class or
+    /// of a base of it, else of each class around it and its bases ("" when none is found). Then
+    /// every type related to the caller, and whether that set is surely all of them.
     fn lexical<'k>(
         &'k self,
-        caller: &str,
+        caller: &'k str,
         name: &str,
         fits: &dyn Fn(&str) -> bool,
-    ) -> (String, HashSet<&'k str>) {
-        let mut chain: HashSet<&'k str> = HashSet::default();
+    ) -> (String, HashSet<&'k str>, bool) {
         let mut tgt = String::new();
-        let mut k: &'k str = text(self.owner, caller);
+        let mut k = caller;
         // Bounded so ids that own each other can't hang.
         for _ in 0..64 {
-            if k.is_empty() {
+            if k.is_empty() || !tgt.is_empty() {
                 break;
             }
-            if tgt.is_empty() {
-                let sets = [self.nested, self.stubs];
-                let (m, s, o) = (self.methods, self.walk_supers, self.open_super);
-                tgt = self_target_where(k, name, false, m, s, o, sets, fits);
-            }
-            let mut todo = vec![k];
-            // ponytail: 256 classes; a method of one past that is taken for a stranger's.
-            while let Some(c) = todo.pop() {
-                if chain.len() < 256 && chain.insert(c) {
-                    todo.extend(ids(self.walk_supers, c).iter().map(String::as_str));
-                }
-            }
+            let sets = [self.nested, self.stubs];
+            let (m, s, o) = (self.methods, self.walk_supers, self.open_super);
+            tgt = self_target_where(k, name, false, m, s, o, sets, fits);
             k = self.class_around(k);
         }
-        (tgt, chain)
+        let mut related: HashSet<&'k str> = HashSet::default();
+        let mut complete = true;
+        let mut todo = vec![caller];
+        while let Some(c) = todo.pop() {
+            if c.is_empty() || related.contains(c) {
+                continue;
+            }
+            // ponytail: past 256 types the set is not all of them.
+            if related.len() == 256 {
+                complete = false;
+                break;
+            }
+            related.insert(c);
+            // `dir\0Name`: a C++ class that only an out-of-line definition names.
+            complete &= !c.contains('\0') && !self.open_super.contains(c);
+            let bases = ids(self.walk_supers, c);
+            complete &= bases.len() <= 256;
+            todo.extend(bases.iter().take(256).map(String::as_str));
+            todo.push(self.class_around(c));
+        }
+        (tgt, related, complete)
     }
 
     /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
@@ -7542,9 +7541,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                     c.recv = recv;
                 }
                 // D-1231: `ruby_const_calls` binds a typed Ruby receiver, by its class only.
-                if (c.recv.starts_with(RB_NEW_RECV) || c.recv == RB_CLASS_RECV)
-                    && langfamily::of(&r.file) == "ruby"
-                {
+                if c.recv.starts_with(RB_NEW_RECV) || c.recv == RB_CLASS_RECV {
                     continue;
                 }
                 // resolve_java_chains binds these.
@@ -8893,7 +8890,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                                 | ".swift"
                         ) || cs_nothing)
                     {
-                        let (hit, chain) = self
+                        let (hit, chain, complete) = self
                             .lexical(&c.caller_id, &c.callee, &|id| self.java_fits(id, java_argc));
                         if !cs_nothing {
                             tgt = hit;
@@ -8906,9 +8903,19 @@ impl<'a, 'j> Binder<'a, 'j> {
                             )
                         });
                         let names = file_names.get_or_init(|| file_names_of(r));
+                        // C# name lookup has read the whole chain; an instance import
+                        // (`import ctx._`) brings in methods of a type no name tells.
+                        let complete =
+                            cs_nothing || complete && !r.java_ovl.iter().any(|s| s == "i ?");
                         let stranger = |id: &str| {
                             let o = text(owner, id);
-                            if o.is_empty() || !names.fns.contains(id) || chain.contains(o) {
+                            if !complete
+                                || o.is_empty()
+                                || !names.fns.contains(id)
+                                || chain.contains(o)
+                                // An out-of-line C++ definition does not say where its class is.
+                                || native && names.outline.contains(id)
+                            {
                                 return false;
                             }
                             if let Some((mine, member)) = &classes {
@@ -10671,12 +10678,84 @@ fn self_target_where(
     stub
 }
 
+/// D-1230: every link that can bring a method of one type into another, for the bare calls of
+/// Java, Scala, C++ and Swift: `supers`, interfaces, self types, the base edges that an extractor
+/// wrote itself, an enum of its constant, and the Swift nodes of one type name (a type and its
+/// extensions). Generous on purpose: it only keeps calls.
+fn related_supers<'s>(
+    results: &[Cow<'_, Result>],
+    supers: &'s HashMap<String, Vec<String>>,
+    inherit: &[Edge],
+) -> Cow<'s, HashMap<String, Vec<String>>> {
+    let mut out = Cow::Borrowed(supers);
+    let walked = |file: &str| {
+        matches!(
+            lang_ext(file),
+            ".java"
+                | ".scala"
+                | ".swift"
+                | ".cpp"
+                | ".cc"
+                | ".cxx"
+                | ".hpp"
+                | ".h"
+                | ".cu"
+                | ".cuh"
+        )
+    };
+    let mut link = |from: &str, to: &str| {
+        // A link twice is harmless; looking for it is quadratic on wide bases.
+        let v = out.to_mut().entry(from.to_string()).or_default();
+        v.push(to.to_string());
+    };
+    let base = |e: &Edge| {
+        matches!(
+            e.relation.as_str(),
+            "implements" | "mixes_in" | "requires" | "inherits"
+        )
+    };
+    for e in inherit {
+        if base(e) && walked(e.source_file.as_str()) {
+            link(&e.source, &e.target);
+        }
+    }
+    let mut swift: HashMap<&str, Vec<&str>> = HashMap::default();
+    for r in results.iter().filter(|r| walked(&r.file)) {
+        for e in &r.edges {
+            if base(e) {
+                link(&e.source, &e.target);
+            } else if e.relation == Relation::CASE_OF {
+                link(&e.target, &e.source);
+            }
+        }
+        if has_ext(&r.file, ".swift") {
+            for n in (r.nodes.iter()).filter(|n| !n.label.ends_with("()")) {
+                let v = swift.entry(&n.label).or_default();
+                // ponytail: 16 nodes of one name.
+                if v.len() < 16 && !v.contains(&n.id.as_str()) {
+                    v.push(&n.id);
+                }
+            }
+        }
+    }
+    for ids in swift.values().filter(|v| v.len() > 1) {
+        for a in ids {
+            for b in ids.iter().filter(|b| *b != a) {
+                link(a, b);
+            }
+        }
+    }
+    out
+}
+
 /// D-1230: the functions of a file by id, the labels of its nodes, and the last two segments of
 /// each import, where a type that `import static`, `using static` or `import Obj._` names is.
 struct FileNames<'r> {
     fns: HashSet<&'r str>,
     labels: HashMap<&'r str, &'r str>,
     imported: HashSet<&'r str>,
+    /// The definitions written with a qualifier, out of their class.
+    outline: HashSet<&'r str>,
 }
 
 fn file_names_of(r: &Result) -> FileNames<'_> {
@@ -10684,6 +10763,10 @@ fn file_names_of(r: &Result) -> FileNames<'_> {
         fns: HashSet::default(),
         labels: HashMap::default(),
         imported: HashSet::default(),
+        outline: (r.defs.iter())
+            .filter(|d| !d.owner.is_empty())
+            .map(|d| d.id.as_str())
+            .collect(),
     };
     for n in &r.nodes {
         names.labels.insert(&n.id, &n.label);

@@ -216,3 +216,85 @@ fn plain_calls_of_an_inherited_or_enclosing_method_stay() {
         check(&[(file, src)], &[[from, "calls", to]], &[]);
     }
 }
+
+// Review of #1049: the chain around these can be incomplete, or the link is not `inherits`.
+#[test]
+fn a_call_whose_class_chain_is_wider_than_its_bases_stays() {
+    for (files, from, to) in [
+        (
+            vec![
+                (
+                    "foo.h",
+                    "class Foo { static int clampIt(int v); class Inner { public: void run(); }; };\n",
+                ),
+                (
+                    "foo.cpp",
+                    "#include \"foo.h\"\nint Foo::clampIt(int v) { return v; }\nvoid Foo::Inner::run() { clampIt(1); }\n",
+                ),
+            ],
+            "Inner.run()",
+            "Foo.clampIt()",
+        ),
+        (
+            vec![(
+                "p.cpp",
+                "class Foo { static int clampIt(int v); };\nint Foo::clampIt(int v) { return v; }\nclass Foo::Impl { void run() { clampIt(1); } };\n",
+            )],
+            "Impl.run()",
+            "Foo.clampIt()",
+        ),
+        (
+            vec![(
+                "Op.java",
+                "enum Op { PLUS { int apply(int a) { return check(a); } }; abstract int apply(int a); static int check(int a) { return a; } }\n",
+            )],
+            "PLUS.apply()",
+            ".check()",
+        ),
+        (
+            vec![(
+                "S.scala",
+                "trait Logging { def info(m: String): Unit = {} }\ntrait Service { self: Logging => def go(): Unit = { info(\"x\") } }\n",
+            )],
+            "Service.go()",
+            "Logging.info()",
+        ),
+        (
+            vec![(
+                "M.scala",
+                "class Base { def help(): Unit = {} }\nobject O {\n  class Mid extends Base\n  class Leaf extends Mid { def go(): Unit = { help() } }\n}\n",
+            )],
+            "Leaf.go()",
+            "Base.help()",
+        ),
+        (
+            vec![(
+                "I.scala",
+                "class Ctx { def help(): Unit = {} }\nclass Caller(ctx: Ctx) { import ctx._\n  def go(): Unit = { help() } }\n",
+            )],
+            "Caller.go()",
+            "Ctx.help()",
+        ),
+        (
+            vec![
+                ("Card.swift", "import UIKit\nclass Card: UIView {}\n"),
+                (
+                    "Card+Setup.swift",
+                    "import UIKit\nextension Card { func setup() { pin() } }\nextension UIView { func pin() {} }\n",
+                ),
+            ],
+            ".setup()",
+            ".pin()",
+        ),
+        (
+            vec![(
+                "A.swift",
+                "enum Theme { enum Colors { static let red = make(1)\n static func make(_ v: Int) -> Int { return v } } }\n",
+            )],
+            "Colors",
+            ".make()",
+        ),
+    ] {
+        check(&files, &[[from, "calls", to]], &[]);
+    }
+}

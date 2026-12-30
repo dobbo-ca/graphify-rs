@@ -47,6 +47,24 @@ pub(crate) fn extract_scala(rel: &str, src: &[u8]) -> Option<Result> {
     })
 }
 
+/// The names of the parameters, `val`s and `var`s of a file.
+fn scala_values(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let name = match n.kind() {
+            "parameter" | "class_parameter" => n.child_by_field_name("name"),
+            "val_definition" | "var_definition" => n.child_by_field_name("pattern"),
+            _ => None,
+        };
+        if let Some(name) = name {
+            out.insert(node_text(name, src).into_owned());
+        }
+        stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
+    }
+    out
+}
+
 /// The names of the types this file gives a node: top-level ones and those in braced packages.
 fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::default();
@@ -405,6 +423,15 @@ impl Builder {
         let mut specs: Vec<String> = named.chain(imports.wildcards.clone()).collect();
         specs.sort();
         specs.dedup();
+        // `import ctx._` of a value of the file: its type is not told by the name.
+        let values = scala_values(root, src);
+        let instance = specs.iter().any(|s| {
+            let head = s.split('.').next().unwrap_or_default();
+            head == "this" || values.contains(head)
+        });
+        if instance {
+            specs.push("?".to_string());
+        }
         let tagged = specs.into_iter().map(|s| format!("i {s}"));
         self.res.java_ovl.extend(tagged);
     }
