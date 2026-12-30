@@ -48,7 +48,8 @@ use super::kotlin::kt_upper;
 use super::kotlin_calls::{KtCall, KtSig, kt_classes, kt_file_calls, kt_own, kt_pick, kt_sigs};
 use super::nulllabel_resolve::resolve_null_labels;
 use super::python::{
-    PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_PROP_RECV, py_spec_stem,
+    PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_ORDER_RECV, PY_PROP_RECV,
+    py_spec_stem,
 };
 use super::ruby::{RbConsts, ruby_const_calls};
 use super::rust::{
@@ -7300,6 +7301,26 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if local_recv {
                     c.recv.drain(..PY_LOCAL_RECV.len());
                 }
+                // #1020: only an import of a module of the corpus is ordered against the rest.
+                let mut ordered = String::new();
+                if let Some(rest) = c.recv.strip_prefix(PY_ORDER_RECV)
+                    && let Some((val, recv)) = rest[1..].split_once('\0')
+                {
+                    let module = match val.split_once(':') {
+                        Some((s, n)) => format!("{}.{n}", s.strip_suffix('.').unwrap_or(s)),
+                        None => val.to_string(),
+                    };
+                    let inside = !resolve_py_module(&r.file, &module, corpus).is_empty();
+                    if rest.starts_with('-') {
+                        // `import x as M` names a module wherever `x` is.
+                        if inside || !val.contains(':') && val != recv {
+                            continue;
+                        }
+                    } else if inside {
+                        ordered = format!("{val}:");
+                    }
+                    c.recv = recv.to_string();
+                }
                 // D-236: a parameter a fixture may fill. #861: or a fresh instance.
                 let mut fixture = String::new();
                 let made = c.recv.starts_with(PY_CTOR_RECV);
@@ -7561,7 +7582,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 }
                 // A Python import names the module of the receiver, or the module and name of
                 // a bare callee.
-                let cm = r.call_mods.get(i).map_or("", String::as_str);
+                let cm = match ordered.as_str() {
+                    "" => r.call_mods.get(i).map_or("", String::as_str),
+                    m => m,
+                };
                 if !cm.is_empty() {
                     let trimmed = cm.strip_suffix(':').unwrap_or(cm);
                     let (spec, name, from) = match trimmed.split_once(':') {

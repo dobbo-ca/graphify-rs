@@ -123,6 +123,10 @@ pub(crate) const PY_NESTED_RECV: &str = "\x00pn:";
 /// function around the call binds: it is not the class of that name.
 pub(crate) const PY_LOCAL_RECV: &str = "\x00pl:";
 
+/// #1020: before a receiver that a module import and another statement bind: `+` or `-`, what the
+/// import binds, NUL, the receiver (`py_reordered`).
+pub(crate) const PY_ORDER_RECV: &str = "\x00po:";
+
 /// D-236: the mark on an untouched, unannotated parameter of a pytest test or fixture; the
 /// resolver binds it through the class the visible fixture of that name gives, or to nothing.
 pub(crate) const PY_FIXTURE_RECV: &str = "\x00fx:";
@@ -164,7 +168,7 @@ struct Py<'t> {
     /// Go `pyMods`: `None` is Go's nil map (a star import).
     py_mods: Option<HashMap<String, PyImported>>,
     /// #1020: see [`py_reordered`].
-    py_reordered: HashMap<String, Option<String>>,
+    py_reordered: HashMap<String, (bool, String)>,
     /// D-364: the `import a.b` paths of the module.
     py_paths: PyPaths,
     /// D-366: (start of an import, name) -> the `lost` of its alias, when not 0.
@@ -1233,15 +1237,18 @@ impl<'t> Py<'t> {
                 // D-364: a local value, never the module or class of that name.
                 let first = recv.split('.').next().unwrap_or("").to_string();
                 let hidden = py_shadowed(&recv_shadows, &first, c.at as usize);
-                let (mut val, in_fn) = imported(&c.caller, &recv, hidden);
+                let (val, in_fn) = imported(&c.caller, &recv, hidden);
                 // #1020: statement order says whether `M` is still the module.
                 if !hidden
                     && !in_fn
+                    && !c.prop
                     && val.is_empty()
-                    && let Some(module) = self.py_reordered.get(&recv)
+                    && let Some((stays, module)) = self.py_reordered.get(&recv)
                 {
-                    let Some(module) = module else { continue };
-                    val.clone_from(module);
+                    let stays = if *stays { '+' } else { '-' };
+                    let recv = format!("{PY_ORDER_RECV}{stays}{module}\0{recv}");
+                    self.b.call_recv(&c.caller, &c.callee, &recv, c.loc);
+                    continue;
                 }
                 if c.prop && !val.is_empty() {
                     continue;
@@ -3052,38 +3059,43 @@ fn py_modules(
     Some((mods, left_out))
 }
 
-/// #1020 (upstream `_python_import_rebound`): what `M.f()` means for a capitalised name `M` that
-/// a module import and another statement of the module bind. `Some` is the module, as the import
-/// is what leaves `M` bound; `None` is no call, as either may be bound or what rebinds it is no
-/// class or def. A name not in the map binds as any receiver does.
+/// #1020 (upstream `_python_import_rebound`): what `M.f()` can mean for a capitalised name `M`
+/// that an `import x` or a `from p import x as M` binds and another statement of the module binds
+/// too. `(true, val)`: the import is what leaves `M` bound. `(false, val)`: either may be bound, or
+/// what rebinds it is no class or def. The resolver knows whether `val` is a module of the corpus.
+/// A name not in the map binds as any receiver does, as a class that a from-import names.
 fn py_reordered(
     imports: HashMap<String, String>,
     bindings: &HashMap<String, Vec<PyBinding>>,
-) -> HashMap<String, Option<String>> {
+) -> HashMap<String, (bool, String)> {
     let mut out = HashMap::default();
     for (name, val) in imports {
         let Some(all) = bindings.get(&name) else {
             continue;
         };
-        if !name.starts_with(gostd::unicode::is_upper) {
+        // `from m import Engine` binds what `m` calls `Engine`, most often a class.
+        if !name.starts_with(gostd::unicode::is_upper)
+            || val.split_once(':').is_some_and(|(_, n)| n == name)
+        {
             continue;
         }
         let one = |all: Vec<PyBinding>| py_lost_imports(&HashMap::from_iter([(name.clone(), all)]));
         let lost = one(all.clone());
         let of = |b: &PyBinding| lost.get(&(b.at, name.clone())).copied();
         if all.iter().any(|b| b.import && of(b).is_none()) {
-            out.insert(name, Some(val));
+            out.insert(name, (true, val));
             continue;
         }
         // Rebound only in another branch than the import's: either may be bound.
-        let branch = all.iter().filter(|b| of(b) == Some(PY_REBOUND)).any(|i| {
-            let same = all.iter().filter(|b| !i.place.other_branch(&b.place));
-            !one(same.cloned().collect()).contains_key(&(i.at, name.clone()))
-        });
-        let last = all.iter().max_by_key(|b| b.at);
+        // ponytail: each import reads every binding again, so not for a name bound over 64 times.
+        let branch = all.len() <= 64
+            && all.iter().filter(|b| of(b) == Some(PY_REBOUND)).any(|i| {
+                let same = all.iter().filter(|b| !i.place.other_branch(&b.place));
+                !one(same.cloned().collect()).contains_key(&(i.at, name.clone()))
+            });
         let rebound = all.iter().all(|b| !b.import || of(b) == Some(PY_REBOUND));
-        if branch || rebound && !last.is_some_and(|b| b.class || b.def) {
-            out.insert(name, None);
+        if branch || rebound && !all.iter().any(|b| b.class || b.def) {
+            out.insert(name, (false, val));
         }
     }
     out

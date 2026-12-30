@@ -4,6 +4,8 @@
 use crate::extract::{file_from_bytes, resolve};
 use crate::model::Relation;
 
+const SVC: &str = "class M:\n    @staticmethod\n    def run():\n        return 3\n\nclass C(M):\n    @staticmethod\n    def run():\n        return 4\n";
+
 /// The files that hold the targets of the `calls` edges of `use()`.
 fn callees(head: &str) -> Vec<String> {
     crate::extract::kinds::register_kinds();
@@ -14,6 +16,7 @@ fn callees(head: &str) -> Vec<String> {
         ("M.py", run),
         ("pkg/__init__.py", ""),
         ("pkg/mathlib.py", run),
+        ("svc.py", SVC),
         ("caller.py", &src),
     ];
     let results: Vec<_> = srcs
@@ -82,4 +85,45 @@ fn a_branch_or_an_assignment_gives_no_edge() {
     ] {
         assert_eq!(callees(&head), Vec::<String>::new(), "{head}");
     }
+}
+
+// A from-import of a class is a class reference, not a module: order drops no edge.
+#[test]
+fn a_rebound_class_import_keeps_its_call() {
+    let class = indented();
+    for head in [
+        "from svc import M\nfrom tracing import trace\nM = trace(M)\n".to_string(),
+        "if x:\n    from svc import M\nelse:\n    M = object\n".into(),
+        format!("if x:\n    from enum import M\nelse:\n{class}"),
+        format!("if x:\n    from svc import M as M\nelse:\n{class}"),
+    ] {
+        assert_eq!(callees(&head).len(), 1, "{head}");
+    }
+    let head = format!("if x:\n    from svc import C as M\nelse:\n{class}");
+    assert_eq!(callees(&head).len(), 1, "{head}");
+}
+
+// With no module of the corpus behind the import, the local class is what can be called.
+#[test]
+fn an_external_import_leaves_the_fallback_class() {
+    for head in [
+        format!(
+            "try:\n    import _fast as M\nexcept ImportError:\n{}",
+            indented()
+        ),
+        format!("{CLASS}\nimport _fast as M\n"),
+    ] {
+        assert_eq!(callees(&head), ["caller.py"], "{head}");
+    }
+}
+
+#[test]
+fn many_rebound_imports_are_not_quadratic() {
+    let head = format!(
+        "{}M = 1\n",
+        "if x:\n    import mathlib as M\n".repeat(20_000)
+    );
+    let start = std::time::Instant::now();
+    assert_eq!(callees(&head), Vec::<String>::new());
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
