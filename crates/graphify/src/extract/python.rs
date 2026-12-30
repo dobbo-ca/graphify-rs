@@ -3172,10 +3172,10 @@ struct PyPlace {
 impl PyPlace {
     /// Whether `other` is in another branch of an `if` or `match` around this place.
     fn other_branch(&self, other: &Self) -> bool {
-        self.parts.iter().any(|&(st, own)| {
-            matches!(own, PyPart::Branch(_))
-                && (other.parts.iter()).any(|&(o, part)| o == st && part != own)
-        })
+        // Both run outermost first, and past the first difference no statement is shared (#1048).
+        (self.parts.iter().zip(&other.parts))
+            .find(|(a, b)| a != b)
+            .is_some_and(|(&(st, own), &(o, _))| st == o && matches!(own, PyPart::Branch(_)))
     }
 }
 

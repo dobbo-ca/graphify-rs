@@ -183,6 +183,9 @@ pub(super) const CASES: &[Case] = &[
             ),
         ],
         want: &[
+            // #1036: `new T()` inside `T`, as upstream.
+            "Local.Create()[M.cs] -> Local[M.cs] EXTRACTED 1",
+            "M.Clone()[M.cs] -> M[M.cs] EXTRACTED 1",
             "M.NoParam()[M.cs] -> Piece[K.cs] INFERRED 0.85",
             // In-file bare calls stay INFERRED in Go.
             "M.Order()[M.cs] -> M.Helper()[M.cs] EXTRACTED 1",

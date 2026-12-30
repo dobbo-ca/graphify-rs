@@ -261,3 +261,55 @@ fn test_cs_global_qualified_new_with_two_copies() {
     assert_eq!(calls.len(), 2, "{:?}", x.edges);
     assert!(calls.iter().all(|(s, t)| s == t), "{calls:?}");
 }
+
+#[test]
+fn test_cs_new_of_the_type_around_the_caller() {
+    let half =
+        "namespace Alpha { public partial class Half { public void Make() { new Half(); } } }\n";
+    let app = "namespace Alpha { public class Service { public static Service I = new Service(); public Service() {} public void Create() { var s = new Service(); } public static Service Of() => new(); class Inner { void M() { new Inner(); } } } }\nnamespace Beta { public class Service { public void Create() { var s = new Service(); } } }\n";
+    let e = cs_call_edges(&[("App.cs", app), ("A.cs", half), ("B.cs", half)]);
+    assert!(
+        has(&e, "Service.Create()[App.cs]", "Service[App.cs]"),
+        "{e:?}"
+    );
+    assert!(!has(&e, "Service[App.cs]", "Service[App.cs]"), "{e:?}");
+    assert!(has(&e, "Half.Make()[A.cs]", "Half[A.cs]"), "{e:?}");
+    let x = run(&[("App.cs", app)]);
+    let types: Vec<_> = x.nodes.iter().filter(|n| n.label == "Service").collect();
+    for ty in &types {
+        let made = x.edges.iter().filter(|c| {
+            c.relation.as_str() == "calls"
+                && c.target == ty.id
+                && x.nodes.iter().any(|n| {
+                    n.id == c.source
+                        && n.label == "Service.Create()"
+                        && n.source_location == ty.source_location
+                })
+        });
+        assert_eq!(made.count(), 1, "{:?}", x.edges);
+    }
+}
+
+#[test]
+fn test_cs_fields_are_per_namespace() {
+    let app = "namespace Alpha { public class A { public void Run() {} } public class Base { protected A _b; } public class Service : Base { A _x; void Go() { _x.Run(); _y.Run(); _b.Run(); } } }\nnamespace Beta { public class B { public void Run() {} } public class Base { protected B _b; } public class Service : Base { B _y; void Go() { _y.Run(); _x.Run(); _b.Run(); } } }\nnamespace Gamma { public class Far : Beta.Base { void Go() { _b.Run(); } } }\n";
+    let x = run(&[("App.cs", app)]);
+    let node = |id| x.nodes.iter().find(|n| n.id == id).expect("node");
+    let mut got: Vec<_> = x
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "calls")
+        .map(|e| (node(e.source), node(e.target)))
+        .map(|(s, t)| format!("{} {} {}", s.source_location, s.label, t.label))
+        .collect();
+    got.sort();
+    got.dedup();
+    assert_eq!(
+        got,
+        [
+            "L1 Service.Go() A.Run()",
+            "L2 Service.Go() B.Run()",
+            "L3 Far.Go() B.Run()"
+        ]
+    );
+}

@@ -891,10 +891,6 @@ impl CsIndex<'_> {
             let prefix = recv.strip_prefix("new").unwrap_or(recv);
             let prefix = prefix.strip_prefix(' ').unwrap_or(prefix);
             let (t, conf) = self.bind_new(m, file, callee, prefix, enc);
-            if t == enc {
-                // Upstream's contains edge wins.
-                return (String::new(), conf);
-            }
             return (t, conf);
         } else if let Some(which) = recv.strip_prefix("ctor ") {
             // D-127: `: this(args)` of a constructor, `: base(args)` when there is one base.

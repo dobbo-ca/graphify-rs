@@ -59,7 +59,7 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
             ns_twins: HashSet::default(),
         };
         let ifaces = cs_interface_names(root, src);
-        ex.cs_collect(root, &ifaces);
+        ex.cs_collect(root, &ifaces, String::new());
         // A nested namesake shares this node upstream.
         for key in ex.fields.keys() {
             let name = key.split_once('`').map_or(key.as_str(), |(n, _)| n);
@@ -144,10 +144,12 @@ struct Ex<'a> {
     src: &'a [u8],
     /// Go `csNested`: the names of the types nested in a type of the file.
     nested: HashSet<String>,
-    /// Go `csFields`: the field table of each top-level type, keyed by `cs_arity_key`.
-    fields: HashMap<String, HashMap<String, String>>,
-    /// Go `csSupers`: the inherits bases of each top-level type, keyed by `cs_arity_key`.
-    supers: HashMap<String, Vec<String>>,
+    /// Go `csFields`: the field table of each top-level type, by `cs_arity_key`, then by
+    /// namespace (#1037).
+    fields: HashMap<String, HashMap<String, HashMap<String, String>>>,
+    /// Go `csSupers`: the inherits bases of each top-level type, keyed as `fields`, each as
+    /// (the qualifier it is written with, its `cs_arity_key`).
+    supers: HashMap<String, HashMap<String, Vec<(String, String)>>>,
     /// Go `csOwnNested`: the nested types of the type whose methods are walked.
     own_nested: HashSet<String>,
     /// Go `csGen`.
@@ -231,7 +233,7 @@ impl Ex<'_> {
 
     /// Go `csCollect`: records the nested type names and the field table and inherits bases of
     /// each top-level type, before any call is typed: a base may come later in the file.
-    fn cs_collect(&mut self, n: Node<'_>, ifaces: &HashSet<String>) {
+    fn cs_collect(&mut self, n: Node<'_>, ifaces: &HashSet<String>, mut ns: String) {
         let src = self.src;
         for c in kids(n) {
             match c.kind() {
@@ -239,7 +241,8 @@ impl Ex<'_> {
                     cs_nested_types(c, src, &mut self.nested);
                     let tps = cs_type_params(c, &HashSet::default(), src);
                     let name = cs_arity_key(&field_text(c, "name", src), tps.len());
-                    let table = self.fields.entry(name.clone()).or_default();
+                    let spaces = self.fields.entry(name.clone()).or_default();
+                    let table = spaces.entry(ns.clone()).or_default();
                     for l in kids(c) {
                         if l.kind() != "parameter_list" {
                             continue;
@@ -272,14 +275,21 @@ impl Ex<'_> {
                             {
                                 an = q;
                             }
-                            self.supers
-                                .entry(name.clone())
+                            let qual = if bn.kind() == "qualified_name" {
+                                field_text(bn, "qualifier", src).replace(' ', "\t")
+                            } else {
+                                String::new()
+                            };
+                            let spaces = self.supers.entry(name.clone()).or_default();
+                            spaces
+                                .entry(ns.clone())
                                 .or_default()
-                                .push(cs_arity_key(&base, cs_type_arg_list(an).len()));
+                                .push((qual, cs_arity_key(&base, cs_type_arg_list(an).len())));
                         }
                     }
                     if let Some(body) = c.child_by_field_name("body") {
-                        let table = self.fields.entry(name).or_default();
+                        let spaces = self.fields.entry(name).or_default();
+                        let table = spaces.entry(ns.clone()).or_default();
                         for m in kids(body) {
                             cs_field(table, m, &tps, src);
                         }
@@ -287,38 +297,79 @@ impl Ex<'_> {
                 }
                 "namespace_declaration" => {
                     if let Some(body) = c.child_by_field_name("body") {
-                        self.cs_collect(body, ifaces);
+                        self.cs_collect(body, ifaces, cs_namespace(&ns, c, src));
                     }
                 }
-                "file_scoped_namespace_declaration" => self.cs_collect(c, ifaces),
+                "file_scoped_namespace_declaration" => {
+                    // Members follow as siblings, not children (as in `cs_items`).
+                    ns = cs_namespace(&ns, c, src);
+                    self.cs_collect(c, ifaces, ns.clone());
+                }
                 _ => {}
             }
         }
     }
 
-    /// Go `csFieldsUp`: merges the field tables of type `name` and its bases in this file,
-    /// nearest first.
-    fn cs_fields_up(&self, name: &str) -> HashMap<String, String> {
+    /// Go `csFieldsUp`: merges the field tables of type `name` of the namespace `ns` and its
+    /// bases in this file, nearest first.
+    fn cs_fields_up(&self, ns: &str, name: &str) -> HashMap<String, String> {
         let mut merged: HashMap<String, String> = HashMap::default();
-        let mut seen: HashSet<String> = HashSet::default();
-        let mut queue: Vec<String> = vec![name.to_string()];
+        let mut seen: HashSet<(&str, &str)> = HashSet::default();
+        let mut queue: Vec<(&str, &str)> = vec![(ns, name)];
         let mut i = 0;
         while i < queue.len() {
-            let q = queue[i].clone();
+            let (ns, q) = queue[i];
             i += 1;
-            if !seen.insert(q.clone()) {
+            if !seen.insert((ns, q)) {
                 continue;
             }
-            if let Some(t) = self.fields.get(&q) {
+            if let Some(t) = self.fields.get(q).and_then(|m| m.get(ns)) {
                 for (k, v) in t {
                     merged.entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
-            if let Some(s) = self.supers.get(&q) {
-                queue.extend(s.iter().cloned());
+            for (qual, base) in self
+                .supers
+                .get(q)
+                .and_then(|m| m.get(ns))
+                .into_iter()
+                .flatten()
+            {
+                queue.extend(
+                    self.cs_base_spaces(ns, qual, base)
+                        .into_iter()
+                        .map(|at| (at, base.as_str())),
+                );
             }
         }
         merged
+    }
+
+    /// #1037: the namespaces of this file whose type `base`, written `qual.base` in the namespace
+    /// `ns`, can be: the nearest one around `ns`, else each that declares it (a `using` picks).
+    fn cs_base_spaces(&self, ns: &str, qual: &str, base: &str) -> Vec<&str> {
+        let Some(spaces) = self.fields.get(base) else {
+            return Vec::new();
+        };
+        let global = qual.strip_prefix("global::");
+        let qual = global.unwrap_or(qual);
+        let mut around = if global.is_some() { "" } else { ns };
+        // ponytail: 64 levels and 8 namespaces, so that a hostile file costs no more per base.
+        for _ in 0..64 {
+            let at = match (around, qual) {
+                (a, "") => a.to_string(),
+                ("", q) => q.to_string(),
+                (a, q) => format!("{a}.{q}"),
+            };
+            if let Some((at, _)) = spaces.get_key_value(&at) {
+                return vec![at];
+            }
+            if around.is_empty() {
+                break;
+            }
+            around = around.rfind('.').map_or("", |i| &around[..i]);
+        }
+        spaces.keys().take(8).map(String::as_str).collect()
     }
 
     /// Go `csItems`: handles each declaration directly under `n` (a compilation_unit, a
@@ -520,7 +571,7 @@ impl Ex<'_> {
         }
         self.cur_key = key.clone();
         self.b.nested.scope = name.clone();
-        let fields = self.cs_fields_up(&key);
+        let fields = self.cs_fields_up(ns, &key);
         let mut nested = HashSet::default();
         cs_nested_types(n, src, &mut nested);
         let skip = cs_type_params(n, &nested, src);
@@ -528,7 +579,8 @@ impl Ex<'_> {
         self.own_nested = nested.clone();
         let mut entry = format!("{type_id} {ns}");
         let empty = HashMap::default();
-        let own = self.fields.get(&key).unwrap_or(&empty);
+        let own = self.fields.get(&key).and_then(|m| m.get(ns));
+        let own = own.unwrap_or(&empty);
         let mut keys: Vec<String> = own
             .iter()
             .filter(|(k, v)| !k.ends_with("{}") && !nested.contains(*v) && !v.starts_with('*'))

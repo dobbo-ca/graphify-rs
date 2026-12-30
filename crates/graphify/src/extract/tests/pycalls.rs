@@ -69,3 +69,20 @@ fn test_py_calls_one_walk() {
         );
     }
 }
+
+#[test]
+fn other_branch_is_linear_in_the_nesting_depth() {
+    let at = |last: u32| super::PyPlace {
+        type_only: false,
+        parts: (0..20_000)
+            .map(|st| (st, super::PyPart::Branch(0)))
+            .chain([(20_000, super::PyPart::Branch(last))])
+            .collect(),
+    };
+    let (a, b) = (at(1), at(2));
+    let start = std::time::Instant::now();
+    for _ in 0..200 {
+        assert!(a.other_branch(&b) && !a.other_branch(&a));
+    }
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+}
