@@ -13,7 +13,8 @@ use arborist::Node;
 use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{
-    Excluded, blank_decl_macros, blank_define_comments, cond_views, find, has_cuda_specifier,
+    Excluded, blank_decl_macros, blank_define_comments, blank_qml_macros, cond_views, find,
+    has_cuda_specifier,
 };
 use super::extract::{Def, Result};
 use super::lua::first_named;
@@ -109,6 +110,9 @@ struct LateField {
 pub(crate) fn extract_cpp(rel: &str, src: &[u8]) -> Option<Result> {
     let mut src = blank_cpp_export_macros(src);
     if let Some(b) = blank_decl_macros(&src) {
+        src = b;
+    }
+    if let Some(b) = blank_qml_macros(&src) {
         src = b;
     }
     if let Some(b) = blank_define_comments(&src) {

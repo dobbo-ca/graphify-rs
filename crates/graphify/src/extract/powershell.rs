@@ -1,4 +1,4 @@
-//! Port of upstream `extractors/powershell.py` (0.9.133): functions, classes, methods, enums,
+//! Port of upstream `extractors/powershell.py` (0.9.134): functions, classes, methods, enums,
 //! `using` / `Import-Module` / dot-source imports and calls of a `.ps1` or `.psm1` file, and the
 //! module dependencies of a `.psd1` manifest.
 //!
@@ -53,6 +53,49 @@ fn children<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
     let mut out = Vec::new();
     n.children(&mut out);
     out.into_iter()
+}
+
+/// `name` without a leading `global:`, `local:`, `script:` or `private:`, when a name follows:
+/// `function script:Foo` declares `Foo`. Any other prefix (`env:`) stays.
+fn unscoped(name: &str) -> &str {
+    match name.split_once(':') {
+        Some((scope, rest))
+            if !rest.is_empty()
+                && ["global", "local", "script", "private"]
+                    .iter()
+                    .any(|s| scope.eq_ignore_ascii_case(s)) =>
+        {
+            rest
+        }
+        _ => name,
+    }
+}
+
+fn is_global(name: &str) -> bool {
+    name.get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("global:"))
+}
+
+/// The lowercased names of the script-scope functions of the file level: not those a function,
+/// class or script block declares, which a bare call at file level cannot reach.
+fn file_level_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::default();
+    walk(Some(root), |n| match n.kind() {
+        "function_statement" => {
+            if let Some(name) = child(n, "function_name") {
+                let name = node_text(name, src);
+                if !is_global(&name) {
+                    out.insert(to_lower(unscoped(&name)));
+                }
+            }
+            false
+        }
+        "class_statement" => false,
+        "command" => child(n, "command_name")
+            .is_some_and(|c| NAMED_BLOCKS.contains(&to_lower(&node_text(c, src)).as_str())),
+        _ => true,
+    });
+    out
 }
 
 fn body_of(n: Node<'_>) -> Option<Node<'_>> {
@@ -160,6 +203,7 @@ struct Scope {
 /// The declarations and imports of the file. One walk, no recursion: functions nest without limit.
 fn declare<'t>(b: &mut Builder, d: &mut Decls<'t>, root: Node<'t>, src: &[u8]) {
     let mut scopes: Vec<Scope> = Vec::new();
+    let script_names = file_level_names(root, src);
     walk(Some(root), |n| {
         let (start, end) = (n.start_byte(), n.end_byte());
         while scopes.last().is_some_and(|s| s.end <= start) {
@@ -177,9 +221,14 @@ fn declare<'t>(b: &mut Builder, d: &mut Decls<'t>, root: Node<'t>, src: &[u8]) {
                 let Some(name) = child(n, "function_name") else {
                     return false;
                 };
-                let name = node_text(name, src);
-                let id = b.plain_id(&[&name]);
-                b.def(&id, &name, &format!("{name}()"), line(n));
+                let written = node_text(name, src);
+                let mut name = unscoped(&written);
+                // `function global:Foo` beside a script-scope `Foo` is a function of its own.
+                if is_global(&written) && script_names.contains(&to_lower(name)) {
+                    name = &written;
+                }
+                let id = b.plain_id(&[name]);
+                b.def(&id, name, &format!("{name}()"), line(n));
                 let Some(body) = body_of(n) else {
                     return false;
                 };
@@ -430,12 +479,14 @@ fn calls(
             "command" => {
                 if let Some(name) = child(n, "command_name") {
                     let name = node_text(name, src);
-                    let lower = to_lower(&name);
+                    let bare = unscoped(&name);
+                    let lower = to_lower(bare);
                     if !SKIP.contains(&lower.as_str()) {
-                        match labels.get(&lower) {
+                        // `global:Foo` reaches a `global:Foo` kept as a node of its own.
+                        match labels.get(&to_lower(&name)).or_else(|| labels.get(&lower)) {
                             Some(t) if t != caller => edge(b, t, line(n)),
                             Some(_) => {}
-                            None => b.call(caller, &name, line(n)),
+                            None => b.call(caller, bare, line(n)),
                         }
                     }
                 }

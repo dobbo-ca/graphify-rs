@@ -291,6 +291,93 @@ impl<'a> Excluded<'a> {
     }
 }
 
+/// Qt's QML registration macros, after `QML_`.
+const QML_MACROS: [&[u8]; 21] = [
+    b"ADDED_IN_MINOR_VERSION",
+    b"ANONYMOUS",
+    b"ATTACHED",
+    b"CONSTRUCTIBLE_VALUE",
+    b"CUSTOMPARSER",
+    b"ELEMENT",
+    b"EXTENDED",
+    b"EXTENDED_NAMESPACE",
+    b"FOREIGN",
+    b"FOREIGN_NAMESPACE",
+    b"IMPLEMENTS_INTERFACES",
+    b"INTERFACE",
+    b"NAMED_ELEMENT",
+    b"NAMESPACE_EXTENDED",
+    b"REMOVED_IN_MINOR_VERSION",
+    b"SEQUENTIAL_CONTAINER",
+    b"SINGLETON",
+    b"STRUCTURED_VALUE",
+    b"UNAVAILABLE",
+    b"UNCREATABLE",
+    b"VALUE_TYPE",
+];
+
+/// The length of the QML macro that stands alone at the start of `line`, with its indent, its
+/// argument list and a `;`.
+fn qml_macro_len(line: &[u8]) -> Option<usize> {
+    let blank = |mut i: usize| {
+        while matches!(line.get(i), Some(b' ' | b'\t')) {
+            i += 1;
+        }
+        i
+    };
+    let start = blank(0);
+    let rest = line[start..].strip_prefix(b"QML_")?;
+    let word = rest.iter().take_while(|&&c| is_word(c)).count();
+    if !QML_MACROS.contains(&&rest[..word]) {
+        return None;
+    }
+    let mut end = start + 4 + word;
+    // One argument list on the line, with no nested parentheses outside strings.
+    let open = blank(end);
+    if line.get(open) == Some(&b'(') {
+        let mut i = open + 1;
+        loop {
+            match line.get(i)? {
+                b')' => break,
+                b'(' => return None,
+                b'"' => {
+                    i += 1;
+                    while *line.get(i)? != b'"' {
+                        i += if line[i] == b'\\' { 2 } else { 1 };
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        end = i + 1;
+    }
+    let semi = blank(end);
+    if line.get(semi) == Some(&b';') {
+        end = semi + 1;
+    }
+    let tail = &line[blank(end)..];
+    (matches!(tail, b"" | b"\r") || tail.starts_with(b"//") || tail.starts_with(b"/*"))
+        .then_some(end)
+}
+
+/// Blanks Qt's `QML_*` registration macros (upstream #6339): with no `;` after them the grammar
+/// can lose the enclosing class. `None` when nothing is blanked.
+pub(crate) fn blank_qml_macros(src: &[u8]) -> Option<Vec<u8>> {
+    let mut out: Option<Vec<u8>> = None;
+    let mut ex = Excluded::new(src);
+    let mut at = 0;
+    for line in src.split(|&c| c == b'\n') {
+        if let Some(len) = qml_macro_len(line)
+            && !ex.has(at)
+        {
+            out.get_or_insert_with(|| src.to_vec())[at..at + len].fill(b' ');
+        }
+        at += line.len() + 1;
+    }
+    out
+}
+
 /// The execution and memory space specifiers of CUDA, which the C++ grammar reads as a type or as
 /// the name of a field (`__device__ __forceinline__ int id()` was a field `__forceinline__`).
 const CUDA_SPECIFIERS: [&[u8]; 8] = [
