@@ -1471,6 +1471,7 @@ impl CsIndex<'_> {
         caller: &str,
         name: &str,
         argc: usize,
+        nothing: &mut bool,
     ) -> Option<(Vec<String>, bool)> {
         let (key, dir) = (cs_key(name), path::dir(file));
         let mut enc = self.enc(caller);
@@ -1558,6 +1559,8 @@ impl CsIndex<'_> {
             }
             enc = text(self.owner, enc);
         }
+        // Every type around the call was read; one past the bound was not.
+        *nothing = around.len() < 64;
         None
     }
 

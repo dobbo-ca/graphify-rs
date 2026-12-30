@@ -52,7 +52,7 @@ use super::python::{
     PY_CTOR_RECV, PY_FIXTURE_RECV, PY_LOCAL_RECV, PY_NESTED_RECV, PY_ORDER_RECV, PY_PROP_RECV,
     py_spec_stem,
 };
-use super::ruby::{RbConsts, ruby_const_calls};
+use super::ruby::{RB_CLASS_RECV, RB_NEW_RECV, RbConsts, ruby_const_calls};
 use super::rust::{
     RS_DEREF_TYPES, RS_FREE, RS_GENERIC, RS_LITERAL_RECV, RS_LOCAL_RECV, RS_MACRO_ARG_RECV,
     RS_MACRO_RECV, RS_MADE, RS_MODULE_RECV, RS_OTHER_DEREF, RS_POINTER, RS_POINTER_METHODS,
@@ -2642,6 +2642,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             bs.push(base);
         }
     }
+    let walk_supers = related_supers(results, &supers, &inherit);
+    let same_name = swift_same_name(results);
     // D-394: the bases that the calls of nested Kotlin types follow: a Java one only when its name
     // as written is that type, else it is outside the corpus.
     let (mut kt_supers, mut kt_open) = (Cow::Borrowed(&supers), Cow::Borrowed(&open_super));
@@ -2985,6 +2987,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         methods: &methods,
         typed_methods: &typed_methods,
         supers: &supers,
+        walk_supers: &walk_supers,
+        same_name: &same_name,
         open_super: &open_super,
         kt_supers: &kt_supers,
         kt_open: &kt_open,
@@ -3121,7 +3125,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     // D-248 (upstream build.py): a specific relation on the pair wins over `uses`.
     push_unlinked(&mut edges, py_uses);
     // D-266, #928: `Repo.new` calls the class, `App::Repo.find` its method; upstream adds it only to a pair that has no edge.
-    push_unlinked(&mut edges, ruby_const_calls(results));
+    push_unlinked(&mut edges, ruby_const_calls(results, &supers, &open_super));
     // A method whose type is in the sibling file of the same stem.
     let mut owned: Vec<Edge> = Vec::new();
     for r in results {
@@ -6251,6 +6255,10 @@ struct Binder<'a, 'j> {
     /// `methods` plus the method nodes of interfaces (no defs): for typed receivers only.
     typed_methods: &'a NamesIn,
     supers: &'a HashMap<String, Vec<String>>,
+    /// D-1230: see [`swift_same_name`].
+    same_name: &'a HashMap<String, Vec<String>>,
+    /// D-1230: see [`related_supers`].
+    walk_supers: &'a HashMap<String, Vec<String>>,
     open_super: &'a HashSet<String>,
     /// D-394: the two for the calls of nested Kotlin types.
     kt_supers: &'a HashMap<String, Vec<String>>,
@@ -6430,6 +6438,55 @@ impl<'a, 'j> Binder<'a, 'j> {
             k = self.class_around(k);
         }
         k
+    }
+
+    /// D-1230 (#995): the method `name` of `caller` (a type, for an initializer), of its class or
+    /// of a base of it, else of each class around it and its bases ("" when none is found). Then
+    /// every type related to the caller, and whether that set is surely all of them.
+    fn lexical<'k>(
+        &'k self,
+        caller: &'k str,
+        name: &str,
+        fits: &dyn Fn(&str) -> bool,
+    ) -> (String, HashSet<&'k str>, bool) {
+        let mut tgt = String::new();
+        let mut k = caller;
+        // Bounded so ids that own each other can't hang.
+        for _ in 0..64 {
+            if k.is_empty() || !tgt.is_empty() {
+                break;
+            }
+            let sets = [self.nested, self.stubs];
+            let (m, s, o) = (self.methods, self.walk_supers, self.open_super);
+            tgt = self_target_where(k, name, false, m, s, o, sets, fits);
+            // A base outside the corpus can declare the name: no class around is surely meant.
+            if tgt.is_empty() && open_jvm_chain(k, s, o).is_some() {
+                break;
+            }
+            k = self.class_around(k);
+        }
+        let mut related: HashSet<&'k str> = HashSet::default();
+        let mut complete = true;
+        let mut todo = vec![caller];
+        while let Some(c) = todo.pop() {
+            if c.is_empty() || related.contains(c) {
+                continue;
+            }
+            // ponytail: past 256 types the set is not all of them.
+            if related.len() == 256 {
+                complete = false;
+                break;
+            }
+            related.insert(c);
+            // `dir\0Name`: a C++ class that only an out-of-line definition names.
+            complete &= !c.contains('\0') && !self.open_super.contains(c);
+            let bases = ids(self.walk_supers, c);
+            complete &= bases.len() <= 256;
+            todo.extend(bases.iter().take(256).map(String::as_str));
+            todo.extend(ids(self.same_name, c).iter().map(String::as_str));
+            todo.push(self.class_around(c));
+        }
+        (tgt, related, complete)
     }
 
     /// D-242: a bare call in an anonymous class names a method of that class, else of its base,
@@ -7229,6 +7286,8 @@ impl<'a, 'j> Binder<'a, 'j> {
             let js_bound = || js_bound.get_or_init(|| self.jm().bound(r));
             let js_outside: OnceCell<HashSet<String>> = OnceCell::new();
             let sh_scopes: OnceCell<[ShReach<'_>; 3]> = OnceCell::new();
+            // D-1230: see `FileNames`.
+            let file_names: OnceCell<FileNames<'_>> = OnceCell::new();
             let sym_imp = |id: &str| {
                 named
                     .get_or_init(|| js_bound().values().cloned().collect())
@@ -7489,6 +7548,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                         None => orig.to_string(),
                     };
                     c.recv = recv;
+                }
+                // D-1231: `ruby_const_calls` binds a typed Ruby receiver, by its class only.
+                if c.recv.starts_with(RB_NEW_RECV) || c.recv == RB_CLASS_RECV {
+                    continue;
                 }
                 // resolve_java_chains binds these.
                 if java && c.recv.starts_with('#') {
@@ -8685,6 +8748,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                     }
                     // D-127: a bare C# call picks among overloads by its argument count.
                     let mut cs_bare = None;
+                    // D-1230: C# name lookup read the whole chain, and no type of it has the name.
+                    let mut cs_nothing = false;
                     if c.recv.is_empty()
                         && let Some(n) = argc
                         && equal_fold(lang_ext(&r.file), ".cs")
@@ -8699,7 +8764,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                             all = Cow::Owned(k);
                         }
                         // D-252, D-392: the methods C# name lookup finds; none is no other's.
-                        cs_bare = self.cs.bare(&r.file, &c.caller_id, &c.callee, n);
+                        cs_bare =
+                            self.cs
+                                .bare(&r.file, &c.caller_id, &c.callee, n, &mut cs_nothing);
                         if let Some((ids, true)) = &cs_bare
                             && ids.len() == 1
                         {
@@ -8809,6 +8876,106 @@ impl<'a, 'j> Binder<'a, 'j> {
                             && !contains(ids2(self.local, text(id_file, &tgt), &c.callee), &tgt)
                         {
                             tgt.clear();
+                        }
+                    }
+                    // D-1230 (#995): a bare call in these languages reaches a method of the
+                    // caller's class, of its bases or of the classes around it, or one the file
+                    // imports by name; no other method of the file.
+                    if tgt.is_empty()
+                        && c.recv.is_empty()
+                        && !is_new
+                        && !jvm_local.contains(&i)
+                        && (matches!(
+                            lang_ext(&r.file),
+                            ".java"
+                                | ".scala"
+                                | ".cpp"
+                                | ".cc"
+                                | ".cxx"
+                                | ".hpp"
+                                | ".h"
+                                | ".cu"
+                                | ".cuh"
+                                | ".swift"
+                        ) || cs_nothing)
+                    {
+                        let (hit, chain, complete) = self
+                            .lexical(&c.caller_id, &c.callee, &|id| self.java_fits(id, java_argc));
+                        if !cs_nothing {
+                            tgt = hit;
+                        }
+                        let native = langfamily::of(&r.file) == "native";
+                        let classes = native.then(|| {
+                            (
+                                self.cpp.class_of(&c.caller_id),
+                                self.cpp.member_class(&c.caller_id, &c.callee),
+                            )
+                        });
+                        let names = file_names.get_or_init(|| file_names_of(r));
+                        // C# name lookup has read the whole chain; an instance import
+                        // (`import ctx._`) brings in methods of a type no name tells.
+                        let complete =
+                            cs_nothing || complete && !r.java_ovl.iter().any(|s| s == "i ?");
+                        let stranger = |id: &str| {
+                            let o = text(owner, id);
+                            if !complete
+                                || o.is_empty()
+                                || !names.fns.contains(id)
+                                || chain.contains(o)
+                                // An out-of-line C++ definition does not say where its class is.
+                                || native && names.outline.contains(id)
+                            {
+                                return false;
+                            }
+                            if let Some((mine, member)) = &classes {
+                                let class = self.cpp.class_of(id);
+                                if self.cpp.fn_kind(id, o, &r.file) != FnKind::Method
+                                    || !class.is_empty()
+                                        && (class == *mine || member.as_deref() == Some(class))
+                                {
+                                    return false;
+                                }
+                            }
+                            (names.labels.get(o)).is_none_or(|l| !names.imported.contains(l))
+                        };
+                        // ponytail: a name with over 256 definitions is nobody's to guess, so
+                        // no call scans more.
+                        if !tgt.is_empty() {
+                        } else if here.len() > 256 {
+                            here = Cow::Borrowed(&[]);
+                            all = Cow::Borrowed(&[]);
+                        } else if here.iter().any(|id| stranger(id)) {
+                            let out: HashSet<Text> =
+                                here.iter().filter(|id| stranger(id)).copied().collect();
+                            here = Cow::Owned(keep(&here, |id| !stranger(id)));
+                            all = if all.len() > 256 {
+                                Cow::Borrowed(&[])
+                            } else {
+                                Cow::Owned(
+                                    all.iter()
+                                        .filter(|id| !out.contains(*id))
+                                        .copied()
+                                        .collect(),
+                                )
+                            };
+                            // As for Python: dropping methods must not make a name unique that
+                            // they made ambiguous, to leave the method of a class elsewhere.
+                            let free = |id: &Text| text(owner, id).is_empty();
+                            if !here.iter().any(free) && !all.iter().all(free) {
+                                here = Cow::Borrowed(&[]);
+                                all = Cow::Borrowed(&[]);
+                            }
+                            // D-054: that must not leave a namespace function the caller
+                            // cannot see.
+                            let unseen = |id: &Text| {
+                                let f = text(id_file, id);
+                                self.cpp.fn_kind(id, text(owner, id), f) == FnKind::Free
+                                    && !self.cpp.visible(id, f, &c.callee, &c.caller_id, &r.file)
+                            };
+                            if native && here.iter().chain(all.iter()).any(unseen) {
+                                here = Cow::Borrowed(&[]);
+                                all = Cow::Borrowed(&[]);
+                            }
                         }
                     }
                     if tgt.is_empty() && here.len() == 1 {
@@ -10525,6 +10692,116 @@ fn self_target_where(
         depth += 1;
     }
     stub
+}
+
+/// D-1230: every link that can bring a method of one type into another, for the bare calls of
+/// Java, Scala, C++ and Swift: `supers`, interfaces, self types, the base edges that an extractor
+/// wrote itself, and an enum of its constant.
+fn related_supers<'s>(
+    results: &[Cow<'_, Result>],
+    supers: &'s HashMap<String, Vec<String>>,
+    inherit: &[Edge],
+) -> Cow<'s, HashMap<String, Vec<String>>> {
+    let mut out = Cow::Borrowed(supers);
+    let walked = |file: &str| {
+        matches!(
+            lang_ext(file),
+            ".java"
+                | ".scala"
+                | ".swift"
+                | ".cpp"
+                | ".cc"
+                | ".cxx"
+                | ".hpp"
+                | ".h"
+                | ".cu"
+                | ".cuh"
+        )
+    };
+    let mut link = |from: &str, to: &str| {
+        // A link twice is harmless; looking for it is quadratic on wide bases.
+        let v = out.to_mut().entry(from.to_string()).or_default();
+        v.push(to.to_string());
+    };
+    let base = |e: &Edge| {
+        matches!(
+            e.relation.as_str(),
+            "implements" | "mixes_in" | "requires" | "inherits"
+        )
+    };
+    for e in inherit {
+        if base(e) && walked(e.source_file.as_str()) {
+            link(&e.source, &e.target);
+        }
+    }
+    for r in results.iter().filter(|r| walked(&r.file)) {
+        for e in &r.edges {
+            if base(e) {
+                link(&e.source, &e.target);
+            } else if e.relation == Relation::CASE_OF {
+                link(&e.target, &e.source);
+            }
+        }
+    }
+    out
+}
+
+/// D-1230: the other Swift nodes of each type name (a type and its extensions, or two types
+/// that share a name). They only keep a call: no target is chosen through them.
+fn swift_same_name(results: &[Cow<'_, Result>]) -> HashMap<String, Vec<String>> {
+    let mut swift: HashMap<&str, Vec<&str>> = HashMap::default();
+    for r in results.iter().filter(|r| has_ext(&r.file, ".swift")) {
+        for n in (r.nodes.iter()).filter(|n| !n.label.ends_with("()")) {
+            let v = swift.entry(&n.label).or_default();
+            // ponytail: 16 nodes of one name.
+            if v.len() < 16 && !v.contains(&n.id.as_str()) {
+                v.push(&n.id);
+            }
+        }
+    }
+    let mut out: HashMap<String, Vec<String>> = HashMap::default();
+    for ids in swift.values().filter(|v| v.len() > 1) {
+        for a in ids {
+            let others = ids.iter().filter(|b| *b != a).map(|b| b.to_string());
+            out.entry(a.to_string()).or_default().extend(others);
+        }
+    }
+    out
+}
+
+/// D-1230: the functions of a file by id, the labels of its nodes, and the last two segments of
+/// each import, where a type that `import static`, `using static` or `import Obj._` names is.
+struct FileNames<'r> {
+    fns: HashSet<&'r str>,
+    labels: HashMap<&'r str, &'r str>,
+    imported: HashSet<&'r str>,
+    /// The definitions written with a qualifier, out of their class.
+    outline: HashSet<&'r str>,
+}
+
+fn file_names_of(r: &Result) -> FileNames<'_> {
+    let mut names = FileNames {
+        fns: HashSet::default(),
+        labels: HashMap::default(),
+        imported: HashSet::default(),
+        outline: (r.defs.iter())
+            .filter(|d| !d.owner.is_empty())
+            .map(|d| d.id.as_str())
+            .collect(),
+    };
+    for n in &r.nodes {
+        names.labels.insert(&n.id, &n.label);
+        if n.label.ends_with("()") {
+            names.fns.insert(&n.id);
+        }
+    }
+    let tagged =
+        (r.java_ovl.iter()).filter_map(|s| s.strip_prefix("w ").or_else(|| s.strip_prefix("i ")));
+    for spec in r.imps.iter().map(|i| i.spec.as_str()).chain(tagged) {
+        let spec = spec.trim_end_matches(['*', '_', '.']);
+        names.imported.extend(spec.rsplit('.').take(2));
+    }
+    names
 }
 
 /// graphify-rs-0gc.25: the class `cls` and every base reached over resolved inherits and

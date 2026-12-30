@@ -236,6 +236,7 @@ impl Result {
             (r#","JsWorkspaces":"#, &self.js_workspaces),
             (r#","RustOnly":"#, &self.rust_only),
             (r#","RbClasses":"#, &self.rb_classes),
+            (r#","RbUnsafe":"#, &self.rb_unsafe),
             (r#","RsMods":"#, &self.rs_mods),
             (r#","NoRecursion":"#, &self.no_recursion),
             (r#","RazorInjects":"#, &self.razor_injects),

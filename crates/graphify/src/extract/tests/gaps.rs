@@ -149,14 +149,18 @@ fn test_gap_ruby_locals_not_self_sends() {
 #[test]
 fn test_gap_abstract_does_not_block_single_impl() {
     // D-090: an untyped JS/TS receiver binds nothing (no file-stem qualifier), so only scala
-    // is checked here.
-    let (edges, _) = gap_edges(
-        "a.scala",
-        "trait Sh { def size: Int }\nclass Ci extends Sh { def size: Int = 1 }\nobject O { def useIt() = size() }\n",
-    );
-    assert!(
-        edges.contains("O.useIt() calls Ci.size()"),
-        "scala same-file: {edges:?}"
+    // is checked here. D-1230: of another file, as `Ci` is no class of `O`.
+    crate::extract::kinds::register_kinds();
+    crate::extract::tests::util::want_edges(
+        &[
+            (
+                "a.scala",
+                "trait Sh { def size: Int }\nclass Ci extends Sh { def size: Int = 1 }\n",
+            ),
+            ("b.scala", "object O { def useIt() = size() }\n"),
+        ],
+        &[["O.useIt()", "calls", "Ci.size()"]],
+        &[],
     );
 }
 

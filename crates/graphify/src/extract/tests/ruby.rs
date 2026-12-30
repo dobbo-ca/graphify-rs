@@ -953,15 +953,15 @@ fn test_def_in_a_truncated_module_is_found() {
 }
 
 // ruby test (p5-ruby; upstream `walk_calls`): a paren-less self-send anywhere (an index, an
-// argument) is a call, and `x.f` / `@x.f` bind by the name of a method of the file.
+// argument) is a call; `x.f` / `@x.f` name no method (D-1231).
 #[test]
-fn test_bare_send_in_an_expression_and_member_call_by_name() {
+fn test_bare_send_in_an_expression_is_a_call() {
     let ext = run(&[(
         "a.rb",
         "class A\n  def run(x)\n    y = x[key]\n    x.send_it(key)\n    @w.send_it\n  end\n  def key; end\n  def send_it(a = 1); end\nend\n",
     )]);
     assert!(has_edge(&ext, "A.run()", "calls", "A.key()"));
-    assert!(has_edge(&ext, "A.run()", "calls", "A.send_it()"));
+    assert!(!has_edge(&ext, "A.run()", "calls", "A.send_it()"));
 }
 
 // ruby test (p5-ruby): a receiver-less call binds to the caller's own class when a subclass
@@ -1207,4 +1207,112 @@ fn test_a_compact_class_is_not_in_its_namespace_928() {
     let ext = run(&[lib, ("user.rb", &nested)]);
     let calls = pairs(&ext, "calls");
     assert_eq!(calls.len(), 3, "{calls:?}");
+}
+
+// D-1231 (#996, upstream `test_ruby_member_call_receivers.py`): a receiver whose class is written
+// binds in that class, over a namesake of the caller's file, in the same file or another.
+#[test]
+fn test_a_new_receiver_binds_its_class_d1231() {
+    let refund = "class Base\n  def audit; end\nend\nclass Refund < Base\n  def pay; end\n  def self.void; end\nend\nmodule Billing\n  class Service\n    def post; end\n  end\nend\nmodule Shipping\n  class Service\n    def post; end\n  end\nend\n";
+    let job = "class Decoy\n  def pay; end\n  def audit; end\n  def post; end\nend\nclass Job\n  def inline; Refund.new.pay; end\n  def local\n    r = Refund.new(1)\n    r&.audit\n  end\n  def scoped; Billing::Service.new.post; end\n  def missing; Vendor::Service.new.post; end\n  def chain; Refund.new(1).owner.pay; end\n  def singleton\n    r = Refund.new\n    r.void\n  end\n  def twice\n    r = Refund.new\n    r = other\n    r.pay\n  end\n  def param(r)\n    r.pay\n  end\nend\n";
+    let ext = run(&[("r.rb", refund), ("c.rb", job)]);
+    let calls = pairs(&ext, "calls");
+    let want = [
+        ("Job.inline()", "Refund.pay()"),
+        ("Job.local()", "Base.audit()"),
+        ("Job.scoped()", "Billing::Service.post()"),
+    ];
+    for (from, to) in want {
+        assert!(has_edge(&ext, from, "calls", to), "{from}: {calls:?}");
+    }
+    let methods: Vec<_> = calls.iter().filter(|(_, t)| t.ends_with("()")).collect();
+    assert_eq!(methods.len(), want.len(), "{calls:?}");
+}
+
+// D-1231: a receiver whose class is not written names no method, whatever the file defines.
+#[test]
+fn test_an_untyped_receiver_binds_no_method_d1231() {
+    let ext = run(&[(
+        "a.rb",
+        "class Service\n  def post(i); end\n  def size; end\nend\ndef total(items, i)\n  items.size\n  @service.post(i)\n  i.owner.post(1)\n  [i].each { |x| x.post(1) }\nend\n",
+    )]);
+    assert_eq!(pairs(&ext, "calls"), BTreeSet::new());
+}
+
+// D-1231: `self.class.m` calls a singleton method of the caller's class or of its base.
+#[test]
+fn test_self_class_calls_a_singleton_method_d1231() {
+    let ext = run(&[(
+        "a.rb",
+        "class Base\n  def self.limit; end\nend\nclass Page < Base\n  def self.size; end\n  def cap; end\n  def run\n    self.class.limit\n    self.class.size\n    self.class.cap\n  end\nend\nmodule M\n  def self.size; end\n  def run; self.class.size; end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Page.run()", "calls", "Base.limit()"));
+    assert!(has_edge(&ext, "Page.run()", "calls", "Page.size()"));
+    assert_eq!(pairs(&ext, "calls").len(), 2);
+}
+
+// D-1231: an inherited method of a typed local is found when no file changes lookup.
+#[test]
+fn test_typed_member_call_binds_the_inherited_method_d1231() {
+    let ext = run(&[
+        ("child.rb", CHILD_RB),
+        ("main.rb", MAIN_TYPED_RB),
+        ("parent.rb", PARENT_RB),
+    ]);
+    assert!(has_edge(&ext, "process_all()", "calls", "Parent.run()"));
+}
+
+// D-1231, review of #1049: edges that the typed receivers must not lose.
+#[test]
+fn test_typed_receivers_keep_the_edges_by_name_d1231() {
+    let ext = run(&[(
+        "p.rb",
+        "Point = Struct.new(:x) do\n  def dist; x; end\nend\nclass Job\n  def inline; Point.new(1).dist; end\n  def local\n    p = Point.new(1)\n    p.dist\n  end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Job.inline()", "calls", "dist()"));
+    assert!(has_edge(&ext, "Job.local()", "calls", "dist()"));
+
+    let config = "class Config\n  def self.limit; 1; end\n  def run; self.class.limit; end\nend\n";
+    let ext = run(&[("a/config.rb", config), ("b/config.rb", config)]);
+    assert_eq!(
+        edges_of(&ext, "Config.run()", "calls", "Config.limit()").len(),
+        2
+    );
+
+    let ext = run(&[
+        (
+            "a.rb",
+            "class Base\n  def self.limit; 1; end\nend\nclass Page < Base\n  include Comparable\n  attr_reader :n\n  def run; self.class.limit; end\nend\n",
+        ),
+        ("b.rb", "Foo = Bar\n"),
+    ]);
+    assert!(has_edge(&ext, "Page.run()", "calls", "Base.limit()"));
+
+    let ext = run(&[(
+        "bin/tool",
+        "#!/usr/bin/env ruby\nclass Base\n  def audit; 1; end\nend\nclass Tool < Base\n  def self.limit; 1; end\n  def run; self.class.limit; end\nend\nmodule Box\n  class Runner\n    def go; 1; end\n  end\n  class Cli\n    def start; Runner.new.go; end\n  end\nend\ndef main\n  Tool.new.audit\nend\n",
+    )]);
+    let calls = pairs(&ext, "calls");
+    for (from, to) in [
+        ("Tool.run()", "Tool.limit()"),
+        ("Box::Cli.start()", "Box::Runner.go()"),
+        ("main()", "Base.audit()"),
+    ] {
+        assert!(has_edge(&ext, from, "calls", to), "{from}: {calls:?}");
+    }
+}
+
+// D-1231, second review of #1049: a factory class keeps the edge by the one name of its file.
+#[test]
+fn test_factory_classes_keep_the_edge_by_name_d1231() {
+    let ext = run(&[(
+        "e.rb",
+        "class AppError\n  def code; 1; end\nend\nNotFound = Class.new(AppError)\nclass Api\n  def run; NotFound.new.code; end\nend\n",
+    )]);
+    assert!(has_edge(&ext, "Api.run()", "calls", "AppError.code()"));
+    let ext = run(&[(
+        "bin/tool",
+        "#!/usr/bin/env ruby\nPoint = Struct.new(:x) do\n  def dist; x; end\nend\ndef main\n  Point.new(1).dist\nend\n",
+    )]);
+    assert!(has_edge(&ext, "main()", "calls", "dist()"));
 }

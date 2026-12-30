@@ -1,6 +1,7 @@
 //! graphify-go `internal/extract` tests and the plan's added extract tests.
 
 mod alias_type_nodes;
+mod bare_calls_995;
 mod budget;
 mod builder;
 mod c_include;
