@@ -417,6 +417,11 @@ struct Ocaml<'t> {
     /// D-1251: the start of each `struct` that no name or `include` exports, and the offset
     /// where its names leave the scope.
     hidden: HashMap<u32, u32>,
+    /// D-1280: where the walk is, and the end of the last `open` with a module body it entered.
+    at: u32,
+    open_end: u32,
+    /// D-1280: node id -> every definition of it is inside such an `open`.
+    private: HashMap<Rc<str>, bool>,
 }
 
 impl<'t> Ocaml<'t> {
@@ -474,7 +479,11 @@ impl<'t> Ocaml<'t> {
         if *id == **owner || *self.owners.entry(id.clone()).or_insert(what.clone()) != what {
             id = salt_id(&id, &format!("{kind} {name}"));
         }
-        self.declared.insert(name.into());
+        // D-1280: a private name does not stop a call of another file's definition of it.
+        let private = self.at < self.open_end;
+        if !private {
+            self.declared.insert(name.into());
+        }
         self.b.add_node(&id, name, loc);
         let relation = match kind {
             "method" => Relation::METHOD,
@@ -482,7 +491,9 @@ impl<'t> Ocaml<'t> {
             _ => rel("contains"),
         };
         self.edge(owner, &id, relation, Confidence::EXTRACTED, loc);
-        id.into()
+        let id: Rc<str> = id.into();
+        *self.private.entry(id.clone()).or_insert(true) &= private;
+        id
     }
 
     /// The node with no source of a name another file may define; no node and no id for a name
@@ -513,6 +524,7 @@ impl<'t> Ocaml<'t> {
             scope,
         }) = stack.pop()
         {
+            self.at = node.start_byte();
             let at = line(node);
             // The items that come from this node, in source order.
             let mut next = Vec::new();
@@ -640,13 +652,31 @@ impl<'t> Ocaml<'t> {
                             up.end_byte()
                         };
                         if kind == "open_module" {
-                            self.scopes.opened.entry(owner).or_default().push(Open {
-                                from: node.end_byte(),
-                                until,
-                                module: path,
-                                include: false,
-                            });
+                            self.scopes
+                                .opened
+                                .entry(owner.clone())
+                                .or_default()
+                                .push(Open {
+                                    from: node.end_byte(),
+                                    until,
+                                    module: path,
+                                    include: false,
+                                });
                         }
+                    }
+                    // D-1280: `open struct .. end`. Its names stay in scope up to the end of what
+                    // holds the `open`, and are not exported from there.
+                    if kind == "open_module" {
+                        let until = if up.kind() == "compilation_unit" {
+                            END - 1
+                        } else {
+                            up.end_byte()
+                        };
+                        for c in children(node) {
+                            self.hide(c, Some(until));
+                        }
+                        self.open_end = self.open_end.max(node.end_byte());
+                        push_children(&mut next, node, &owner, &scope);
                     }
                 }
                 (_, "module_definition") => {
@@ -831,9 +861,14 @@ pub(crate) fn extract_ocaml(rel_path: &str, src: &[u8], interface: bool) -> Opti
             declared: HashSet::new(),
             sealing: HashSet::new(),
             hidden: HashMap::new(),
+            at: 0,
+            open_end: 0,
+            private: HashMap::new(),
         };
         let sites = o.walk(root, src);
         o.calls(sites, src);
+        let private = o.private.into_iter().filter(|(_, private)| *private);
+        (o.b.res.default_members).extend(private.map(|(id, _)| id.to_string()));
         o.b.res
     })
 }
@@ -854,12 +889,18 @@ pub(crate) fn bind_stubs(
     if stubs.is_empty() {
         return;
     }
+    // D-1280: a name of an `open struct` is in reach of its own file only.
+    let private: HashSet<&str> = results
+        .iter()
+        .filter(|r| is_ocaml(&r.file))
+        .flat_map(|r| r.default_members.iter().map(String::as_str))
+        .collect();
     let mut defined: HashSet<&str> = HashSet::new();
     let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
     for n in nodes.iter().flatten().filter(|n| !n.source_file.is_empty()) {
         defined.insert(n.id.as_str());
         // A dot is a file node's label.
-        if is_ocaml(&n.source_file) && !n.label.contains('.') {
+        if is_ocaml(&n.source_file) && !n.label.contains('.') && !private.contains(n.id.as_str()) {
             by_name.entry(label_name(&n.label)).or_default().push(&n.id);
         }
     }

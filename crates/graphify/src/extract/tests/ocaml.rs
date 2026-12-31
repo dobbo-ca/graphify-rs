@@ -586,3 +586,66 @@ fn anonymous_structs_keep_their_names() {
         assert_eq!(local_calls(&format!("{src}\n")), *want, "{src}");
     }
 }
+
+/// #1051, D-1280: `open struct .. end` is walked; its names stay in what holds the `open`.
+#[test]
+fn open_struct_is_walked_and_not_exported() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "let run () = let open struct let g y = y let h = g 1 end in g 1",
+            &["h g", "run g"],
+        ),
+        ("open struct let g y = y end\nlet run () = g 1", &["run g"]),
+        (
+            "open (struct let g y = y end : S)\nlet run () = g 1",
+            &["run g"],
+        ),
+        (
+            "module M = struct open struct let g y = y end let a = g 1 end\nlet run () = M.g 1",
+            &["m_a m_g"],
+        ),
+        (
+            "open struct include struct let g y = y end module N = struct let k y = y end end\nlet run () = g (N.k 1)",
+            &["run g", "run n_k"],
+        ),
+        (
+            "let run () = let open struct let g y = y end in 1\nlet other () = g 1",
+            &[],
+        ),
+        (
+            "let g y = y\nmodule M = struct open struct let g y = y end end\nlet run () = g 1",
+            &["run g"],
+        ),
+        (
+            "let side y = y\nlet run () = let open struct let () = side 1 end in 2",
+            &["run side"],
+        ),
+    ];
+    for (src, want) in cases {
+        assert_eq!(local_calls(&format!("{src}\n")), *want, "{src}");
+    }
+    // A private name neither takes nor spoils a call of another file.
+    let x = run(&[
+        ("a.ml", "open struct let g y = y let k y = y end\n"),
+        ("b.ml", "let g y = y\n"),
+        ("c.ml", "let run () = g (k 1)\n"),
+    ]);
+    let calls: Vec<String> = edges(&x)
+        .into_iter()
+        .filter(|e| e.starts_with("run@c.ml calls"))
+        .collect();
+    assert_eq!(calls, ["run@c.ml calls g@b.ml ?", "run@c.ml calls k ?"]);
+    // Nor does it take a call of its own file that it does not have in scope.
+    for src in [
+        "module A = struct open struct let g y = y end end\nlet run () = B.g 1\n",
+        "module A = struct open struct let g y = y end end\nlet run () = g 1\n",
+        "module A = struct open (B : sig val g : int -> int end) end\nlet run () = g 1\n",
+    ] {
+        let x = run(&[("a.ml", src), ("b.ml", "let g y = y\n")]);
+        let calls = edges(&x);
+        assert!(
+            calls.contains(&"run@a.ml calls g@b.ml ?".to_string()),
+            "{src}: {calls:?}"
+        );
+    }
+}
