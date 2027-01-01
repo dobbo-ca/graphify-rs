@@ -15,8 +15,8 @@ use arborist::Node;
 use gostd::strings::trim_space;
 
 use super::builder::{
-    Builder, Climber, bind_type, climb, go_text, line, node_text, parse_root, recv_text, walk,
-    walk_kinds,
+    Builder, Climber, bind_type, free_id, go_text, kids, line, named_kids, node_text, parse_root,
+    recv_text, walk, walk_kinds,
 };
 use super::extract::{Def, Result};
 use crate::idutil::make_id;
@@ -69,10 +69,7 @@ fn rs_by_mut(mut v: Node<'_>) -> bool {
         let inner = match v.kind() {
             "parenthesized_expression" => v.named_child(0),
             "reference_expression" => {
-                if (0..v.child_count())
-                    .filter_map(|i| v.child(i))
-                    .any(|c| c.kind() == "mutable_specifier")
-                {
+                if kids(v).any(|c| c.kind() == "mutable_specifier") {
                     return true;
                 }
                 v.child_by_field_name("value")
@@ -88,14 +85,8 @@ fn rs_by_mut(mut v: Node<'_>) -> bool {
 /// `&self`, `None` for a written type (`self: Arc<Self>`) or no `self`.
 fn rs_self_by_mut(f: Node<'_>) -> Option<bool> {
     let ps = f.child_by_field_name("parameters")?;
-    let p = (0..ps.named_child_count())
-        .filter_map(|i| ps.named_child(i))
-        .find(|p| p.kind() == "self_parameter")?;
-    let has = |kind| {
-        (0..p.child_count())
-            .filter_map(|i| p.child(i))
-            .any(|c| c.kind() == kind)
-    };
+    let p = named_kids(ps).find(|p| p.kind() == "self_parameter")?;
+    let has = |kind| kids(p).any(|c| c.kind() == kind);
     Some(has("&") && has("mutable_specifier"))
 }
 
@@ -114,6 +105,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
     parse_root(src, arborist_grammars::rust::language(), |root| {
         let mut ex = Ex {
             b: Builder::new(rel),
+            climber: Climber::new(root, Vec::new()),
             src,
             local: HashSet::default(),
             stub_ids: HashSet::default(),
@@ -181,7 +173,13 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
                 }
             }
             match cv.kind() {
-                "mod_item" => rust_mod_decl(cv, src, &mut mods_at, &mut ex.b.res.rs_mods),
+                "mod_item" => rust_mod_decl(
+                    cv,
+                    src,
+                    &mut mods_at,
+                    &mut ex.climber,
+                    &mut ex.b.res.rs_mods,
+                ),
                 "token_tree" => rust_macro_mods(cv, src, &mut ex.b.res.rs_mods),
                 "type_item" if cv.parent().is_some_and(|p| p.kind() == "source_file") => {
                     let name = field_text(cv, "name", src);
@@ -204,8 +202,7 @@ pub(crate) fn extract_rust(rel: &str, src: &[u8]) -> Option<Result> {
         for (name, n) in associated {
             ex.type_decls.entry(name).or_insert(n);
         }
-        ex.top_decls = (0..root.child_count())
-            .filter_map(|i| root.child(i))
+        ex.top_decls = kids(root)
             .filter(|c| {
                 matches!(
                     c.kind(),
@@ -367,8 +364,7 @@ fn field_text<'s>(n: Node<'_>, field: &str, src: &'s [u8]) -> Cow<'s, str> {
 fn rust_t_params(n: Option<Node<'_>>, outer: &HashSet<String>, src: &[u8]) -> HashSet<String> {
     let mut out = outer.clone();
     let Some(n) = n else { return out };
-    for i in 0..n.named_child_count() {
-        let Some(p) = n.named_child(i) else { continue };
+    for p in named_kids(n) {
         if !matches!(
             p.kind(),
             "type_parameter" | "constrained_type_parameter" | "optional_type_parameter"
@@ -493,10 +489,8 @@ fn crate_imports(
             }
         }
         "use_list" => {
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    crate_imports(c, prefix, src, out);
-                }
+            for c in named_kids(n) {
+                crate_imports(c, prefix, src, out);
             }
         }
         _ => {}
@@ -561,10 +555,8 @@ fn use_leaves(n: Node<'_>, prefix: &str, src: &[u8], out: &mut Vec<(String, Stri
             }
         }
         "use_list" => {
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    use_leaves(c, prefix, src, out);
-                }
+            for c in named_kids(n) {
+                use_leaves(c, prefix, src, out);
             }
         }
         _ => {}
@@ -587,7 +579,7 @@ fn rs_rooted(path: &str, mods: &HashSet<String>) -> Option<String> {
 fn rs_use_heads(n: Node<'_>, src: &[u8], mods: &HashSet<String>) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = HashMap::default();
     let mut cfg = false;
-    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+    for c in kids(n) {
         match c.kind() {
             "attribute_item" => cfg |= rs_names_cfg(c, src),
             "line_comment" | "block_comment" => {}
@@ -659,8 +651,7 @@ fn rs_from_file(path: &str, depth: usize) -> Option<String> {
 
 /// The names of the `mod` items of the scope `n`.
 fn rs_child_mods(n: Node<'_>, src: &[u8]) -> HashSet<String> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
+    kids(n)
         .filter(|c| c.kind() == "mod_item")
         .map(|c| field_text(c, "name", src).into_owned())
         .collect()
@@ -719,7 +710,7 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let heads = rs_use_heads(root, src, &mods);
     let mut cfg = false;
     let mut proc = false;
-    for c in (0..root.child_count()).filter_map(|i| root.child(i)) {
+    for c in kids(root) {
         match c.kind() {
             "attribute_item" => {
                 cfg |= rs_names_cfg(c, src);
@@ -750,7 +741,7 @@ fn rs_top_facts(root: Node<'_>, src: &[u8], out: &mut Vec<String>) {
                     out.push(format!(".P\t{}", field_text(c, "name", src)));
                 }
                 let cfg = u8::from(std::mem::take(&mut cfg));
-                let public = u8::from((0..c.child_count()).filter_map(|i| c.child(i)).any(|v| {
+                let public = u8::from(kids(c).any(|v| {
                     v.kind() == "visibility_modifier"
                         && matches!(&*node_text(v, src), "pub" | "pub(crate)")
                 }));
@@ -852,17 +843,12 @@ fn use_tree_names(
                 .map(|p| rs_head(join(prefix, &node_text(p, src))));
             let prefix = pre.as_deref().unwrap_or(prefix);
             let mut glob = false;
-            for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+            for c in kids(n) {
                 glob |= use_tree_names(c, prefix, depth, src, out);
             }
             glob
         }
     }
-}
-
-/// How many inline `mod` bodies enclose `n`.
-fn mod_depth(n: Node<'_>) -> usize {
-    mods_in(&climb(n))
 }
 
 /// How many of the nodes `ups` are a `mod`.
@@ -1010,10 +996,9 @@ fn rs_block_names(a: Node<'_>, src: &[u8]) -> HashSet<String> {
 
 /// Whether the function `f` is an `async fn`.
 fn rs_is_async(f: Node<'_>) -> bool {
-    (0..f.child_count())
-        .filter_map(|i| f.child(i))
+    kids(f)
         .filter(|c| c.kind() == "function_modifiers")
-        .any(|m| (0..m.child_count()).any(|i| m.child(i).is_some_and(|c| c.kind() == "async")))
+        .any(|m| kids(m).any(|c| c.kind() == "async"))
 }
 
 /// Whether every segment of the path is `crate`, `self` or `super`.
@@ -1070,12 +1055,11 @@ fn rust_mods_at(parent: Node<'_>, src: &[u8], out: &mut HashMap<u32, ModAt>) {
     }
 }
 
-/// The names of the `mod`s around `n`, outermost first.
-fn rust_mods_above(n: Node<'_>, src: &[u8]) -> Vec<String> {
-    let mut above: Vec<String> = climb(n)
-        .into_iter()
+/// The names of the `mod`s of `ups`, the climb of a node, outermost first.
+fn rust_mods_above(ups: &[Node<'_>], src: &[u8]) -> Vec<String> {
+    let mut above: Vec<String> = (ups.iter())
         .filter(|p| p.kind() == "mod_item")
-        .map(|p| field_text(p, "name", src).into_owned())
+        .map(|p| field_text(*p, "name", src).into_owned())
         .collect();
     above.reverse();
     above
@@ -1083,7 +1067,13 @@ fn rust_mods_above(n: Node<'_>, src: &[u8]) -> Vec<String> {
 
 /// Records what the `mod` item `n` mounts, as [`Result::rs_mods`]. `seen` keeps what a scope says
 /// of its `mod`s: each scope is read once.
-fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &mut Vec<String>) {
+fn rust_mod_decl<'t>(
+    n: Node<'t>,
+    src: &[u8],
+    seen: &mut HashMap<u32, ModAt>,
+    climber: &mut Climber<'t>,
+    out: &mut Vec<String>,
+) {
     let at = n.start_byte();
     if !seen.contains_key(&at)
         && let Some(parent) = n.parent()
@@ -1106,7 +1096,7 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &
     } else if top {
         out.push(name.to_string());
     } else if !body {
-        let above = above.get_or_init(|| rust_mods_above(n, src));
+        let above = above.get_or_init(|| rust_mods_above(&climber.climb(n), src));
         out.push(match above.is_empty() {
             true => format!("?{name}"),
             false => format!("{}/{name}", above.join("/")),
@@ -1119,27 +1109,24 @@ fn rust_mod_decl(n: Node<'_>, src: &[u8], seen: &mut HashMap<u32, ModAt>, out: &
 /// a declaration, `mod x {` as an inline module, and a `#[path]` or `cfg_attr` path as a mount.
 /// The `path = ".."` of any other attribute (`#[utoipa::path(..)]`) mounts nothing.
 fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    let text = |i: u32| t.child(i).map(|c| node_text(c, src));
+    let all: Vec<Node<'_>> = kids(t).collect();
+    let text = |i: usize| all.get(i).map(|c| node_text(*c, src));
     // Whether a `#[path]` or `cfg_attr` path sits above the next `mod`.
     let mut pathed = false;
-    for i in 1..t.child_count() {
+    for (i, &c) in all.iter().enumerate().skip(1) {
         if let Some(a) = text(i).filter(|a| a.starts_with('[')) {
             pathed |= a.contains("path");
         }
-        if text(i - 1).as_deref() == Some("mod")
-            && let Some(name) = t.child(i).filter(|c| c.kind() == "identifier")
-        {
-            let name = node_text(name, src);
+        if text(i - 1).as_deref() == Some("mod") && c.kind() == "identifier" {
+            let name = node_text(c, src);
             match text(i + 1).as_deref() {
                 Some(";") if !pathed => out.push(format!("~{name}")),
                 _ => out.push(format!("!{name}")),
             }
             pathed = false;
         }
-        if text(i - 1).as_deref() == Some("cfg_attr")
-            && let Some(args) = t.child(i).filter(|c| c.kind() == "token_tree")
-        {
-            rust_path_tokens(args, src, out);
+        if text(i - 1).as_deref() == Some("cfg_attr") && c.kind() == "token_tree" {
+            rust_path_tokens(c, src, out);
         }
     }
     if text(0).as_deref() == Some("[") && text(1).as_deref() == Some("path") {
@@ -1149,8 +1136,9 @@ fn rust_macro_mods(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
 
 /// Each `path = ".."` directly in the token tree `t`.
 fn rust_path_tokens(t: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    for i in 1..t.child_count() {
-        if let (Some(kw), Some(eq), Some(lit)) = (t.child(i - 1), t.child(i), t.child(i + 1))
+    let all: Vec<Node<'_>> = kids(t).collect();
+    for w in all.windows(3) {
+        if let &[kw, eq, lit] = w
             && node_text(kw, src) == "path"
             && eq.kind() == "="
             && lit.kind() == "string_literal"
@@ -1211,10 +1199,8 @@ fn use_roots(n: Node<'_>, root: Option<&str>, src: &[u8], out: &mut Vec<(String,
             }
         }
         "use_list" => {
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    use_roots(c, root, src, out);
-                }
+            for c in named_kids(n) {
+                use_roots(c, root, src, out);
             }
         }
         _ => {}
@@ -1233,8 +1219,8 @@ fn use_names(n: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) {
         "use_as_clause" => use_names(n.child_by_field_name("alias"), src, out),
         "scoped_use_list" => use_names(n.child_by_field_name("list"), src, out),
         "use_list" => {
-            for i in 0..n.named_child_count() {
-                use_names(n.named_child(i), src, out);
+            for c in named_kids(n) {
+                use_names(Some(c), src, out);
             }
         }
         _ => {}
@@ -1305,12 +1291,9 @@ fn rust_pat_any(n: Option<Node<'_>>, src: &[u8], f: &mut dyn FnMut(&str) -> bool
                     n.child_by_field_name("type"),
                     n.child_by_field_name("condition"),
                 ];
-                todo.extend(
-                    (0..n.child_count())
-                        .rev()
-                        .filter_map(|i| n.child(i))
-                        .filter(|c| !skip.iter().flatten().any(|t| same(*t, *c))),
-                );
+                let first = todo.len();
+                todo.extend(kids(n).filter(|c| !skip.iter().flatten().any(|t| same(*t, *c))));
+                todo[first..].reverse();
             }
         }
     }
@@ -1320,12 +1303,10 @@ fn rust_pat_any(n: Option<Node<'_>>, src: &[u8], f: &mut dyn FnMut(&str) -> bool
 /// Whether a parameter list binds `name`: the pattern of each parameter, never its type.
 fn rust_params_bind(ps: Option<Node<'_>>, name: &str, src: &[u8]) -> bool {
     let Some(ps) = ps else { return false };
-    (0..ps.child_count())
-        .filter_map(|i| ps.child(i))
-        .any(|p| match p.kind() {
-            "parameter" => rust_pat_binds(p.child_by_field_name("pattern"), name, src),
-            _ => rust_pat_binds(Some(p), name, src),
-        })
+    kids(ps).any(|p| match p.kind() {
+        "parameter" => rust_pat_binds(p.child_by_field_name("pattern"), name, src),
+        _ => rust_pat_binds(Some(p), name, src),
+    })
 }
 
 /// Whether the call `c` sits in the scope of a binding of `name`: a parameter of the function or
@@ -1407,7 +1388,7 @@ fn rust_block_binds(a: Node<'_>, src: &[u8]) -> HashMap<String, u32> {
             }
             "foreign_mod_item" => {
                 if let Some(b) = s.child_by_field_name("body") {
-                    let items = (0..b.named_child_count()).filter_map(|i| b.named_child(i));
+                    let items = named_kids(b);
                     out.extend(items.map(|x| (field_text(x, "name", src).into_owned(), 0)));
                 }
             }
@@ -1423,13 +1404,13 @@ fn rust_block_binds(a: Node<'_>, src: &[u8]) -> HashMap<String, u32> {
     out
 }
 
-/// The scope of an item of a file or an inline `mod`: the start of the file or of the `mod` body.
-/// None for an item of any other block.
-fn field_scope(n: Node<'_>) -> Option<u32> {
-    let p = n.parent()?;
+/// The scope of an item of a file or an inline `mod`, by its climb `ups`: the start of the file or of
+/// the `mod` body. None for an item of any other block.
+fn field_scope(ups: &[Node<'_>]) -> Option<u32> {
+    let p = ups.first()?;
     match p.kind() {
         "source_file" => Some(p.start_byte()),
-        "declaration_list" if p.parent()?.kind() == "mod_item" => Some(p.start_byte()),
+        "declaration_list" if ups.get(1)?.kind() == "mod_item" => Some(p.start_byte()),
         _ => None,
     }
 }
@@ -1460,10 +1441,8 @@ fn count_type_decls(
         *at.entry(field_text(n, "name", src).into_owned())
             .or_default() += 1;
     }
-    for i in 0..n.child_count() {
-        if let Some(c) = n.child(i) {
-            count_type_decls(c, src, out, associated);
-        }
+    for c in kids(n) {
+        count_type_decls(c, src, out, associated);
     }
 }
 
@@ -1574,9 +1553,7 @@ fn field_type_name(
             };
             if RS_DEREF_TYPES.contains(&&*wrapper) && !local.has(&wrapper) {
                 let args = t.child_by_field_name("type_arguments")?;
-                let first = (0..args.named_child_count())
-                    .filter_map(|i| args.named_child(i))
-                    .find(|a| a.kind() != "lifetime")?;
+                let first = named_kids(args).find(|a| a.kind() != "lifetime")?;
                 field_type_name(first, tparams, local, src)
             } else {
                 field_type_name(base, tparams, local, src)
@@ -1592,8 +1569,8 @@ fn field_type_name(
             while let Some(p) = parts.pop() {
                 match p.kind() {
                     "bounded_type" => {
-                        for i in 0..p.named_child_count() {
-                            parts.push(p.named_child(i)?);
+                        for c in named_kids(p) {
+                            parts.push(c);
                         }
                     }
                     "lifetime" | "removed_trait_bound" | "line_comment" | "block_comment" => {}
@@ -1694,6 +1671,10 @@ fn rs_argument(n: Node<'_>) -> bool {
     )
 }
 
+/// The most calls, `await`s and `?`s that take off the layers of a field: two for each, `as_ref` and
+/// all, and no field has 16 layers. A longer chain is not read to its start for each of its calls.
+const RS_MAX_OPS: usize = 32;
+
 /// Methods that the guard of a lock answers itself.
 const RS_GUARD_METHODS: [&str; 9] = [
     "to_string",
@@ -1732,9 +1713,7 @@ fn rs_behind<'t>(t: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
         "reference_type" => t.child_by_field_name("type"),
         "generic_type" if rs_wrapped(t, src) => {
             let args = t.child_by_field_name("type_arguments")?;
-            (0..args.named_child_count())
-                .filter_map(|i| args.named_child(i))
-                .find(|a| a.kind() != "lifetime")
+            named_kids(args).find(|a| a.kind() != "lifetime")
         }
         _ => None,
     }
@@ -1774,11 +1753,11 @@ fn rs_bounds<'t>(items: &[Option<Node<'t>>], src: &[u8]) -> HashMap<String, Vec<
     let mut bounds: HashMap<String, Vec<Node<'t>>> = HashMap::default();
     for kind in ["type_parameters", "where_clause"] {
         for g in items.iter().flatten() {
-            for l in (0..g.named_child_count()).filter_map(|i| g.named_child(i)) {
+            for l in named_kids(*g) {
                 if l.kind() != kind {
                     continue;
                 }
-                for p in (0..l.named_child_count()).filter_map(|i| l.named_child(i)) {
+                for p in named_kids(l) {
                     let Some(name) = p
                         .child_by_field_name("name")
                         .or(p.child_by_field_name("left"))
@@ -1792,7 +1771,7 @@ fn rs_bounds<'t>(items: &[Option<Node<'t>>], src: &[u8]) -> HashMap<String, Vec<
                     if let Some(b) = bounds.get_mut(&name)
                         && let Some(bs) = p.child_by_field_name("bounds")
                     {
-                        b.extend((0..bs.named_child_count()).filter_map(|i| bs.named_child(i)));
+                        b.extend(named_kids(bs));
                     }
                 }
             }
@@ -1806,7 +1785,7 @@ fn rust_self_kind(m: Node<'_>, src: &[u8]) -> char {
     let Some(ps) = m.child_by_field_name("parameters") else {
         return 'n';
     };
-    for p in (0..ps.named_child_count()).filter_map(|i| ps.named_child(i)) {
+    for p in named_kids(ps) {
         let ty = match p.kind() {
             "self_parameter" => node_text(p, src),
             "parameter"
@@ -2022,6 +2001,8 @@ impl Names for Known<'_> {
 /// Go `builder` plus the fields `rust.go` adds to it.
 struct Ex<'a> {
     b: Builder,
+    /// Gives the nodes above an item: a climb of its own for each is cubic in the depth of `mod`s.
+    climber: Climber<'a>,
     src: &'a [u8],
     /// Go `rsLocal`: the struct, enum and trait names of the file.
     local: HashSet<String>,
@@ -2077,7 +2058,7 @@ struct Ex<'a> {
     mod_depth: u32,
 }
 
-impl Ex<'_> {
+impl<'a> Ex<'a> {
     /// Go `rustTypeRefs`: a reference from `id` to the types `t` names and to its generic
     /// arguments. `rel` applies to the outermost name only: a supertrait is inherited, what it
     /// takes as arguments is referenced. A primitive, a prelude name and a type parameter
@@ -2105,8 +2086,7 @@ impl Ex<'_> {
             }
             "ordered_field_declaration_list" => {
                 // A tuple field is a type, a path, a reference, a tuple or an array.
-                for i in 0..t.named_child_count() {
-                    let Some(c) = t.named_child(i) else { continue };
+                for c in named_kids(t) {
                     if matches!(
                         c.kind(),
                         "type_identifier"
@@ -2123,8 +2103,8 @@ impl Ex<'_> {
             // `Item = X` names the associated type, not a type.
             "type_binding" => self.rust_type_refs(id, t.child_by_field_name("type"), "references"),
             _ => {
-                for i in 0..t.named_child_count() {
-                    self.rust_type_refs(id, t.named_child(i), "references");
+                for c in named_kids(t) {
+                    self.rust_type_refs(id, Some(c), "references");
                 }
             }
         }
@@ -2159,10 +2139,8 @@ impl Ex<'_> {
         );
         let outer = std::mem::replace(&mut self.tparams, new);
         if let Some(ps) = fn_node.child_by_field_name("parameters") {
-            for i in 0..ps.named_child_count() {
-                if let Some(p) = ps.named_child(i)
-                    && p.kind() == "parameter"
-                {
+            for p in named_kids(ps) {
+                if p.kind() == "parameter" {
                     self.rust_type_refs(id, p.child_by_field_name("type"), "references");
                 }
             }
@@ -2173,9 +2151,8 @@ impl Ex<'_> {
 
     /// Go `rustItems`: each item directly under `n` (a source_file or a mod's declaration_list),
     /// recursing into nested modules.
-    fn rust_items(&mut self, n: Node<'_>) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+    fn rust_items(&mut self, n: Node<'a>) {
+        for c in kids(n) {
             match c.kind() {
                 "function_item" | "function_signature_item" => self.rust_func(c),
                 // D-197: upstream's walk descends into an ERROR node and an `extern` block.
@@ -2217,8 +2194,7 @@ impl Ex<'_> {
     /// A second walk of the items for the nodes that must not take the id of a function or a
     /// type: `const` and `static` items, and the associated consts of an impl or a trait.
     fn rust_late(&mut self, n: Node<'_>, pass: u8) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             match c.kind() {
                 "const_item" | "static_item" if pass == 0 => self.rust_const(c, None),
                 // `extern "C" { static ERRNO: i32; }`
@@ -2250,10 +2226,7 @@ impl Ex<'_> {
             return;
         }
         let enum_id = self.b.id(&[&name]);
-        for i in 0..body.named_child_count() {
-            let Some(v) = body.named_child(i) else {
-                continue;
-            };
+        for v in named_kids(body) {
             if v.kind() != "enum_variant" {
                 continue;
             }
@@ -2299,10 +2272,7 @@ impl Ex<'_> {
         {
             return;
         }
-        for i in 0..body.named_child_count() {
-            let Some(f) = body.named_child(i) else {
-                continue;
-            };
+        for f in named_kids(body) {
             if f.kind() != "field_declaration" {
                 continue;
             }
@@ -2348,10 +2318,8 @@ impl Ex<'_> {
             self.src,
         );
         let outer = std::mem::replace(&mut self.tparams, new);
-        for i in 0..body.child_count() {
-            if let Some(m) = body.child(i)
-                && m.kind() == "const_item"
-            {
+        for m in kids(body) {
+            if m.kind() == "const_item" {
                 self.rust_const(m, Some(&name));
             }
         }
@@ -2361,23 +2329,9 @@ impl Ex<'_> {
     /// `id`, or `id` with `salt` (then a number) when a node holds it or a type reference of the
     /// file will stub to it (`static REGEX: Lazy<Regex>` must not take the stub id of `Regex`).
     /// A non-callable member never takes the id of a function, type or stub, and is never dropped.
-    fn free_id(&self, id: String, salt: &str) -> String {
+    fn free_id(&mut self, id: String, salt: &str) -> String {
         let taken = |i: &str| self.b.seen.contains(i) || self.stub_ids.contains(i);
-        if !taken(&id) {
-            return id;
-        }
-        let mut n = 1;
-        loop {
-            let cand = if n == 1 {
-                make_id(&[&id, salt])
-            } else {
-                make_id(&[&id, salt, &n.to_string()])
-            };
-            if !taken(&cand) {
-                return cand;
-            }
-            n += 1;
-        }
+        free_id(&mut self.b.next_ids, id, salt, taken)
     }
 
     /// Upstream `static_item` / `const_item`: a node the file (or the owner type) contains, and
@@ -2435,31 +2389,28 @@ impl Ex<'_> {
         let heads = rs_use_heads(n, self.src, &mods);
         // An item-level macro can declare what a glob would otherwise bring.
         let (mut globs, mut unsure) = (Vec::new(), false);
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i) {
-                match c.kind() {
-                    "attribute_item" => cfg |= rs_names_cfg(c, self.src),
-                    "line_comment" | "block_comment" => {}
-                    "macro_invocation" => unsure = true,
-                    "expression_statement" => {
-                        unsure |= c
-                            .named_child(0)
-                            .is_some_and(|m| m.kind() == "macro_invocation");
-                    }
-                    "use_declaration" => {
-                        glob |= node_text(c, self.src).contains('*');
-                        unsure |= cfg && node_text(c, self.src).contains('*');
-                        if std::mem::take(&mut cfg) {
-                            let mut names = HashSet::default();
-                            use_names(c.child_by_field_name("argument"), self.src, &mut names);
-                            chosen.extend(names);
-                        }
-                    }
-                    _ => cfg = false,
+        for c in kids(n) {
+            match c.kind() {
+                "attribute_item" => cfg |= rs_names_cfg(c, self.src),
+                "line_comment" | "block_comment" => {}
+                "macro_invocation" => unsure = true,
+                "expression_statement" => {
+                    unsure |= c
+                        .named_child(0)
+                        .is_some_and(|m| m.kind() == "macro_invocation");
                 }
+                "use_declaration" => {
+                    glob |= node_text(c, self.src).contains('*');
+                    unsure |= cfg && node_text(c, self.src).contains('*');
+                    if std::mem::take(&mut cfg) {
+                        let mut names = HashSet::default();
+                        use_names(c.child_by_field_name("argument"), self.src, &mut names);
+                        chosen.extend(names);
+                    }
+                }
+                _ => cfg = false,
             }
-            if let Some(c) = n.child(i)
-                && c.kind() == "use_declaration"
+            if c.kind() == "use_declaration"
                 && let Some(arg) = c.child_by_field_name("argument")
             {
                 let mut leaves = Vec::new();
@@ -2501,13 +2452,11 @@ impl Ex<'_> {
 
         // The types this scope declares: a declaration of another scope never counts.
         let mut decls: HashSet<String> = HashSet::default();
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i)
-                && matches!(
-                    c.kind(),
-                    "struct_item" | "enum_item" | "union_item" | "trait_item"
-                )
-            {
+        for c in kids(n) {
+            if matches!(
+                c.kind(),
+                "struct_item" | "enum_item" | "union_item" | "trait_item"
+            ) {
                 decls.insert(field_text(c, "name", self.src).into_owned());
             }
         }
@@ -2521,8 +2470,7 @@ impl Ex<'_> {
             imports.remove(name);
             decls.remove(name);
         }
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() == "mod_item"
                 && let Some(body) = c.child_by_field_name("body")
             {
@@ -2553,10 +2501,8 @@ impl Ex<'_> {
             bound,
             mods,
         };
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i)
-                && c.kind() == "struct_item"
-            {
+        for c in kids(n) {
+            if c.kind() == "struct_item" {
                 self.rust_field_types(c, &scope, n.start_byte());
             }
         }
@@ -2615,11 +2561,10 @@ impl Ex<'_> {
                 ("Option", "" | "std" | "core") if !scope.bound.contains(name) => 'o',
                 _ => break,
             };
-            let Some(arg) = u.child_by_field_name("type_arguments").and_then(|a| {
-                (0..a.named_child_count())
-                    .filter_map(|i| a.named_child(i))
-                    .find(|a| rs_argument(*a))
-            }) else {
+            let Some(arg) = u
+                .child_by_field_name("type_arguments")
+                .and_then(|a| named_kids(a).find(|a| rs_argument(*a)))
+            else {
                 break;
             };
             out.push(layer);
@@ -2634,6 +2579,9 @@ impl Ex<'_> {
         let mut x = f.child_by_field_name("value")?;
         let mut ops = Vec::new();
         loop {
+            if ops.len() > RS_MAX_OPS {
+                return None;
+            }
             match x.kind() {
                 "call_expression" => {
                     let callee = x.child_by_field_name("function")?;
@@ -2709,29 +2657,21 @@ impl Ex<'_> {
         }
     }
 
-    /// The key that a `where` of the method around `f` gives the `i`th type argument of the
-    /// `impl` (`fn go(&self) where R: Repo`); empty with none.
-    fn method_bound(&self, f: Node<'_>, i: usize) -> String {
-        let mut up = f.parent();
-        while let Some(n) = up.filter(|n| n.kind() != "function_item") {
-            up = n.parent();
-        }
-        let Some((func, item)) = up.and_then(|n| Some((n, n.parent()?.parent()?))) else {
+    /// The key that a `where` of the method in `ups`, the climb of a call, gives the `i`th type
+    /// argument of the `impl` (`fn go(&self) where R: Repo`); empty with none.
+    fn method_bound(&self, ups: &[Node<'_>], i: usize) -> String {
+        let func = ups.iter().position(|n| n.kind() == "function_item");
+        let Some([func, _, item, above @ ..]) = func.map(|at| &ups[at..]) else {
             return String::new();
         };
-        let Some(scope) = field_scope(item).and_then(|s| self.scopes.get(&s)) else {
+        let Some(scope) = field_scope(above).and_then(|s| self.scopes.get(&s)) else {
             return String::new();
         };
         let arg = item
             .child_by_field_name("type")
             .and_then(|t| t.child_by_field_name("type_arguments"))
-            .and_then(|a| {
-                (0..a.named_child_count())
-                    .filter_map(|i| a.named_child(i))
-                    .filter(|a| rs_argument(*a))
-                    .nth(i)
-            });
-        let bounds = rs_bounds(&[Some(item), Some(func)], self.src);
+            .and_then(|a| named_kids(a).filter(|a| rs_argument(*a)).nth(i));
+        let bounds = rs_bounds(&[Some(*item), Some(*func)], self.src);
         let Some(bs) = arg.and_then(|a| bounds.get(&*node_text(a, self.src))) else {
             return String::new();
         };
@@ -2739,13 +2679,14 @@ impl Ex<'_> {
         for b in bs {
             self.glob_known(*b, scope, &mut corpus.more);
         }
-        self.bound_key(bs, scope, &corpus, mod_depth(f))
+        self.bound_key(bs, scope, &corpus, mods_in(ups))
     }
 
-    /// The type each type argument of the self type of the impl `n` stands for: a type of the
-    /// corpus, or for a type parameter of the impl its one bound.
-    fn type_args(&self, n: Node<'_>) -> Vec<String> {
-        let Some(scope) = field_scope(n).and_then(|s| self.scopes.get(&s)) else {
+    /// The type each type argument of the self type of the impl `n`, in the scope `at`, stands for: a
+    /// type of the corpus, or for a type parameter of the impl its one bound.
+    fn type_args(&self, n: Node<'_>, at: Option<u32>) -> Vec<String> {
+        let depth = self.mod_depth as usize;
+        let Some(scope) = at.and_then(|s| self.scopes.get(&s)) else {
             return Vec::new();
         };
         let bounds = rs_bounds(&[Some(n)], self.src);
@@ -2760,19 +2701,18 @@ impl Ex<'_> {
         else {
             return Vec::new();
         };
-        (0..args.named_child_count())
-            .filter_map(|i| args.named_child(i))
+        named_kids(args)
             .filter(|a| rs_argument(*a))
             .map(|a| {
                 let written = node_text(a, self.src);
                 // A parameter comes first: it can share its name with an imported type.
                 if let Some(b) = bounds.get(&*written) {
-                    return self.bound_key(b, scope, &corpus, mod_depth(n));
+                    return self.bound_key(b, scope, &corpus, depth);
                 }
                 let mut known = corpus.clone();
                 self.glob_known(a, scope, &mut known.more);
                 let key = field_type_name(a, &none, &known, self.src)
-                    .map(|t| self.type_key(t, scope, mod_depth(n)))
+                    .map(|t| self.type_key(t, scope, depth))
                     .unwrap_or_default();
                 rs_mark(rs_wrappers(a, self.src), &key)
             })
@@ -2794,20 +2734,30 @@ impl Ex<'_> {
 
     /// Adds to `known` the type names under `t` that a glob of the scope may bring.
     fn glob_known(&self, t: Node<'_>, scope: &Scope, known: &mut HashSet<String>) {
+        let parent = Some(t).filter(|t| t.kind() == "type_identifier");
+        self.glob_known_under(t, parent.and_then(Node::parent), scope, known);
+    }
+
+    /// [`Ex::glob_known`] of `t` under `parent`: a `Node::parent` walks down from the root.
+    fn glob_known_under(
+        &self,
+        t: Node<'_>,
+        parent: Option<Node<'_>>,
+        scope: &Scope,
+        known: &mut HashSet<String>,
+    ) {
         if t.kind() == "type_identifier" {
             let name = node_text(t, self.src);
             // `R: Repo + Unpin`: beside the trait, a std marker is not a second one.
-            let marker = t.parent().is_some_and(|p| {
+            let marker = parent.is_some_and(|p| {
                 matches!(p.kind(), "trait_bounds" | "bounded_type") && p.named_child_count() > 1
             }) && RS_PLAIN_BOUNDS.contains(&&*name);
             if !marker && self.by_glob(&name, scope) {
                 known.insert(name.into_owned());
             }
         }
-        for i in 0..t.named_child_count() {
-            if let Some(c) = t.named_child(i) {
-                self.glob_known(c, scope, known);
-            }
+        for c in named_kids(t) {
+            self.glob_known_under(c, Some(t), scope, known);
         }
     }
 
@@ -2849,15 +2799,15 @@ impl Ex<'_> {
     /// A name with a second binding of another or an unknown type is cleared.
     ///
     /// `@` and the end byte of a receiver holds the type of a struct literal there, or what a
-    /// call there makes ([`RS_MADE`]); `->` the type that `f` returns.
-    fn local_types<'t>(&self, f: Node<'t>) -> HashMap<String, String> {
+    /// call there makes ([`RS_MADE`]); `->` the type that `f` returns. `outer` is the climb of `f`.
+    fn local_types<'t>(&self, f: Node<'t>, outer: &[Node<'t>]) -> HashMap<String, String> {
         let src = self.src;
         let mut out = HashMap::default();
-        let item = f
-            .parent()
-            .and_then(|p| p.parent())
-            .filter(|p| matches!(p.kind(), "impl_item" | "trait_item"));
-        let Some(scope) = field_scope(item.unwrap_or(f)).and_then(|s| self.scopes.get(&s)) else {
+        let item =
+            (outer.get(1).copied()).filter(|p| matches!(p.kind(), "impl_item" | "trait_item"));
+        let depth = mods_in(outer);
+        let of = if item.is_some() { &outer[2..] } else { outer };
+        let Some(scope) = field_scope(of).and_then(|s| self.scopes.get(&s)) else {
             return out;
         };
         let decls = &scope.decls;
@@ -2881,7 +2831,7 @@ impl Ex<'_> {
                 return self.undeclared(t, scope, &params).unwrap_or_default();
             };
             if let Some(bs) = bounds.get(&ty) {
-                let key = self.bound_key(bs, scope, &corpus, mod_depth(f));
+                let key = self.bound_key(bs, scope, &corpus, depth);
                 // `\x02`: a generic receiver with no certain trait binds to nothing by name.
                 return match key.is_empty() {
                     true => "\x02".to_string(),
@@ -2894,10 +2844,9 @@ impl Ex<'_> {
             {
                 return "\x02".to_string();
             }
-            let key = self.type_key(ty, scope, mod_depth(f));
+            let key = self.type_key(ty, scope, depth);
             rs_mark(rs_wrappers(written, src), &key)
         };
-        let outer = climb(f);
         // Whether the body, at a node with the climb `ups`, may bind the name of the type `t` itself, or it is a type
         // parameter that shares its name with a type. `bare` is the name in its key `ty`.
         let hides = |ups: &[Node<'t>], t: Node<'_>, ty: &str, written: &str| {
@@ -2919,9 +2868,7 @@ impl Ex<'_> {
             let by_mut = t
                 .child_by_field_name("type")
                 .is_some_and(|x| x.kind() != "reference_type")
-                && (0..t.child_count())
-                    .filter_map(|i| t.child(i))
-                    .any(|c| c.kind() == "mutable_specifier");
+                && kids(t).any(|c| c.kind() == "mutable_specifier");
             // `other: &Self` is the type of the `impl`.
             let mut inner = t;
             while inner.kind() == "reference_type"
@@ -2978,14 +2925,14 @@ impl Ex<'_> {
                 {
                     return None;
                 }
-                self.type_key(format!("{path}\x01{ty}"), scope, mod_depth(f))
+                self.type_key(format!("{path}\x01{ty}"), scope, depth)
             } else {
                 if bounds.contains_key(&*written)
                     || !known.has(&written) && !self.by_glob(&written, scope)
                 {
                     return None;
                 }
-                let key = self.type_key(written.to_string(), scope, mod_depth(f));
+                let key = self.type_key(written.to_string(), scope, depth);
                 if hides(ups, t, &key, &written) {
                     return None;
                 }
@@ -3003,7 +2950,7 @@ impl Ex<'_> {
         walk(Some(f), |n| {
             while path.pop_if(|p| p.end_byte() <= n.start_byte()).is_some() {}
             path.push(n);
-            let ups = || -> Vec<Node<'t>> { path.iter().rev().chain(&outer).copied().collect() };
+            let ups = || -> Vec<Node<'t>> { path.iter().rev().chain(outer).copied().collect() };
             match n.kind() {
                 "function_item" => return n == f,
                 "field_expression" => {
@@ -3142,7 +3089,7 @@ impl Ex<'_> {
             // A free function of an inline `mod` is not told from one of the file.
             if !matches!(&*ty, "" | "\x02")
                 && !ty.starts_with('\x07')
-                && (item.is_some() || mod_depth(f) == 0)
+                && (item.is_some() || depth == 0)
                 // The call of an `async fn` makes a future.
                 && !rs_is_async(f)
             {
@@ -3205,7 +3152,7 @@ impl Ex<'_> {
         let defaults: Vec<Option<Node<'_>>> = n
             .child_by_field_name("type_parameters")
             .into_iter()
-            .flat_map(|l| (0..l.named_child_count()).filter_map(move |i| l.named_child(i)))
+            .flat_map(named_kids)
             .filter(|p| rs_argument(*p) && p.kind() != "lifetime_parameter")
             .map(|p| p.child_by_field_name("default_type"))
             .collect();
@@ -3213,17 +3160,14 @@ impl Ex<'_> {
         let params: Vec<String> = n
             .child_by_field_name("type_parameters")
             .into_iter()
-            .flat_map(|l| (0..l.named_child_count()).filter_map(move |i| l.named_child(i)))
+            .flat_map(named_kids)
             .filter(|p| rs_argument(*p) && p.kind() != "lifetime_parameter")
             .map(|p| {
                 let name = p.child_by_field_name("name").unwrap_or(p);
                 node_text(name, self.src).into_owned()
             })
             .collect();
-        for i in 0..body.named_child_count() {
-            let Some(f) = body.named_child(i) else {
-                continue;
-            };
+        for f in named_kids(body) {
             let fname = field_text(f, "name", self.src);
             if f.kind() != "field_declaration" || fname.is_empty() {
                 continue;
@@ -3294,7 +3238,7 @@ impl Ex<'_> {
         }
     }
 
-    fn rust_func(&mut self, n: Node<'_>) {
+    fn rust_func(&mut self, n: Node<'a>) {
         let name = field_text(n, "name", self.src);
         if name.is_empty() {
             return;
@@ -3332,8 +3276,8 @@ impl Ex<'_> {
             self.rust_type_refs(&id, n.child_by_field_name("body"), "references");
         } else {
             if let Some(bounds) = n.child_by_field_name("bounds") {
-                for i in 0..bounds.named_child_count() {
-                    self.rust_type_refs(&id, bounds.named_child(i), "inherits");
+                for c in named_kids(bounds) {
+                    self.rust_type_refs(&id, Some(c), "inherits");
                 }
             }
         }
@@ -3342,9 +3286,8 @@ impl Ex<'_> {
 
     /// The methods of each trait under `n` (a source_file or a mod's declaration_list), in a
     /// second walk: a trait method never takes the id of a function or an impl method.
-    fn rust_trait_methods(&mut self, n: Node<'_>) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+    fn rust_trait_methods(&mut self, n: Node<'a>) {
+        for c in kids(n) {
             match c.kind() {
                 "trait_item" => {
                     let name = field_text(c, "name", self.src);
@@ -3361,10 +3304,8 @@ impl Ex<'_> {
                         self.src,
                     );
                     let outer = std::mem::replace(&mut self.tparams, new);
-                    for j in 0..body.child_count() {
-                        if let Some(m) = body.child(j)
-                            && matches!(m.kind(), "function_item" | "function_signature_item")
-                        {
+                    for m in kids(body) {
+                        if matches!(m.kind(), "function_item" | "function_signature_item") {
                             self.rust_method(&name, &id, m, true);
                             // `.D`: a default that a method call can reach, at any depth.
                             let on = rust_self_kind(m, self.src);
@@ -3388,7 +3329,7 @@ impl Ex<'_> {
 
     /// Go `rustImpl`: the methods of an `impl Type { ... }` (or `impl Trait for Type`) block,
     /// scoped under the implemented type's name.
-    fn rust_impl(&mut self, n: Node<'_>) {
+    fn rust_impl(&mut self, n: Node<'a>) {
         let type_name = rust_type_name(n.child_by_field_name("type"), self.src);
         if type_name.is_empty() {
             return;
@@ -3424,22 +3365,23 @@ impl Ex<'_> {
                     && t.child_by_field_name("type")
                         .is_some_and(|b| b.kind() == "type_identifier"))
         });
+        let scope = field_scope(&self.climber.climb(n));
         // `new` holds the type parameters of this impl and of the items around it.
         self.impl_scope = (bare
             && !self.tparams.contains(&type_name)
             && self.type_decls.get(&type_name) == Some(&1))
-        .then(|| field_scope(n))
+        .then_some(scope)
         .flatten();
         // D-414: a type that a `use` or a glob brings from another file.
         self.impl_owner = (bare
             && !self.tparams.contains(&type_name)
             && !self.type_decls.contains_key(&type_name))
-        .then(|| field_scope(n))
+        .then_some(scope)
         .flatten()
         .and_then(|s| self.scopes.get(&s))
-        .map(|s| self.type_key(type_name.clone(), s, mod_depth(n)))
+        .map(|s| self.type_key(type_name.clone(), s, self.mod_depth as usize))
         .filter(|k| k.contains('\x01'));
-        self.impl_args = self.type_args(n);
+        self.impl_args = self.type_args(n, scope);
         self.rust_impl_body(n, &type_name);
         self.impl_args.clear();
         self.impl_scope = None;
@@ -3447,7 +3389,7 @@ impl Ex<'_> {
         self.tparams = outer;
     }
 
-    fn rust_impl_body(&mut self, n: Node<'_>, type_name: &str) {
+    fn rust_impl_body(&mut self, n: Node<'a>, type_name: &str) {
         let type_id = self.b.id(&[type_name]);
         self.rust_type_refs(&type_id, n.child_by_field_name("trait"), "implements");
         let Some(body) = n.child_by_field_name("body") else {
@@ -3461,25 +3403,22 @@ impl Ex<'_> {
             .map(|t| node_text(t, self.src));
         let written = written.as_deref().unwrap_or("");
         let path = written.split('<').next().unwrap_or("");
-        let scoped = path.contains("::") && !rs_own_path(path, &self.b.file, mod_depth(n));
+        let scoped =
+            path.contains("::") && !rs_own_path(path, &self.b.file, self.mod_depth as usize);
         // No concrete type argument (`impl Conn<Open>`) and no `cfg`.
         let plain = self.no_cfg_items.contains(&n.start_byte())
             && n.child_by_field_name("type")
                 .and_then(|t| t.child_by_field_name("type_arguments"))
                 .is_none_or(|a| {
-                    (0..a.named_child_count())
-                        .filter_map(|i| a.named_child(i))
-                        .all(|a| {
-                            a.kind() == "lifetime"
-                                || self.tparams.contains(&*node_text(a, self.src))
-                        })
+                    named_kids(a).all(|a| {
+                        a.kind() == "lifetime" || self.tparams.contains(&*node_text(a, self.src))
+                    })
                 });
         // The methods the `impl` writes, for `.w`.
         let mut written_methods = Vec::new();
         // A `cfg` above a method, or an inner one of the body.
         let (mut cfg, mut cfg_body) = (false, false);
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
+        for m in kids(body) {
             match m.kind() {
                 "attribute_item" => cfg |= rs_names_cfg(m, self.src),
                 "inner_attribute_item" => cfg_body |= rs_names_cfg(m, self.src),
@@ -3494,8 +3433,7 @@ impl Ex<'_> {
                 let kind = if trait_.is_some() { 't' } else { 'i' };
                 let on = rust_self_kind(m, self.src);
                 written_methods.push((name.to_string(), on));
-                let seen_by = (0..m.child_count())
-                    .filter_map(|i| m.child(i))
+                let seen_by = kids(m)
                     .find(|c| c.kind() == "visibility_modifier")
                     .map(|c| {
                         let mut v = node_text(c, self.src).into_owned();
@@ -3510,7 +3448,8 @@ impl Ex<'_> {
                     // `super` in an inline `mod` does not leave the file. A path names an
                     // ancestor module: the parent at least.
                     Some(v)
-                        if mod_depth(n) == 0 && (v == "pub(super)" || v.starts_with("pub(in")) =>
+                        if self.mod_depth == 0
+                            && (v == "pub(super)" || v.starts_with("pub(in")) =>
                     {
                         2
                     }
@@ -3522,7 +3461,7 @@ impl Ex<'_> {
                 let owner = self
                     .impl_owner
                     .as_ref()
-                    .filter(|_| plain && !cfg && mod_depth(n) == 0)
+                    .filter(|_| plain && !cfg && self.mod_depth == 0)
                     .cloned();
                 let mods = &mut self.b.res.rs_mods;
                 mods.push(format!(
@@ -3592,7 +3531,7 @@ impl Ex<'_> {
     /// the types of its signature and the calls of its body. A trait signature (upstream
     /// `function_signature_item`) has no body. It is a plain `Def`, not an abstract one: abstract
     /// would hide it from `Store::method(x)`, the one call that names the trait.
-    fn rust_method(&mut self, type_name: &str, type_id: &str, m: Node<'_>, step_aside: bool) {
+    fn rust_method(&mut self, type_name: &str, type_id: &str, m: Node<'a>, step_aside: bool) {
         let mname = field_text(m, "name", self.src);
         if mname.is_empty() {
             return;
@@ -3600,16 +3539,8 @@ impl Ex<'_> {
         let mut mid = self.b.id(&[type_name, &mname]);
         if step_aside {
             // `trait Shape { fn area }` and `mod a { impl Shape { fn area } }` fold to one id.
-            let base = mid.clone();
-            let mut n = 1;
-            while self.b.seen.contains(&mid) {
-                mid = if n == 1 {
-                    make_id(&[&base, "decl"])
-                } else {
-                    make_id(&[&base, "decl", &n.to_string()])
-                };
-                n += 1;
-            }
+            let taken = |i: &str| self.b.seen.contains(i);
+            mid = free_id(&mut self.b.next_ids, mid, "decl", taken);
         }
         self.b
             .add_node(&mid, &format!("{type_name}.{mname}()"), line(m));
@@ -3635,8 +3566,13 @@ impl Ex<'_> {
     }
 
     /// The declared type of the field `f` names when `f` is `self.field`: `f` is the callee of
-    /// `self.field.m()`, so its `value` is the `self.field` expression.
-    fn self_field_type(&self, owner: Option<&str>, f: Node<'_>) -> Option<String> {
+    /// `self.field.m()`, so its `value` is the `self.field` expression. `ups` is the climb of the call.
+    fn self_field_type(
+        &self,
+        owner: Option<&str>,
+        f: Node<'_>,
+        ups: &[Node<'_>],
+    ) -> Option<String> {
         let o = f.child_by_field_name("value")?;
         if o.kind() != "field_expression"
             || node_text(o.child_by_field_name("value")?, self.src) != "self"
@@ -3658,7 +3594,7 @@ impl Ex<'_> {
                 None => String::new(),
             };
             if key.is_empty() {
-                key = self.method_bound(f, i);
+                key = self.method_bound(ups, i);
             }
             return Some(format!("\x04{}", rs_mark(wrapped, &key)));
         }
@@ -3702,9 +3638,8 @@ impl Ex<'_> {
             return;
         };
         // A bare `pub use` re-exports its names (upstream `_rust_pub_use`).
-        imp.export = (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .any(|c| c.kind() == "visibility_modifier" && node_text(c, src) == "pub");
+        imp.export =
+            kids(n).any(|c| c.kind() == "visibility_modifier" && node_text(c, src) == "pub");
         match arg.kind() {
             "scoped_identifier" => imp.names = vec![field_text(arg, "name", src).into_owned()],
             "use_as_clause" => {
@@ -3714,8 +3649,7 @@ impl Ex<'_> {
             }
             "scoped_use_list" => {
                 if let Some(list) = arg.child_by_field_name("list") {
-                    for i in 0..list.child_count() {
-                        let Some(c) = list.child(i) else { continue };
+                    for c in kids(list) {
                         match c.kind() {
                             "identifier" | "scoped_identifier" => {
                                 imp.names.push(node_text(c, src).into_owned());
@@ -3769,17 +3703,15 @@ impl Ex<'_> {
     /// A name after `.`, `::` or `#`, before `!`, or starting uppercase is no call.
     /// `c` is the macro, and `ups` its [`climb`].
     fn token_tree_calls(&mut self, t: Node<'_>, c: Node<'_>, ups: &[Node<'_>], caller_id: &str) {
-        for i in 0..t.child_count() {
-            let Some(n) = t.child(i) else { continue };
+        let all: Vec<Node<'_>> = kids(t).collect();
+        for (i, &n) in all.iter().enumerate() {
             if n.kind() == "token_tree" {
                 self.token_tree_calls(n, c, ups, caller_id);
             } else if n.kind() == "identifier"
-                && t.child(i + 1).is_some_and(|x| {
+                && all.get(i + 1).is_some_and(|x| {
                     x.kind() == "token_tree" && self.src.get(x.start_byte() as usize) == Some(&b'(')
                 })
-                && !(i > 0
-                    && t.child(i - 1)
-                        .is_some_and(|p| matches!(p.kind(), "." | "::" | "#")))
+                && !(i > 0 && matches!(all[i - 1].kind(), "." | "::" | "#"))
                 && !node_text(n, self.src).starts_with(gostd::unicode::is_upper)
                 && !RUST_TRAIT_METHOD_BLOCKLIST
                     .contains(&gostd::strings::to_lower(&node_text(n, self.src)).as_str())
@@ -3795,7 +3727,7 @@ impl Ex<'_> {
     ///
     /// `owner` is the type of the enclosing impl. A call `self.field.m()` there takes the type
     /// the struct declares for `field` as its receiver, so it binds to that type's `m`.
-    fn rust_calls(&mut self, body: Option<Node<'_>>, caller_id: &str, owner: Option<&str>) {
+    fn rust_calls(&mut self, body: Option<Node<'a>>, caller_id: &str, owner: Option<&str>) {
         let src = self.src;
         let mask = *CALL_KINDS
             .get()
@@ -3803,10 +3735,12 @@ impl Ex<'_> {
         // B44: macro-argument calls come after every parsed call, so a parsed call wins the dedupe.
         let mut deferred = Vec::new();
         let Some(body) = body else { return };
-        let outer = climb(body);
+        let outer = self.climber.climb(body);
         let func = outer.first().copied();
+        let mut locals = func
+            .map(|f| self.local_types(f, &outer[1..]))
+            .unwrap_or_default();
         let mut climber = Climber::new(body, outer);
-        let mut locals = func.map(|f| self.local_types(f)).unwrap_or_default();
         if let Some(ty) = locals.remove("->")
             && let Some(d) = self.b.res.defs.last_mut().filter(|d| &*d.id == caller_id)
         {
@@ -3847,7 +3781,7 @@ impl Ex<'_> {
                                 let mut recv = recv_text(Some(f), Some(fld), src);
                                 if !nested_impl(&ups, body)
                                     && let Some(t) = self
-                                        .self_field_type(owner, f)
+                                        .self_field_type(owner, f, &ups)
                                         .or_else(|| self.layered_type(owner, f))
                                         .or_else(|| {
                                             local_type(&locals, f, &ups, func, src).cloned()
@@ -3899,10 +3833,8 @@ impl Ex<'_> {
                     self.b.call_recv(caller_id, &name, RS_MACRO_RECV, line(c));
                     if macro_args_are_exprs(&name) {
                         let at = self.b.res.calls.len();
-                        for i in 0..c.child_count() {
-                            if let Some(t) = c.child(i).filter(|t| t.kind() == "token_tree") {
-                                self.token_tree_calls(t, c, &ups, caller_id);
-                            }
+                        for t in kids(c).filter(|t| t.kind() == "token_tree") {
+                            self.token_tree_calls(t, c, &ups, caller_id);
                         }
                         deferred.extend(self.b.res.calls.drain(at..));
                     }
@@ -4105,10 +4037,8 @@ fn rust_use_bindings(
     let kind = n.kind();
     let at = line(n).0;
     if kind == "use_list" {
-        for i in 0..n.named_child_count() {
-            if let Some(c) = n.named_child(i) {
-                rust_use_bindings(c, src, prefix, self_path, out);
-            }
+        for c in named_kids(n) {
+            rust_use_bindings(c, src, prefix, self_path, out);
         }
         return;
     }

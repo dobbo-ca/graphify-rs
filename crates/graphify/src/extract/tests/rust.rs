@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::extract::tests::util::extract_fast;
 use crate::extract::{Result as Extracted, file, file_from_bytes, kinds, resolve};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Extraction, Node, Relation};
@@ -7211,4 +7212,41 @@ fn test_rust_use_names_have_one_order() {
         .filter_map(|l| l.strip_prefix('+'))
         .collect();
     assert_eq!(names, ["a", "b", "c", "d", "e", "f", "g", "h"]);
+}
+
+/// Each function of nested `mod`s climbed to the file, and each step of a climb walks down again.
+#[test]
+fn test_rust_functions_in_deep_mods_stay_fast() {
+    let mods: String = (0..350)
+        .map(|i| format!("mod m{i} {{ fn f() {{ g() }} "))
+        .collect();
+    extract_fast("src/lib.rs", &(mods + &"}".repeat(350)));
+}
+
+/// Each type name of a nested generic type asked for its parent.
+#[test]
+fn test_rust_deep_generic_type_stays_fast() {
+    let (open, close) = ("V<".repeat(8_000), ">".repeat(8_000));
+    extract_fast("src/lib.rs", &format!("struct S {{ x: {open}A{close} }}\n"));
+}
+
+/// Each call of a chain read the chain to its start.
+#[test]
+fn test_rust_long_method_chain_stays_fast() {
+    let src = format!("fn f() {{ a{}; }}\n", ".b()".repeat(4_000));
+    extract_fast("src/lib.rs", &src);
+}
+
+/// Each child was found by a scan from the first one.
+#[test]
+fn test_rust_many_doc_lines_stay_fast() {
+    let src = "/// a\n".repeat(6_000) + "fn f() {}\n";
+    extract_fast("src/lib.rs", &src);
+}
+
+/// Each repeated method name of a trait counted its free id from 1.
+#[test]
+fn test_rust_repeated_trait_methods_stay_fast() {
+    let src = format!("trait T {{\n{}}}\n", "fn m(&self);\n".repeat(3_000));
+    extract_fast("src/lib.rs", &src);
 }
