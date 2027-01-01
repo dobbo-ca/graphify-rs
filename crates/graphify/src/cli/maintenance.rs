@@ -327,6 +327,17 @@ fn write_hook(path: &Path, data: &[u8], stderr: Out<'_>) -> Result<(), Error> {
     write_file_atomic(path, data, mode).map_err(msg)
 }
 
+/// [`write_file`] for the user's `.gitattributes`: through a rename, as [`write_hook`], so a write
+/// that fails leaves the old rules. One that cannot be opened for writing stays an error.
+fn write_attrs(path: &Path, data: &[u8]) -> Result<(), Error> {
+    let mode = match OpenOptions::new().write(true).open(path) {
+        Ok(f) => f.metadata().map_err(msg)?.permissions().mode(),
+        Err(e) if e.kind() == ErrorKind::NotFound => 0o644,
+        Err(e) => return Err(path_error("open", path, &e)),
+    };
+    write_file_atomic(path, data, mode).map_err(msg)
+}
+
 /// Go `filepath.Join` of two paths. A name that is not UTF-8 is joined as it is, not cleaned:
 /// its raw bytes must reach the file system (#382).
 pub(super) fn join_raw(base: &Path, p: &Path) -> PathBuf {
@@ -915,7 +926,7 @@ fn ensure_merge_attr(root: &str) -> Result<(), Error> {
     }
     data.extend_from_slice(want.as_bytes());
     data.push(b'\n');
-    write_file(path, &data, 0o644)
+    write_attrs(path, &data)
 }
 
 /// Go `gitConfig`: sets a local git config key in `root`'s repository.
@@ -1017,7 +1028,7 @@ fn remove_merge_attr(root: &str, stderr: Out<'_>) -> Result<(), Error> {
         }
         return Ok(());
     }
-    if let Err(e) = write_file(path, &joined, 0o644) {
+    if let Err(e) = write_attrs(path, &joined) {
         w!(stderr, "  warning: could not update .gitattributes: {e}\n")?;
     }
     Ok(())

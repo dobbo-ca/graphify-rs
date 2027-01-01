@@ -293,3 +293,31 @@ fn update_marks_stale_against_the_tree_it_scanned() {
     let report = read(&dir, "graphify-out/GRAPH_REPORT.md");
     assert!(report.contains(" _(code changed — re-verify)_"), "{report}");
 }
+
+/// A write that fails (here: a file size limit) leaves no partial LESSONS.md for `--if-stale` to
+/// take as current.
+#[cfg(unix)]
+#[test]
+fn reflect_if_stale_repairs_a_failed_write() {
+    let dir = TempDir::new();
+    for i in 0..40 {
+        memory(&dir, &format!("question{i}"), "2999-01-01", "dead_end", "");
+    }
+    let cmd = common::graphify(&["reflect"]);
+    let out = std::process::Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$@\"", "sh"])
+        .arg(cmd.get_program())
+        .args(cmd.get_args())
+        .current_dir(dir.path())
+        .output()
+        .expect("run sh");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+
+    let r = go(dir.path(), &["reflect", "--if-stale"]);
+    let md = read(&dir, "graphify-out/reflections/LESSONS.md");
+    assert!(
+        md.contains("- 0 useful · 40 dead ends") && md.contains("question39"),
+        "{}{md}",
+        r.stdout
+    );
+}

@@ -175,3 +175,23 @@ fn hook_install_puts_the_viz_limit_of_the_rc_in_the_hooks() {
     assert!(run("install").stderr.contains("non-negative integer"));
     assert!(!hook().contains("GRAPHIFY_VIZ_NODE_LIMIT"));
 }
+
+/// A write that fails (here a file size limit, as a full disk) leaves the user's rules.
+#[cfg(unix)]
+#[test]
+fn a_failed_write_keeps_the_users_gitattributes() {
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+    let rules = "*.bin filter=lfs\ngraphify-out/graph.json merge=graphify\n";
+    d.write(".gitattributes", rules);
+    let run = common::graphify(&["hook", "uninstall"]);
+    let out = std::process::Command::new("sh")
+        .args(["-c", r#"trap "" XFSZ; ulimit -f 0; exec "$@""#, "sh"])
+        .arg(run.get_program())
+        .args(run.get_args())
+        .current_dir(d.path())
+        .output()
+        .unwrap();
+    assert_eq!(common::read(&d.join(".gitattributes")), rules, "{out:?}");
+}
