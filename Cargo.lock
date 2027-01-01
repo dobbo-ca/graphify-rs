@@ -5,14 +5,15 @@ version = 4
 [[package]]
 name = "arborist"
 version = "0.2.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=42346ea3bdeb430c914d06d928a180648a771aef#42346ea3bdeb430c914d06d928a180648a771aef"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c#75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c"
 
 [[package]]
 name = "arborist-grammars"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=42346ea3bdeb430c914d06d928a180648a771aef#42346ea3bdeb430c914d06d928a180648a771aef"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c#75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c"
 dependencies = [
  "arborist",
+ "deflate",
 ]
 
 [[package]]
