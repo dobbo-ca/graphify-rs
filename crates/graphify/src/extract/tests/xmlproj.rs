@@ -270,3 +270,67 @@ fn csproj_version_whitespace_is_normalized() {
     );
     node(&res, "Name (1 2)");
 }
+
+/// Each `Project` read all those inside it, and each level copied the list of the one below.
+#[test]
+fn slnx_of_nested_projects_is_linear() {
+    let n = 16_000;
+    let open: String = (0..n)
+        .map(|i| format!("<Project Path=\"a{i}\"><BuildDependency Project=\"a0\"/>"))
+        .collect();
+    let src = format!("<Solution>{open}{}</Solution>", "</Project>".repeat(n));
+    let start = std::time::Instant::now();
+    let res = crate::testutil::on_worker_stack(move || run("S.slnx", &src));
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let imports = res
+        .edges
+        .iter()
+        .filter(|e| e.relation.as_str() == "imports");
+    assert_eq!((res.nodes.len(), imports.count()), (n + 1, n - 1));
+}
+
+/// A dependency in a project that names no file is the one of the project around it.
+#[test]
+fn slnx_dependency_of_the_nearest_project() {
+    let res = run(
+        "S.slnx",
+        "<Solution><Project Path=\"a\"><Project><BuildDependency Project=\"b\"/></Project>\
+         <Project Path=\"b\"><BuildDependency Project=\"c\"/></Project></Project>\
+         <Project Path=\"c\"/></Solution>",
+    );
+    assert!(has_edge(&res, "a", "imports", "b"));
+    assert!(has_edge(&res, "b", "imports", "c"));
+    assert!(!has_edge(&res, "a", "imports", "c"));
+}
+
+/// Every element had its own copy of the URI.
+#[test]
+fn xml_elements_share_their_namespace() {
+    let src =
+        "<p:a xmlns=\"u\" xmlns:p=\"u\"><b p:k=\"1\" k=\"2\"/><c xmlns=\"v\"><b/></c><b/></p:a>";
+    let tree = crate::extract::xmlproj::parse_xml(src.as_bytes()).unwrap();
+    let all: Vec<_> = tree.iter().collect();
+    let spaces: String = all.iter().map(|e| &*e.space).collect();
+    assert_eq!(spaces, "uuvvu");
+    assert_eq!(all[1].space.as_ptr(), all[0].space.as_ptr());
+    assert_eq!(all[4].space.as_ptr(), all[0].space.as_ptr());
+    let attrs = &all[1].attrs;
+    assert_eq!(attrs[0].0.as_ptr(), all[0].space.as_ptr());
+    assert!(attrs[1].0.is_empty());
+    for bad in [
+        "<p:a/>",
+        "<a p:k=\"1\"/>",
+        "<a><p:b xmlns:p=\"u\"/><p:b/></a>",
+        "<a>",
+        "<a></b>",
+        "<p:a xmlns:p=\"u\" xmlns:q=\"u\"></q:a>",
+        "</a>",
+        "<a/><b/>",
+        "",
+    ] {
+        assert!(
+            crate::extract::xmlproj::parse_xml(bad.as_bytes()).is_none(),
+            "{bad}"
+        );
+    }
+}

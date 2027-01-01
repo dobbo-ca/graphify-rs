@@ -2,12 +2,13 @@
 //! and Lazarus `.lpk` (`extract.py` `extract_slnx`, `extract_csproj`, `extract_lazarus_package`)
 //! (D-192). Also the small ElementTree the XAML extractor reads its tree from.
 
-use crate::fasthash::HashSet;
-use std::sync::{Arc, LazyLock};
+use crate::fasthash::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
-use gostd::xml::{Token, tokens};
+use gostd::xml::{Token, raw_token_stream};
 
 use super::extract::Result;
 use crate::detect::SUPPORTED_EXTENSIONS;
@@ -19,10 +20,11 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// An ElementTree element: `xmlns` declarations are not attributes, as in ElementTree.
 pub(super) struct El {
-    pub(super) space: Arc<str>,
+    /// One `Rc` per distinct URI of the tree: every element can name one as long as the file.
+    pub(super) space: Rc<str>,
     pub(super) local: String,
     /// `(namespace, local name, value)`, in document order.
-    pub(super) attrs: Vec<(Arc<str>, String, String)>,
+    pub(super) attrs: Vec<(Rc<str>, String, String)>,
     /// Upstream `.text`: the text before the first child.
     pub(super) text: String,
     pub(super) kids: Vec<El>,
@@ -38,19 +40,22 @@ impl El {
     }
 
     /// `Element.iter()`: this element, then its descendants, in document order.
-    pub(super) fn iter(&self) -> Vec<&El> {
-        let mut out = vec![self];
-        for k in &self.kids {
-            out.extend(k.iter());
-        }
-        out
+    pub(super) fn iter(&self) -> impl Iterator<Item = &El> {
+        let mut open = vec![self];
+        std::iter::from_fn(move || {
+            let e = open.pop()?;
+            open.extend(e.kids.iter().rev());
+            Some(e)
+        })
     }
 
-    /// `Element.iter(f"{ns}{tag}")`.
-    fn iter_tag(&self, space: &Arc<str>, tag: &str) -> Vec<&El> {
-        let mut v = self.iter();
-        v.retain(|e| e.space == *space && e.local == tag);
-        v
+    /// `Element.iter(f"{ns}{tag}")`; `space` is the one of an element of this tree.
+    fn iter_tag<'a>(&'a self, space: &'a Rc<str>, tag: &'a str) -> impl Iterator<Item = &'a El> {
+        self.iter().filter(move |e| e.is(space, tag))
+    }
+
+    fn is(&self, space: &Rc<str>, tag: &str) -> bool {
+        Rc::ptr_eq(&self.space, space) && self.local == tag
     }
 
     /// `Element.find(tag)`: the first child with no namespace and this name.
@@ -58,6 +63,37 @@ impl El {
         self.kids
             .iter()
             .find(|k| k.space.is_empty() && k.local == tag)
+    }
+}
+
+/// The namespaces in scope. [`raw_token_stream`] leaves the prefixes of a name as written.
+#[derive(Default)]
+struct Spaces {
+    uris: HashSet<Rc<str>>,
+    /// The URIs of each declared prefix (`""` is the default one), the innermost last.
+    bound: HashMap<String, Vec<Rc<str>>>,
+}
+
+impl Spaces {
+    fn uri(&mut self, uri: &str) -> Rc<str> {
+        if let Some(u) = self.uris.get(uri) {
+            return u.clone();
+        }
+        let u: Rc<str> = uri.into();
+        self.uris.insert(u.clone());
+        u
+    }
+
+    /// The namespace of a name with `prefix`, `None` when nothing declares it.
+    fn of(&mut self, prefix: &str) -> Option<Rc<str>> {
+        match prefix {
+            "xmlns" => Some(self.uri(prefix)),
+            "xml" => Some(self.uri("http://www.w3.org/XML/1998/namespace")),
+            _ => match self.bound.get(prefix).and_then(|b| b.last()) {
+                Some(u) => Some(u.clone()),
+                None => prefix.is_empty().then(|| self.uri("")),
+            },
+        }
     }
 }
 
@@ -73,64 +109,68 @@ pub(super) fn parse_xml(src: &[u8]) -> Option<El> {
         return None;
     }
     let src = src.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(src);
-    let mut stack: Vec<El> = Vec::new();
-    // The namespace URIs each open element declares; Go leaves an unbound prefix as the space.
-    let mut scopes: Vec<Vec<String>> = Vec::new();
+    let mut spaces = Spaces::default();
+    // Each open element, its prefix, and the prefixes it declares.
+    let mut stack: Vec<(El, String, Vec<String>)> = Vec::new();
     let mut root = None;
-    for t in tokens(src).ok()? {
-        match t {
+    for t in raw_token_stream(src, usize::MAX) {
+        match t.ok()? {
             Token::StartElement { name, attr } => {
                 if stack.is_empty() && root.is_some() {
                     return None;
                 }
-                scopes.push(
-                    attr.iter()
-                        .filter(|a| {
-                            &*a.name.space == "xmlns"
-                                || (a.name.space.is_empty() && a.name.local == "xmlns")
-                        })
-                        .map(|a| a.value.clone())
-                        .collect(),
-                );
-                let bound = |space: &str| {
-                    space.is_empty()
-                        || space == "xmlns"
-                        || space == "http://www.w3.org/XML/1998/namespace"
-                        || scopes.iter().flatten().any(|u| u == space)
-                };
-                if !bound(&name.space) || !attr.iter().all(|a| bound(&a.name.space)) {
-                    return None;
+                let mut declared = Vec::new();
+                let mut attrs = Vec::new();
+                for a in attr {
+                    let prefix: &str = &a.name.space;
+                    let of = match prefix {
+                        "xmlns" => a.name.local,
+                        "" if a.name.local == "xmlns" => String::new(),
+                        _ => {
+                            attrs.push((prefix.to_string(), a.name.local, a.value));
+                            continue;
+                        }
+                    };
+                    let uri = spaces.uri(&a.value);
+                    spaces.bound.entry(of.clone()).or_default().push(uri);
+                    declared.push(of);
                 }
-                let attrs = attr
-                    .into_iter()
-                    .filter(|a| {
-                        &*a.name.space != "xmlns"
-                            && !(a.name.space.is_empty() && a.name.local == "xmlns")
-                    })
+                let attrs = attrs.into_iter().map(|(prefix, local, value)| {
+                    // The default namespace is not one of attributes.
+                    let space = match prefix.as_str() {
+                        "" => spaces.uri(""),
+                        p => spaces.of(p)?,
+                    };
                     // XML 1.0 3.3.3: a literal tab or line break in a value is a space.
-                    .map(|a| {
-                        let v = a.value.replace(['\t', '\n', '\r'], " ");
-                        (a.name.space, a.name.local, v)
-                    })
-                    .collect();
-                stack.push(El {
-                    space: name.space,
+                    Some((space, local, value.replace(['\t', '\n', '\r'], " ")))
+                });
+                let attrs = attrs.collect::<Option<_>>()?;
+                let e = El {
+                    space: spaces.of(&name.space)?,
                     local: name.local,
                     attrs,
                     text: String::new(),
                     kids: Vec::new(),
-                });
+                };
+                stack.push((e, name.space.to_string(), declared));
             }
-            Token::EndElement { .. } => {
-                scopes.pop();
-                let e = stack.pop()?;
+            Token::EndElement { name } => {
+                let (e, prefix, declared) = stack.pop()?;
+                if e.local != name.local || prefix[..] != name.space[..] {
+                    return None;
+                }
+                for p in declared {
+                    spaces.bound.get_mut(&p)?.pop();
+                }
                 match stack.last_mut() {
-                    Some(p) => p.kids.push(e),
+                    Some((p, ..)) => p.kids.push(e),
                     None => root = Some(e),
                 }
             }
             Token::CharData(b) => match stack.last_mut() {
-                Some(top) if top.kids.is_empty() => top.text.push_str(&crate::detect::go_lossy(&b)),
+                Some((top, ..)) if top.kids.is_empty() => {
+                    top.text.push_str(&crate::detect::go_lossy(&b));
+                }
                 Some(_) => {}
                 None if !trim_space(&crate::detect::go_lossy(&b)).is_empty() => return None,
                 None => {}
@@ -138,7 +178,7 @@ pub(super) fn parse_xml(src: &[u8]) -> Option<El> {
             _ => {}
         }
     }
-    root
+    root.filter(|_| stack.is_empty())
 }
 
 /// Python `str.splitlines()`.
@@ -221,7 +261,8 @@ pub(super) fn project_ref(rel: &str, p: &str) -> (String, String) {
 struct Out {
     rel: String,
     res: Result,
-    seen: HashSet<String>,
+    /// The index in `res.nodes` of the node each id made.
+    seen: HashMap<String, usize>,
 }
 
 impl Out {
@@ -232,7 +273,7 @@ impl Out {
                 file: rel.to_string(),
                 ..Result::default()
             },
-            seen: HashSet::default(),
+            seen: HashMap::default(),
         };
         let id = make_id(&[rel]);
         o.node(&id, &gostd::filepath::base(rel), "code", rel, loc);
@@ -241,9 +282,10 @@ impl Out {
 
     /// A node once per id; whether it was new.
     fn node(&mut self, id: &str, label: &str, file_type: &str, sf: &str, loc: Loc) -> bool {
-        if id.is_empty() || !self.seen.insert(id.to_string()) {
+        if id.is_empty() || self.seen.contains_key(id) {
             return false;
         }
+        self.seen.insert(id.to_string(), self.res.nodes.len());
         self.res.nodes.push(crate::model::Node {
             id: id.into(),
             label: label.into(),
@@ -272,10 +314,11 @@ impl Out {
     /// that differ in case alone stay one project.
     fn project(&self, p: &str) -> (String, String) {
         let (sf, id) = project_ref(&self.rel, p);
-        let taken = |n: &crate::model::Node| {
+        let taken = self.seen.get(&id).is_some_and(|&i| {
+            let n = &self.res.nodes[i];
             n.id == *id && !gostd::strings::equal_fold(&n.source_file, &sf)
-        };
-        if self.res.nodes.iter().any(taken) {
+        });
+        if taken {
             let id = salt_id(&id, &sf);
             (sf, id)
         } else {
@@ -322,7 +365,7 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
         {
             let n = &mut o.res.nodes[0];
             (n.id, n.label, n.source_file) = (id.as_str().into(), name.into(), sf.as_str().into());
-            o.seen.insert(id.clone());
+            o.seen.insert(id.clone(), 0);
             file_id.clone_from(&id);
             o.edge(&file_id, &id, Relation::CONTAINS, Loc::default());
         } else if o.node(&id, name, "code", &sf, Loc::default()) {
@@ -366,7 +409,8 @@ pub(crate) fn extract_sln(rel: &str, src: &[u8]) -> Option<Result> {
     Some(o.res)
 }
 
-/// Upstream `extract_slnx`: `<Project Path>` elements and their `<BuildDependency Project>`.
+/// Upstream `extract_slnx`: `<Project Path>` elements and their `<BuildDependency Project>`. A
+/// dependency is the one of the nearest project around it; upstream gives it to each.
 pub(crate) fn extract_slnx(rel: &str, src: &[u8]) -> Option<Result> {
     let tree = parse_xml(src)?;
     let mut o = Out::new(rel, Loc::default());
@@ -388,19 +432,21 @@ pub(crate) fn extract_slnx(rel: &str, src: &[u8]) -> Option<Result> {
         }
         ids.push(Some(id));
     }
-    for (p, from) in tree.iter_tag(&ns, "Project").into_iter().zip(ids) {
-        let Some(from) = from.filter(|f| !f.is_empty()) else {
-            continue;
-        };
-        for d in p.iter_tag(&ns, "BuildDependency") {
-            let Some(dep) = d.get("Project").filter(|s| !s.is_empty()) else {
-                continue;
-            };
+    let mut ids = ids.iter();
+    let mut open: Vec<(&El, Option<&String>)> = vec![(&tree, None)];
+    while let Some((e, mut from)) = open.pop() {
+        if e.is(&ns, "Project") {
+            from = ids.next().and_then(Option::as_ref).or(from);
+        } else if e.is(&ns, "BuildDependency")
+            && let Some(from) = from.filter(|f| !f.is_empty())
+            && let Some(dep) = e.get("Project").filter(|s| !s.is_empty())
+        {
             let (_, to) = o.project(&dep.replace('\\', "/"));
-            if !to.is_empty() && from != to && projects.contains(&to) {
-                o.edge(&from, &to, Relation::IMPORTS, Loc::default());
+            if !to.is_empty() && *from != to && projects.contains(&to) {
+                o.edge(from, &to, Relation::IMPORTS, Loc::default());
             }
         }
+        open.extend(e.kids.iter().rev().map(|k| (k, from)));
     }
     Some(o.res)
 }
@@ -477,7 +523,6 @@ pub(crate) fn extract_lpk(rel: &str, src: &[u8]) -> Option<Result> {
     // `.//Package/Name`
     let name = tree
         .iter()
-        .into_iter()
         .skip(1)
         .filter(|e| e.space.is_empty() && e.local == "Package")
         .find_map(|p| p.child("Name"));
@@ -491,7 +536,7 @@ pub(crate) fn extract_lpk(rel: &str, src: &[u8]) -> Option<Result> {
     // `.//RequiredPkgs/` and `.//Files/`: the children of each such element.
     let items = |tag: &str, sub: &str| -> Vec<String> {
         let mut v = Vec::new();
-        for e in tree.iter().into_iter().skip(1) {
+        for e in tree.iter().skip(1) {
             if e.space.is_empty() && e.local == tag {
                 for item in &e.kids {
                     if let Some(c) = item.child(sub) {
