@@ -623,7 +623,7 @@ fn rename(r: &mut Result, old: &str, new: &str) {
             *g = format!("{new}{rest}");
         }
     }
-    for f in &mut r.py_fixtures {
+    for f in r.py_fixtures.iter_mut().chain(&mut r.ts_fields) {
         if let Some(rest) = f.strip_prefix(old).filter(|x| x.starts_with('\t')) {
             *f = format!("{new}{rest}");
         }
