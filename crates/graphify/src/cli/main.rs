@@ -1980,10 +1980,10 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         {
             warn_walk_report(&rep, &scope, stderr)?;
             // Only under the lock: without it another writer is at work, and makes the page.
-            if !no_cluster && held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
+            if held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
                 if opts.no_viz {
                     super::pages::graph_page(&out_dir, false, false, stderr)?;
-                } else {
+                } else if !no_cluster {
                     super::pages::unchanged(&out_dir, out.nodes, out.communities, stderr)?;
                 }
             }

@@ -365,4 +365,43 @@ fn an_unchanged_tree_follows_no_viz_and_a_moved_head_keeps_the_page() {
     let r = run(&["update", ".", "--no-viz"], "");
     assert!(!html.exists());
     assert!(r.stderr.contains("turned off"), "{}", r.stderr);
+    // Also with `--no-cluster`: our page beside such a graph goes.
+    run(&["update", ".", "--no-cluster"], "");
+    run(&["export", "html", "."], "");
+    run(&["update", ".", "--no-cluster"], "");
+    assert!(html.exists(), "the run was not the unchanged one");
+    run(&["update", ".", "--no-cluster", "--no-viz"], "");
+    assert!(!html.exists());
+}
+
+/// Both the graph and that of its communities can be a Canvas page: a changed limit picks again.
+#[test]
+fn a_changed_limit_picks_between_the_two_canvas_pages() {
+    let t = TempDir::new();
+    let funcs: Vec<String> = (0..10_002)
+        .map(|i| format!("def f{i}():\n    pass\n"))
+        .collect();
+    // One file each two functions: over 5000 communities.
+    for (i, pair) in funcs.chunks(2).enumerate() {
+        write(&t.join(&format!("m{i}.py")), &pair.concat());
+    }
+    let run = |limit: &str| {
+        let env = [
+            ("GRAPHIFY_VIZ_NODE_LIMIT", limit),
+            ("GRAPHIFY_MTIME_GRANULARITY_MS", "0"),
+        ];
+        let r = run_in(t.path(), &["update", "."], &env);
+        assert_eq!(r.code, Some(0), "{}", r.stderr);
+        common::read(&t.join("graphify-out/graph.html"))
+    };
+    let communities = run("8000");
+    let graph = run("20000");
+    assert!(graph.contains(r#"data-graphify-node-limit="20000""#));
+    assert_ne!(graph, communities);
+    let again = run("8000");
+    assert!(
+        again.contains(r#"data-graphify-node-limit="8000""#),
+        "kept the full graph"
+    );
+    assert_eq!(again, communities);
 }

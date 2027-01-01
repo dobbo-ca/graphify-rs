@@ -137,13 +137,25 @@ pub(super) fn unchanged(
             // Over 5000 nodes the limit picks the Canvas page or the community view.
             Some(limit) if nodes > max && m.is_file() => {
                 let want = head(export::HTML_LARGE_PAGE).as_bytes();
-                let mut start = vec![0; want.len()];
-                let large = fs::File::open(&page)
-                    .and_then(|mut f| io::Read::read_exact(&mut f, &mut start))
-                    .is_ok()
-                    && start == want;
+                // The head of a Canvas page, and room for the limit after it.
+                let mut start = Vec::new();
+                let read = fs::File::open(&page).and_then(|f| {
+                    io::Read::read_to_end(
+                        &mut io::Read::take(f, want.len() as u64 + 21),
+                        &mut start,
+                    )
+                });
+                let old: Option<usize> = read
+                    .ok()
+                    .and_then(|_| start.strip_prefix(want))
+                    .and_then(|rest| rest.split(|&c| c == b'"').next())
+                    .and_then(|n| std::str::from_utf8(n).ok()?.parse().ok());
                 // The graph itself, or that of its communities.
-                large != (nodes <= limit || (communities > max && communities <= limit))
+                let large = |l: usize| nodes <= l || (communities > max && communities <= l);
+                match old {
+                    Some(old) => !large(limit) || (nodes <= old) != (nodes <= limit),
+                    None => large(limit),
+                }
             }
             _ => false,
         },
