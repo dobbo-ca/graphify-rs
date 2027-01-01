@@ -13,7 +13,7 @@ use arborist::Node;
 use gostd::strings::trim_space;
 use gostd::unicode::is_upper;
 
-use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
+use super::builder::{Builder, line, nested_path, node_text, parse_root, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use crate::idutil::make_id;
@@ -605,7 +605,7 @@ impl Ex<'_> {
         }
         let type_id = self.cs_type_id(&name, ns);
         self.b.def(&type_id, &name, &name, line(n));
-        let tps = cs_type_params(n, &HashSet::default(), src);
+        let mut tps = cs_type_params(n, &HashSet::default(), src);
         let key = cs_arity_key(&name, tps.len());
         // #349: a `partial` half, for resolve to merge with the others of its namespace.
         let ns_or = if ns.is_empty() { "-" } else { ns };
@@ -615,7 +615,7 @@ impl Ex<'_> {
             self.b.res.cs_nested.push(format!("P {type_id} {part}"));
         }
         self.cur_key = key.clone();
-        self.b.nested.scope = name.clone();
+        self.b.nested.scope = nested_path("", &name);
         let fields = self.cs_fields_up(ns, &key);
         let mut nested = HashSet::default();
         cs_nested_types(n, src, &mut nested);
@@ -792,7 +792,7 @@ impl Ex<'_> {
                     continue;
                 }
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &name, (&part, partial), &tps, ifaces);
+                    self.cs_nested(m, &type_id, &name, (&part, partial), &mut tps, ifaces);
                     continue;
                 }
                 _ => continue,
@@ -1113,7 +1113,8 @@ impl Ex<'_> {
     /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
     /// nothing binds to it by name. D-168: its calls bind to the nested methods of the file
     /// (`nested_calls`). #349: `outer_part` is the namespace and path, with arities, of the outer
-    /// type, and whether it and each type around it is `partial`.
+    /// type, and whether it and each type around it is `partial`. `tps` holds the type parameters
+    /// of the types around; those of `n` are in it while `n` is read.
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
     fn cs_nested(
@@ -1122,7 +1123,7 @@ impl Ex<'_> {
         outer_id: &str,
         outer_path: &str,
         outer_part: (&str, bool),
-        tps: &HashSet<String>,
+        tps: &mut HashSet<String>,
         ifaces: &HashSet<String>,
     ) {
         let src = self.src;
@@ -1130,15 +1131,16 @@ impl Ex<'_> {
         if name.is_empty() {
             return;
         }
-        let path = format!("{outer_path}.{name}");
+        let path = nested_path(outer_path, &name);
         self.b.nested.add_type(&path);
         let type_id = self.b.child_id(outer_id, &name);
         self.b
             .res
             .cs_nested
             .push(format!("T {outer_id} {name} {type_id}"));
-        let arity = cs_type_params(n, &HashSet::default(), src).len();
-        let part = format!("{}.{name}`{arity}", outer_part.0);
+        let mut own = cs_type_params(n, &HashSet::default(), src);
+        let arity = own.len();
+        let part = nested_path(outer_part.0, &format!("{name}`{arity}"));
         let half = outer_part.1 && cs_modifier(n, src, &["partial"]);
         let tag = if half { 'N' } else { 'A' };
         self.b.res.cs_nested.push(format!("{tag} {type_id} {part}"));
@@ -1148,26 +1150,29 @@ impl Ex<'_> {
             self.cs_delegate_ctor(&type_id, &name, n);
             self.b.res.cs_nested.push(format!("D {type_id}"));
         }
-        let tps = cs_type_params(n, tps, src);
-        cs_bases(&mut self.b, &type_id, n, src, ifaces, &tps);
+        own.retain(|p| tps.insert(p.clone()));
+        cs_bases(&mut self.b, &type_id, n, src, ifaces, tps);
         let Some(body) = n.child_by_field_name("body") else {
+            for p in &own {
+                tps.remove(p);
+            }
             return;
         };
         // D-392: its primary constructor and other halves are not read.
-        let unseen = cs_unseen_base(n, src, ifaces, &tps)
+        let unseen = cs_unseen_base(n, src, ifaces, tps)
             || kids(n).any(|k| k.kind() == "parameter_list")
             || cs_modifier(n, src, &["partial"]);
         let mut values: HashMap<String, String> = HashMap::default();
         for m in kids(body) {
-            cs_field(&mut values, m, &tps, src);
+            cs_field(&mut values, m, tps, src);
             for v in cs_init_values(m) {
                 self.cs_nested_calls(v, &type_id, &path);
-                self.cs_calls(v, &type_id, &HashMap::default(), &tps);
+                self.cs_calls(v, &type_id, &HashMap::default(), tps);
             }
             let explicit = cs_explicit(m).map(|e| node_text(e, src));
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &path, (&part, half), &tps, ifaces);
+                    self.cs_nested(m, &type_id, &path, (&part, half), tps, ifaces);
                     continue;
                 }
                 "constructor_declaration" => name.clone(),
@@ -1186,7 +1191,7 @@ impl Ex<'_> {
                         self.b.add_node(&pid, &pname, line(m));
                         self.cs_contains(&type_id, &pid, m, rel("defines"));
                         self.cs_nested_calls(m, &pid, &path);
-                        self.cs_calls(m, &pid, &HashMap::default(), &tps);
+                        self.cs_calls(m, &pid, &HashMap::default(), tps);
                     }
                     continue;
                 }
@@ -1220,7 +1225,7 @@ impl Ex<'_> {
                     .res
                     .cs_nested
                     .push(format!("M {type_id} {mname} {mid}"));
-                let ret = cs_return_info(m, &tps, src);
+                let ret = cs_return_info(m, tps, src);
                 self.b
                     .res
                     .cs_nested
@@ -1236,7 +1241,7 @@ impl Ex<'_> {
             }
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
-            self.cs_calls(m, &mid, &HashMap::default(), &tps);
+            self.cs_calls(m, &mid, &HashMap::default(), tps);
         }
         if unseen {
             self.b.res.cs_nested.push(format!("O {type_id}"));
@@ -1247,6 +1252,9 @@ impl Ex<'_> {
             .collect();
         values.sort();
         self.b.res.cs_nested.extend(values);
+        for p in &own {
+            tps.remove(p);
+        }
     }
 
     /// D-392: records the names the event declaration `m` in a type of kind `owner` declares:

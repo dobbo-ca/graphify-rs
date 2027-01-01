@@ -12,7 +12,7 @@ use arborist::Node;
 use gostd::strings::trim_space;
 
 use super::bound_calls::Bound;
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
+use super::builder::{Builder, line, nested_path, node_text, parse_root, recv_text, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::child_by_kind;
@@ -87,19 +87,106 @@ fn scala_local_types(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     out
 }
 
-/// What a reference inside a type can see.
-#[derive(Clone, Default)]
+/// What a reference inside a type can see. One for all the types around: with a copy for each,
+/// nested types took memory with the square of their depth.
+#[derive(Default)]
 struct ScalaScope {
-    /// The classes, traits and enums that the bodies around declare, by their start byte.
-    types: HashMap<String, u32>,
+    /// What the bodies around declare: a class, trait or enum by its start byte, `None` for an
+    /// alias.
+    names: HashMap<String, Option<u32>>,
     /// The names of the types nested under the bodies around: no other file's type.
     hidden: HashSet<String>,
     params: HashSet<String>,
-    aliases: HashSet<String>,
     /// A type around has a base or a self type, which can bring names in.
     open: bool,
-    /// The names in the bases and self types of the types around.
-    bases: HashSet<String>,
+    /// The start byte of the nearest body around, 0 for none.
+    body: u32,
+}
+
+/// What [`ScalaScope`] had before one type, and what that type added.
+struct ScalaOwn {
+    names: Vec<(String, Option<Option<u32>>)>,
+    hidden: Vec<String>,
+    params: Vec<String>,
+    open: bool,
+    body: u32,
+}
+
+impl ScalaScope {
+    /// Adds the type parameters of `n`. [`Self::leave`] takes them back.
+    fn enter(&mut self, n: Node<'_>, src: &[u8]) -> ScalaOwn {
+        let mut params: Vec<String> = Vec::new();
+        for p in scala_type_params(n, &HashSet::default(), src) {
+            if self.params.insert(p.clone()) {
+                params.push(p);
+            }
+        }
+        ScalaOwn {
+            names: Vec::new(),
+            hidden: Vec::new(),
+            params,
+            open: self.open,
+            body: self.body,
+        }
+    }
+
+    /// Adds what the body of `n` declares, and to `bases` where the names of its bases count.
+    fn enter_body(
+        &mut self,
+        own: &mut ScalaOwn,
+        n: Node<'_>,
+        body: Node<'_>,
+        bases: &mut HashMap<String, Vec<Span>>,
+        src: &[u8],
+    ) {
+        // `scala_nested` reads the types of the types too, but not those of a `given`.
+        if self.body == 0 || n.kind() == "given_definition" {
+            for name in scala_nested(Some(body), src) {
+                if self.hidden.insert(name.clone()) {
+                    own.hidden.push(name);
+                }
+            }
+        }
+        self.body = body.start_byte();
+        let extend = n.child_by_field_name("extend");
+        let self_type = child_by_kind(body, "self_type");
+        self.open |= extend.is_some() || self_type.is_some();
+        let mut stack: Vec<Node<'_>> = extend.into_iter().chain(self_type).collect();
+        while let Some(c) = stack.pop() {
+            if c.kind() == "type_identifier" {
+                let all = bases.entry(node_text(c, src).into_owned()).or_default();
+                all.push((body.start_byte(), body.end_byte()));
+            } else if c.kind() != "arguments" {
+                push_named_rev(&mut stack, c);
+            }
+        }
+        for c in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
+            let what = match c.kind() {
+                "class_definition" | "trait_definition" | "enum_definition" => Some(c.start_byte()),
+                "type_definition" => None,
+                _ => continue,
+            };
+            let name = field_text(c, "name", src);
+            let old = self.names.insert(name.clone(), what);
+            own.names.push((name, old));
+        }
+    }
+
+    fn leave(&mut self, own: ScalaOwn) {
+        for (name, old) in own.names.into_iter().rev() {
+            match old {
+                Some(old) => self.names.insert(name, old),
+                None => self.names.remove(&name),
+            };
+        }
+        for n in &own.hidden {
+            self.hidden.remove(n);
+        }
+        for p in &own.params {
+            self.params.remove(p);
+        }
+        (self.open, self.body) = (own.open, own.body);
+    }
 }
 
 /// Where a reference stands, to decide it when every type of the file has a node.
@@ -110,7 +197,8 @@ struct ScalaMark {
     lexical: Option<u32>,
     hidden: bool,
     open: bool,
-    bases: HashSet<String>,
+    /// [`ScalaScope::body`].
+    body: u32,
     /// #938: of a header or a field of a nested type, which binds no name without evidence.
     nested: bool,
     alias: bool,
@@ -127,6 +215,8 @@ pub(crate) struct ScalaRefs {
     ids: HashMap<u32, String>,
     /// The nested types of each name: the start byte and the name of the type around.
     decls: HashMap<String, Vec<(u32, String)>>,
+    /// The bodies of the types with each name in their bases or self type.
+    bases: HashMap<String, Vec<Span>>,
     marks: Vec<ScalaMark>,
     /// D-1200: each `x.m()` by the bytes of the call; `decl` is set when the file is read.
     sites: Vec<(Span, Bound)>,
@@ -288,17 +378,17 @@ impl Builder {
         self.scala.ids.insert(n.start_byte(), type_id.clone());
 
         let body = n.child_by_field_name("body");
-        let around = ScalaScope::default();
-        let skip = scala_type_params(n, &around.params, src);
-        self.scala_header(&type_id, n, &around, &skip, false, src);
+        let mut scope = ScalaScope::default();
+        let mut own = scope.enter(n, src);
+        self.scala_header(&type_id, n, &scope, false, src);
         let Some(body) = body else {
             return;
         };
-        let scope = scala_inner(n, body, &around, src);
+        scope.enter_body(&mut own, n, body, &mut self.scala.bases, src);
         let mut extensions = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
-            self.nested.scope = name.clone();
+            self.nested.scope = nested_path("", &name);
             if m.kind() == "extension_definition" {
                 extensions.push(m);
                 continue;
@@ -316,43 +406,38 @@ impl Builder {
                     | "enum_definition"
                     | "given_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &name, &scope, src);
+                self.scala_nested_type(m, &type_id, &name, &mut scope, src);
                 continue;
             }
             let at = self.res.type_refs.len();
-            self.scala_member(&type_id, &name, m, &skip, false, src);
+            self.scala_member(&type_id, &name, m, &scope.params, false, src);
             self.scala_mark(at, &scope, false, &HashMap::default());
         }
         // After the loop: a receiver declared further down has its node.
         for m in extensions {
-            self.nested.scope = name.clone();
+            self.nested.scope = nested_path("", &name);
             self.scala_extension(m, local, &scope, src);
         }
     }
 
-    /// The bases and class-parameter types of the type `n`.
+    /// The bases and class-parameter types of the type `n`, whose type parameters are in `scope`.
     fn scala_header(
         &mut self,
         id: &str,
         n: Node<'_>,
-        around: &ScalaScope,
-        params: &HashSet<String>,
+        scope: &ScalaScope,
         nested: bool,
         src: &[u8],
     ) {
         let at = self.res.type_refs.len();
         self.scala_bases(id, n, src);
-        self.scala_class_refs(id, n, params, src);
-        let around = ScalaScope {
-            params: params.clone(),
-            ..around.clone()
-        };
+        self.scala_class_refs(id, n, &scope.params, src);
         let qualified = if nested {
             scala_qualified(n, src)
         } else {
             HashMap::default()
         };
-        self.scala_mark(at, &around, nested, &qualified);
+        self.scala_mark(at, scope, nested, &qualified);
     }
 
     /// The types that a `val`, `var`, `type` or self type of the type `name` names.
@@ -399,14 +484,15 @@ impl Builder {
         for (i, r) in self.res.type_refs.iter().enumerate().skip(at) {
             let name = &*r.name;
             let qual = qualified.get(name).cloned();
+            let declared = scope.names.get(name).copied();
             self.scala.marks.push(ScalaMark {
                 at: i,
-                lexical: scope.types.get(name).copied().filter(|_| qual.is_none()),
+                lexical: declared.flatten().filter(|_| qual.is_none()),
                 hidden: scope.hidden.contains(name) || scope.params.contains(name),
                 open: scope.open,
-                bases: scope.bases.clone(),
+                body: scope.body,
                 nested,
-                alias: scope.aliases.contains(name),
+                alias: declared == Some(None),
                 qual,
             });
         }
@@ -456,7 +542,11 @@ impl Builder {
                 let ends = |p: &String| p.rsplit('.').next() == Some(owner);
                 match imported {
                     Some(from) => ends(from),
-                    None => m.bases.contains(owner) || imports.wildcards.iter().any(ends),
+                    None => {
+                        let all = self.scala.bases.get(owner).map_or(&[][..], Vec::as_slice);
+                        all.iter().any(|s| s.0 <= m.body && m.body < s.1)
+                            || imports.wildcards.iter().any(ends)
+                    }
                 }
             };
             let cousin = match self.scala.decls.get(name).map(Vec::as_slice) {
@@ -535,7 +625,7 @@ impl Builder {
         n: Node<'_>,
         outer_id: &str,
         outer_path: &str,
-        around: &ScalaScope,
+        scope: &mut ScalaScope,
         src: &[u8],
     ) {
         let name = scala_type_name(n, src);
@@ -543,7 +633,7 @@ impl Builder {
             return;
         }
         let type_id = self.child_id(outer_id, &name);
-        let path = format!("{outer_path}.{name}");
+        let path = nested_path(outer_path, &name);
         self.nested.add_type(&path);
         self.add_node(&type_id, &name, line(n));
         self.scala.ids.insert(n.start_byte(), type_id.clone());
@@ -563,10 +653,13 @@ impl Builder {
             ..Edge::default()
         });
         let body = n.child_by_field_name("body");
-        let skip = scala_type_params(n, &around.params, src);
-        self.scala_header(&type_id, n, around, &skip, true, src);
-        let Some(body) = body else { return };
-        let scope = scala_inner(n, body, around, src);
+        let mut own = scope.enter(n, src);
+        self.scala_header(&type_id, n, scope, true, src);
+        let Some(body) = body else {
+            scope.leave(own);
+            return;
+        };
+        scope.enter_body(&mut own, n, body, &mut self.scala.bases, src);
         let mut extensions = Vec::new();
         for i in 0..body.child_count() {
             let Some(m) = body.child(i) else { continue };
@@ -583,21 +676,22 @@ impl Builder {
                     | "enum_definition"
                     | "given_definition"
             ) {
-                self.scala_nested_type(m, &type_id, &path, &scope, src);
+                self.scala_nested_type(m, &type_id, &path, scope, src);
             } else if m.kind() == "extension_definition" {
                 extensions.push(m);
             } else {
-                self.scala_field(&type_id, &name, m, &scope, true, src);
+                self.scala_field(&type_id, &name, m, scope, true, src);
                 let at = self.res.type_refs.len();
                 self.scala_member(&type_id, &name, m, &scope.params, true, src);
-                self.scala_mark(at, &scope, false, &HashMap::default());
+                self.scala_mark(at, scope, false, &HashMap::default());
             }
         }
         for m in extensions {
             self.nested.scope = path.clone();
             let local = self.scala.local.clone();
-            self.scala_extension(m, &local, &scope, src);
+            self.scala_extension(m, &local, scope, src);
         }
+        scope.leave(own);
     }
 
     /// One method of the type `name` (node `type_id`): a node, a contains edge, its signature
@@ -668,8 +762,8 @@ impl Builder {
     ) {
         let recv = scala_extension_receiver(n, src);
         // The node of a receiver that a body around declares.
-        let nested = recv.as_ref().and_then(|r| scope.types.get(r));
-        let nested = nested.and_then(|at| self.scala.ids.get(at)).cloned();
+        let nested = recv.as_ref().and_then(|r| *scope.names.get(r)?);
+        let nested = nested.and_then(|at| self.scala.ids.get(&at)).cloned();
         let recv = recv.filter(|r| nested.is_some() || local.contains(r));
         let skip = scala_type_params(n, &scope.params, src);
         for i in 0..n.child_count() {
@@ -1172,39 +1266,6 @@ fn scala_receiver_table(
         stack.extend((0..n.named_child_count()).filter_map(|i| n.named_child(i)));
     }
     table
-}
-
-/// What the bodies of `n` see: `around`, and what `body` declares.
-fn scala_inner(n: Node<'_>, body: Node<'_>, around: &ScalaScope, src: &[u8]) -> ScalaScope {
-    let mut s = around.clone();
-    s.params = scala_type_params(n, &around.params, src);
-    s.hidden.extend(scala_nested(Some(body), src));
-    let extend = n.child_by_field_name("extend");
-    let self_type = child_by_kind(body, "self_type");
-    s.open |= extend.is_some() || self_type.is_some();
-    let mut stack: Vec<Node<'_>> = extend.into_iter().chain(self_type).collect();
-    while let Some(c) = stack.pop() {
-        if c.kind() == "type_identifier" {
-            s.bases.insert(node_text(c, src).into_owned());
-        } else if c.kind() != "arguments" {
-            push_named_rev(&mut stack, c);
-        }
-    }
-    for c in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
-        let name = field_text(c, "name", src);
-        match c.kind() {
-            "class_definition" | "trait_definition" | "enum_definition" => {
-                s.aliases.remove(&name);
-                s.types.insert(name, c.start_byte());
-            }
-            "type_definition" => {
-                s.types.remove(&name);
-                s.aliases.insert(name);
-            }
-            _ => {}
-        }
-    }
-    s
 }
 
 /// The last name of each qualified name in the bases and the `derives` clause of `n`, with

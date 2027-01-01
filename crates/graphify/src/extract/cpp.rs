@@ -10,7 +10,9 @@ use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, full_recv_text, line, node_text, parse_root, recv_text, short_text, walk, walk_kinds,
+};
 use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{
     Excluded, blank_decl_macros, blank_define_comments, blank_qml_macros, cond_views, find,
@@ -19,7 +21,7 @@ use super::cpp_blank::{
 use super::cpp_resolve::CPP_QUALIFIER_MAX;
 use super::extract::{Def, Result};
 use super::lua::first_named;
-use crate::idutil::make_id;
+use crate::idutil::{bound_id, make_id};
 use crate::model::{Confidence, Edge, Loc, Relation, rel};
 
 /// The Go `builder` plus its `cppTParams` (the template parameters in scope).
@@ -1107,7 +1109,7 @@ impl Cpp {
         }
         let mut path = match outer {
             None => self.nsp.join("::"),
-            Some(_) => self.tpath.clone(),
+            Some(_) => bound_id(&self.tpath).into_owned(),
         };
         if !path.is_empty() {
             path.push_str("::");
@@ -1116,7 +1118,7 @@ impl Cpp {
         // D-1141: `class Widget::Impl {..}` is `Widget::Impl`, not `Impl`.
         let mut qpath = match outer {
             None => self.nsp.join("::"),
-            Some(_) => self.qpath.clone(),
+            Some(_) => bound_id(&self.qpath).into_owned(),
         };
         let mut written = n.child_by_field_name("name");
         // D-1230: `class Foo::Impl` is inside a class that is not around it here.
@@ -1230,7 +1232,7 @@ impl Cpp {
                 .res
                 .cpp_types
                 .push(format!("C\t{name}\t{}:{}", self.b.file, cpp_span(n).0));
-            let key = outer.map_or_else(|| name.clone(), |k| format!("{k}_{name}"));
+            let key = outer.map_or_else(|| name.clone(), |k| format!("{}_{name}", bound_id(k)));
             // D-260: each definition of a class, by its full path.
             self.b.res.cpp_types.push(format!("K\t{path}"));
             let saved_path = std::mem::replace(&mut self.tpath, path);
@@ -2255,7 +2257,12 @@ impl Cpp {
                         nm = x.child_by_field_name("name");
                     }
                     if let Some(nm) = nm {
-                        let recv = recv_text(Some(func), Some(nm), src);
+                        let mut recv = full_recv_text(Some(func), Some(nm), src);
+                        // The arguments of a specialization name it. With no call in them, no other
+                        // call keeps them too.
+                        if !recv.ends_with('>') || recv.contains('(') {
+                            recv = short_text(recv);
+                        }
                         // `::read()` in `File::read` is the global one, no recursion.
                         if recv.is_empty() {
                             let name = cpp_name_text(Some(nm), src);

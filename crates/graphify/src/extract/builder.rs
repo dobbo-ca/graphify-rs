@@ -683,8 +683,15 @@ pub(crate) fn short_text(s: String) -> String {
     ends(&s, &format!("(?{})", s.len()))
 }
 
+/// D-1360: the path of the type `name` in the type of the path `outer`, "" for none. An outer path
+/// or a name that is long is cut as an id is; the name still ends the path.
+pub(crate) fn nested_path(outer: &str, name: &str) -> String {
+    let dot = if outer.is_empty() { "" } else { "." };
+    format!("{}{dot}{}", bound_id(outer), bound_id(name))
+}
+
 /// D-1360: the label of a node, without its middle when it is long.
-fn short_label(s: &str) -> Cow<'_, str> {
+pub(crate) fn short_label(s: &str) -> Cow<'_, str> {
     if s.len() <= MAX_TEXT {
         return Cow::Borrowed(s);
     }

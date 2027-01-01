@@ -22,7 +22,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower, trim_space};
 
-use super::builder::base_type_name;
+use super::builder::{base_type_name, short_label};
 use super::cpp_resolve::{CIncludes, CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
@@ -1403,6 +1403,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         objects: &py_objects,
         root_names: &OnceLock::new(),
         followed: &Mutex::default(),
+        elsewhere: &Mutex::default(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -8674,9 +8675,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                             "".into()
                         };
                         let q = match super::cpp::cpp_split_qual(&spec).1 {
-                            q if q.contains('<') => q,
-                            _ => recv_tail(&c.recv),
+                            // The label of the type, which is what qualifies its members.
+                            q if q.contains('<') => short_label(q),
+                            _ => recv_tail(&c.recv).into(),
                         };
+                        let q = &*q;
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped
                         // `store` is no `Store.Put`. A qualified type (`p.Store`) names an
@@ -11147,6 +11150,48 @@ struct Py<'a> {
     /// D-366: file, name, whether for a type -> what [`Py::follow`] found, and whether that is what it
     /// finds on the way from any other name too: no cycle leads back to the name.
     followed: &'a Followed,
+    /// D-366: file, name -> what [`Py::bound_elsewhere`] found.
+    elsewhere: &'a Mutex<HashMap<Key2, bool>>,
+}
+
+/// A name on the way of [`Py::follow`].
+struct PyStep<'a> {
+    key: Key2,
+    /// See [`Py::own_def`].
+    own: Option<String>,
+    aliases: &'a [&'a ImportAlias],
+    /// The imports not followed yet, of which those marked `lost` come next.
+    rest: std::slice::Iter<'a, &'a ImportAlias>,
+    lost: u32,
+    /// What those imports bind the name to: two things when they differ.
+    hits: Vec<String>,
+    /// The first place on the way that `hits` rests on.
+    low: usize,
+    /// How many names were read before this one.
+    ring: usize,
+}
+
+/// The place of a name that is not on the way.
+const NO_PLACE: usize = usize::MAX;
+
+impl<'a> PyStep<'a> {
+    /// D-366: the next import that can bind the name. One that the module leaves bound comes
+    /// before a definition of its own, and that before the others.
+    fn next(&mut self, types: bool) -> Option<&'a ImportAlias> {
+        loop {
+            let lost = self.lost;
+            if let Some(a) = self.rest.find(|a| a.lost == lost) {
+                return Some(a);
+            }
+            self.lost = match lost {
+                0 if self.hits.is_empty() && self.own.is_none() => PY_FALLBACK,
+                PY_FALLBACK if self.hits.len() != 1 && types => PY_TYPE_ONLY,
+                _ => return None,
+            };
+            self.hits.clear();
+            self.rest = self.aliases.iter();
+        }
+    }
 }
 
 impl Py<'_> {
@@ -11160,7 +11205,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, true, mods, &mut HashMap::default())
+        self.follow(from, spec, name, true, mods)
     }
 
     /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
@@ -11171,7 +11216,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, false, mods, &mut HashMap::default())
+        self.follow(from, spec, name, false, mods)
     }
 
     /// The file of the module `spec` that `from` imports, or "", with the memo `mods`.
@@ -11185,7 +11230,7 @@ impl Py<'_> {
         f
     }
 
-    /// `seen` holds the names on the way here, and whether the way came back to them.
+    /// Follows the imports in a loop, as a chain of them can be long, and reads each name once.
     fn follow(
         &self,
         from: &str,
@@ -11193,69 +11238,92 @@ impl Py<'_> {
         name: &str,
         types: bool,
         mods: &mut HashMap<Key2, String>,
-        seen: &mut HashMap<Key2, bool>,
     ) -> String {
         let f = self.py_file(from, spec, mods);
         if f.is_empty() {
             return String::new();
         }
-        if !seen.is_empty() {
-            return self.left_bound(&f, name, types, mods, seen);
-        }
-        // Many calls of a name that many branches import follow the imports once. A name that one
-        // import binds is followed here, not by a call in a call: a chain of them can be long.
         let memo = || (self.followed.lock()).unwrap_or_else(PoisonError::into_inner);
-        // Each name on the way, with what it is when the rest of the way leads to nothing.
-        let mut way: Vec<(Key2, String)> = Vec::new();
+        let mut way: Vec<PyStep<'_>> = Vec::new();
+        // Each name on the way, by its place, and each one read that rests on a name on the way:
+        // what it is, and the first such place.
+        let mut seen: HashMap<Key2, (Option<String>, usize)> = HashMap::default();
+        // The names of `seen` that are read, and whether each is nothing in any case.
+        let mut ring: Vec<(Key2, bool)> = Vec::new();
         let mut key = k2(&f, name);
-        let mut id = loop {
-            if let Some(hit) = seen.get_mut(&key) {
-                *hit = true;
-                break self.own_def(&key).unwrap_or_default();
-            }
-            let known = memo().get(&(key.clone(), types)).cloned();
-            if let Some((id, _)) = known.filter(|(_, anywhere)| *anywhere || way.is_empty()) {
-                break id;
-            }
+        loop {
             let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
-            let own = self.own_def(&key);
-            let a = match aliases {
-                [a] if a.lost == 0 => a,
-                [a] if own.is_none()
-                    && (a.lost == PY_FALLBACK || types && a.lost == PY_TYPE_ONLY) =>
-                {
-                    a
-                }
-                [] | [_] => break own.unwrap_or_default(),
-                _ => {
-                    let id = self.left_bound(&key[0], &key[1], types, mods, seen);
-                    way.push((key, String::new()));
-                    break id;
-                }
+            let mut found = match seen.get(&key) {
+                _ if aliases.is_empty() => Some((self.own_def(&key).unwrap_or_default(), NO_PLACE)),
+                // A cycle of re-exports names nothing.
+                Some((None, at)) => Some((self.own_def(&key).unwrap_or_default(), *at)),
+                Some((Some(id), low)) => Some((id.clone(), *low)),
+                None => (memo().get(&(key.clone(), types)))
+                    .filter(|(_, anywhere)| *anywhere || way.is_empty())
+                    .map(|(id, _)| (id.clone(), NO_PLACE)),
             };
-            let f = self.py_file(&key[0], &a.spec, mods);
-            seen.insert(key.clone(), false);
-            way.push((key, own.unwrap_or_default()));
-            if f.is_empty() {
-                break String::new();
+            if found.is_none() {
+                seen.insert(key.clone(), (None, way.len()));
+                way.push(PyStep {
+                    own: self.own_def(&key),
+                    key,
+                    aliases,
+                    rest: aliases.iter(),
+                    lost: 0,
+                    hits: Vec::new(),
+                    low: NO_PLACE,
+                    ring: ring.len(),
+                });
             }
-            key = k2(&f, &a.imported);
-        };
-        // From the name that the way comes back to, each name is another thing when the search
-        // starts elsewhere, unless all are nothing.
-        let hit = way.iter().position(|(k, _)| seen.get(k) == Some(&true));
-        let hit =
-            hit.filter(|&i| !id.is_empty() || way[i..].iter().any(|(_, own)| !own.is_empty()));
-        for (i, (key, own)) in way.into_iter().enumerate().rev() {
-            if id.is_empty() {
-                id = own;
-            }
-            let anywhere = hit.is_none_or(|h| i < h);
-            if anywhere || hit == Some(i) {
-                memo().insert((key, types), (id.clone(), anywhere));
-            }
+            // Each name that has no more imports to follow is found, and so a hit of the one before.
+            key = loop {
+                let Some(mut top) = way.pop() else {
+                    return found.unwrap_or_default().0;
+                };
+                if let Some((id, low)) = found.take() {
+                    top.low = top.low.min(low);
+                    if !id.is_empty() && top.hits.len() < 2 && !top.hits.contains(&id) {
+                        top.hits.push(id);
+                    }
+                }
+                if let Some(a) = top.next(types) {
+                    let f = self.py_file(&top.key[0], &a.spec, mods);
+                    way.push(top);
+                    if f.is_empty() {
+                        continue;
+                    }
+                    break k2(&f, &a.imported);
+                }
+                let at = way.len();
+                let nothing = top.own.as_ref().is_none_or(String::is_empty);
+                let id = match &top.hits[..] {
+                    [] => top.own.unwrap_or_default(),
+                    [id] => id.clone(),
+                    _ => String::new(),
+                };
+                let nothing = nothing && id.is_empty();
+                if top.low < at {
+                    seen.insert(top.key.clone(), (Some(id.clone()), top.low));
+                    ring.push((top.key, nothing));
+                    found = Some((id, top.low));
+                    continue;
+                }
+                // The names of a cycle are each another thing when the search starts elsewhere,
+                // unless all are nothing.
+                // ponytail: so a search from each name of a cycle reads all of it again.
+                seen.remove(&top.key);
+                let all = nothing && ring[top.ring..].iter().all(|(_, nothing)| *nothing);
+                for (k, _) in ring.drain(top.ring..) {
+                    seen.remove(&k);
+                    if all {
+                        memo().insert((k, types), (String::new(), true));
+                    }
+                }
+                let anywhere = all || top.low == NO_PLACE;
+                memo().insert((top.key, types), (id.clone(), anywhere));
+                found = Some((id, NO_PLACE));
+            };
         }
-        id
     }
 
     /// The one top-level definition of its own that a file has for a name; empty for two.
@@ -11267,58 +11335,25 @@ impl Py<'_> {
         Some(own.next().map_or_else(|| id.to_string(), |_| String::new()))
     }
 
-    /// D-366: what the file `f` leaves `name` bound to, for [`Self::follow`].
-    fn left_bound(
-        &self,
-        f: &str,
-        name: &str,
-        types: bool,
-        mods: &mut HashMap<Key2, String>,
-        seen: &mut HashMap<Key2, bool>,
-    ) -> String {
-        let key = k2(f, name);
-        let own = self.own_def(&key);
-        let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
-        // A cycle of re-exports names nothing.
-        let again = seen.contains_key(&key);
-        let aliases = if again { &[] } else { aliases };
-        seen.insert(key, again);
-        // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
-        let mut bound = |lost: u32| -> Option<String> {
-            let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
-                .map(|a| self.follow(f, &a.spec, &a.imported, types, mods, seen))
-                .filter(|id| !id.is_empty())
-                .collect();
-            hits.sort_by(Ord::cmp);
-            hits.dedup();
-            (hits.len() < 2).then(|| hits.pop().unwrap_or_default())
-        };
-        // An import that the module leaves bound comes before a definition of its own.
-        match bound(0) {
-            Some(id) if id.is_empty() => {}
-            hit => return hit.unwrap_or_default(),
-        }
-        if let Some(own) = own {
-            return own;
-        }
-        let mut id = bound(PY_FALLBACK).unwrap_or_default();
-        if id.is_empty() && types {
-            id = bound(PY_TYPE_ONLY).unwrap_or_default();
-        }
-        id
-    }
-
     /// D-366: whether the module `spec`, which has no one definition for `name`, binds the name
     /// to something else, to one of several, or only in a function: no namesake is meant.
     fn bound_elsewhere(&self, from: &str, spec: &str, name: &str) -> bool {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
+        let memo = || (self.elsewhere.lock()).unwrap_or_else(PoisonError::into_inner);
+        // What the last name of the way is, each name on it is.
         let mut seen: HashSet<Key2> = HashSet::default();
-        while let Some(f) = self.module(&from, &spec) {
+        let elsewhere = loop {
+            let Some(f) = self.module(&from, &spec) else {
+                break false;
+            };
             let key = k2(&f, &name);
+            if let Some(&known) = memo().get(&key) {
+                break known;
+            }
             let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
             let mut live = all.iter().filter(|a| matches!(a.lost, 0 | PY_FALLBACK));
             let Some(a) = live.next() else {
-                return !all.is_empty() || self.in_body.contains(&key);
+                break !all.is_empty() || self.in_body.contains(&key);
             };
             let sub = format!(
                 "{}.{}",
@@ -11333,11 +11368,12 @@ impl Py<'_> {
             let module = self.module(&f, &sub).is_some()
                 && !self.module(&f, &a.spec).is_some_and(|p| star(&p));
             if live.next().is_some() || module || !seen.insert(key) {
-                return true;
+                break true;
             }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
-        }
-        false
+        };
+        memo().extend(seen.into_iter().map(|k| (k, elsewhere)));
+        elsewhere
     }
 
     /// D-235: the file of the module `spec` that the file `from` imports.

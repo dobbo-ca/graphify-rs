@@ -18,7 +18,7 @@ fn edges(srcs: &[(&str, &str)], relation: &str) -> BTreeSet<String> {
 /// Each interface embeds both of the level below: the ways down to `I0` double with each level.
 #[test]
 fn go_interfaces_that_share_embeds() {
-    let n = 18;
+    let n = 22;
     let mut src = "package p\ntype T struct{}\n".to_string();
     for i in 0..=n {
         let embeds = match i {
@@ -32,7 +32,8 @@ fn go_interfaces_that_share_embeds() {
     }
     // A cycle, an unknown embed, and one more name than any type has.
     src.push_str("type A interface { M0(); B }\ntype B interface { M1(); A }\n");
-    src.push_str("type C interface { M0(); Nope }\ntype D interface { M0(); Other(); I18 }\n");
+    src.push_str("type C interface { M0(); Nope }\n");
+    writeln!(src, "type D interface {{ M0(); Other(); I{n} }}").unwrap();
     let got = edges(&[("a.go", &src)], "dispatches_to");
     let want =
         (0..=n).flat_map(|i| ["I", "J"].map(|t| format!("a.go:{t}{i}.M{i}() a.go:T.M{i}()")));
@@ -99,6 +100,43 @@ fn python_chain_of_import_aliases() {
     assert_eq!(got, [format!("b.py:f() m.py:x{n}()")].into());
 }
 
+/// Two imports of each name, and a chain that ends in no definition, each name of it called.
+#[test]
+fn python_chain_of_names_with_two_imports() {
+    let n = 3000;
+    let (mut src, mut use_) = (String::new(), "from m import x0\n".to_string());
+    for i in 0..n {
+        let import = format!("from m import x{} as x{i}", i + 1);
+        writeln!(src, "try:\n    {import}\nexcept E:\n    {import}").unwrap();
+        writeln!(src, "from m import z{} as z{i}", i + 1).unwrap();
+        writeln!(use_, "from m import z{i}\ndef g{i}():\n    z{i}()").unwrap();
+    }
+    writeln!(src, "def x{n}(): pass").unwrap();
+    use_.push_str("def f():\n    x0()\n");
+    let got = edges(&[("m.py", &src), ("b.py", &use_)], "calls");
+    assert_eq!(got, [format!("b.py:f() m.py:x{n}()")].into());
+}
+
+/// Each type kept a copy of all the names that the types around it see.
+#[test]
+fn scala_types_nested_deep() {
+    let n = 1500;
+    let mut src = "class A {\n".to_string();
+    for i in 0..n {
+        writeln!(src, "class N{i}[T{i}] extends B{i} {{").unwrap();
+    }
+    writeln!(src, "def f(x: N1): T1 = null\n{}", "}\n".repeat(n)).unwrap();
+    // Outside of `N0`, what it declares is no type, and its parameter is none of `Z`.
+    src.push_str("class Z { def g(x: N1, y: T0): N0 = null }\n}\nclass T0\n");
+    let got = edges(&[("a.scala", &src)], "references");
+    let want = [
+        format!("a.scala:N{}.f() a.scala:N1", n - 1),
+        "a.scala:Z.g() a.scala:N0".into(),
+        "a.scala:Z.g() a.scala:T0".into(),
+    ];
+    assert_eq!(got, want.into());
+}
+
 /// Nine ways on from each class, eight levels up, and the field is on none of them but the last.
 #[test]
 fn ts_field_of_a_base_with_many_ways_up() {
@@ -160,6 +198,19 @@ fn a_long_receiver_keeps_its_ends() {
         recv.starts_with("m.g(['x'") && recv.ends_with("]).K") && recv.len() < 300,
         "{recv}"
     );
+}
+
+/// The arguments of a specialization tell it from the others, however long they are.
+#[test]
+fn cpp_call_of_a_long_specialization() {
+    let args = vec!["T0<int>"; 200].join(",");
+    let src = format!(
+        "template<class T> struct T0 {{}};\ntemplate<class... T> struct Box {{}};\n\
+         template<> struct Box<{args}> {{ static void make() {{}} }};\n\
+         void f() {{ Box<{args}>::make(); }}\n"
+    );
+    let got = edges(&[("a.cpp", &src)], "calls");
+    assert_eq!(got.len(), 1, "{got:?}");
 }
 
 /// D-1360: an id holds the ids of all that is around it.
@@ -228,6 +279,10 @@ fn ids_and_labels_have_a_limit() {
         assert!(!r.over_budget && r.nodes.len() > 1, "{rel}: not read");
         let text: usize = r.nodes.iter().map(|n| n.id.len() + n.label.len()).sum();
         assert!(text < 1_000_000, "{rel}: {text} bytes");
+        // The paths of the types.
+        let text = r.cs_nested.iter().chain(&r.cpp_types).map(String::len);
+        let text: usize = text.sum();
+        assert!(text < 1_500_000, "{rel}: {text} bytes");
         let ids: BTreeSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids.len(), r.nodes.len(), "{rel}");
         assert!(
