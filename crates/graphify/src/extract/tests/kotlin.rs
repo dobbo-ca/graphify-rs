@@ -1000,3 +1000,17 @@ fn kotlin_this_of_another_object_takes_no_property_type() {
         );
     }
 }
+
+#[test]
+fn a_long_call_chain_on_this_stays_fast() {
+    kinds::register_kinds();
+    for body in [
+        format!("this.sb{}", ".append(1)".repeat(500)),
+        format!("{}1{}", "this.sb.append(".repeat(500), ")".repeat(500)),
+    ] {
+        let src = format!("class A {{\n val sb: B\n fun f() {{ {body} }}\n}}\n");
+        let start = std::time::Instant::now();
+        crate::testutil::on_worker_stack(|| file_from_bytes("A.kt", src.as_bytes()));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+}

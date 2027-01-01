@@ -11,7 +11,7 @@ use arborist::Node;
 
 use super::bound_calls::Bound;
 use super::builder::{
-    Builder, full_recv_text, line, node_text, parse_root, short_text, walk_kinds,
+    Builder, Climber, climb, full_recv_text, line, node_text, parse_root, short_text, walk_kinds,
 };
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::golang::field_text;
@@ -689,7 +689,9 @@ impl Builder {
             .filter_map(|n| kt_first(*n, "class_body"))
             .map(|b| b.start_byte()..b.end_byte())
             .collect();
-        walk_kinds(body, mask, |c| {
+        let Some(body) = body else { return };
+        let mut climber = None;
+        walk_kinds(Some(body), mask, |c| {
             let i = skip.partition_point(|r| r.end <= c.start_byte());
             if skip.get(i).is_some_and(|r| r.start <= c.start_byte()) {
                 return true;
@@ -779,10 +781,14 @@ impl Builder {
                         // that type.
                         let t = match recv.strip_prefix("this.") {
                             // The property of the innermost type, whatever a local shadows (#563).
-                            Some(p) if kt_this_is_the_type(c, src) => {
-                                scope.and_then(|s| s.props.get(p)).cloned()
-                            }
-                            Some(_) => None,
+                            // Whether there is such a property comes first: the climb costs more.
+                            Some(p) => (scope.and_then(|s| s.props.get(p)))
+                                .filter(|_| {
+                                    let climber = climber
+                                        .get_or_insert_with(|| Climber::new(body, climb(body)));
+                                    kt_this_is_the_type(&climber.climb(c), src)
+                                })
+                                .cloned(),
                             None => {
                                 let end = recv.find(|c: char| {
                                     !(gostd::unicode::is_letter(c)
@@ -1236,11 +1242,11 @@ fn kt_literals(body: Node<'_>) -> Vec<Node<'_>> {
     out
 }
 
-/// Whether `this` at `n` is the enclosing class or object: not an anonymous object, a companion
-/// object, the receiver of an extension function or that of a scope function (#563).
-fn kt_this_is_the_type(n: Node<'_>, src: &[u8]) -> bool {
-    let mut p = n.parent();
-    while let Some(x) = p {
+/// Whether `this` below the nodes `ups`, the nearest first, is the enclosing class or object: not
+/// an anonymous object, a companion object, the receiver of an extension function or that of a
+/// scope function (#563).
+fn kt_this_is_the_type(ups: &[Node<'_>], src: &[u8]) -> bool {
+    for (i, x) in ups.iter().enumerate() {
         match x.kind() {
             "object_literal" | "companion_object" => return false,
             // `fun Foo.bar()`: the receiver is followed by a dot.
@@ -1249,23 +1255,20 @@ fn kt_this_is_the_type(n: Node<'_>, src: &[u8]) -> bool {
             {
                 return false;
             }
-            "lambda_literal" if kt_rebinds_this(x, src) => return false,
+            "lambda_literal" if kt_rebinds_this(*x, &ups[i + 1..], src) => return false,
             "class_declaration" | "object_declaration" => return true,
             _ => {}
         }
-        p = x.parent();
     }
     true
 }
 
-/// Whether the lambda is that of `o.apply`, `o.run` or `with(o)`: `this` in it is `o`.
+/// Whether the lambda below `ups` is that of `o.apply`, `o.run` or `with(o)`: `this` in it is `o`.
 // ponytail: the standard scope functions by name; a DSL builder with a receiver still passes
-fn kt_rebinds_this(lambda: Node<'_>, src: &[u8]) -> bool {
-    let mut p = lambda.parent();
-    while let Some(x) = p.filter(|x| x.kind() != "call_expression") {
-        p = x.parent();
-    }
-    let Some(call) = p else { return false };
+fn kt_rebinds_this(lambda: Node<'_>, ups: &[Node<'_>], src: &[u8]) -> bool {
+    let Some(call) = ups.iter().find(|x| x.kind() == "call_expression") else {
+        return false;
+    };
     kt_rebinds(&src[call.start_byte() as usize..lambda.start_byte() as usize])
 }
 
