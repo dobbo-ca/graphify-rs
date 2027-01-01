@@ -454,6 +454,8 @@ pub struct Vaulted {
     pub notes: usize,
     /// Files that were there already and that no earlier export wrote.
     pub skipped: Vec<String>,
+    /// Notes of an earlier export that this one does not make, now gone.
+    pub pruned: usize,
 }
 
 /// `export obsidian`: the notes, `.obsidian/graph.json` and `graph.canvas` in `dir`, which may
@@ -503,6 +505,7 @@ pub fn obsidian_from_json(
     let linked = fs::symlink_metadata(&config_dir).is_ok_and(|m| m.file_type().is_symlink());
     // Stale files go first, so a note renamed only in case is written under its new name.
     let planned: HashSet<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+    let mut pruned = 0;
     for name in &before {
         if planned.contains(name.as_str()) || (linked && name == CONFIG) {
             continue;
@@ -512,12 +515,13 @@ pub fn obsidian_from_json(
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(path_err("remove", &path, &e));
             }
-            _ => {}
+            _ => pruned += 1,
         }
     }
     let mut out = Vaulted {
         notes: 0,
         skipped: Vec::new(),
+        pruned,
     };
     let mut mine = Vec::new();
     for (i, (name, content)) in files.iter().enumerate() {

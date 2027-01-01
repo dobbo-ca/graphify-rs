@@ -48,6 +48,28 @@ means the name is ambiguous: give `FILE:NAME`. Exit 4 means no match.
 4. Read `graphify-out/GRAPH_REPORT.md` for the project's "god nodes" (core
    abstractions), surprising cross-file connections, and import cycles.
 
+## Pictures and exports
+
+`graphify build`, `update`, `watch` and `cluster-only` write
+`graphify-out/graph.html`, an interactive view; `--no-viz` turns it off.
+
+| Command | Output in `graphify-out/` |
+|---|---|
+| `graphify export html` | `graph.html` (communities only, for a large graph) |
+| `graphify export callflow-html` | `<project>-callflow.html`, Mermaid call flows |
+| `graphify export obsidian [--dir PATH]` | `obsidian/`, one note per node |
+| `graphify export wiki` | `wiki/`, start at `index.md` |
+| `graphify export svg` | `graph.svg` |
+| `graphify export graphml` | `graph.graphml` (Gephi, yEd) |
+| `graphify export neo4j` / `falkordb` | `cypher.txt`; `--push URI` loads a database |
+| `graphify tree` | `GRAPH_TREE.html`, a collapsible tree |
+
+For `/graphify <path> [flags]`, run `graphify build <path>`, then one export per
+flag: `--wiki`, `--svg`, `--obsidian`, `--graphml`, `--neo4j` and `--falkordb`
+are `graphify export <format> <path>`. `--obsidian-dir DIR` is `--dir DIR`;
+`--neo4j-push URI` and `--falkordb-push URI` are `--push URI`. `--no-viz` goes
+on `build`.
+
 ## Terraform: cloudposse null-label modules
 
 Module blocks sourced from cloudposse null-label are tagged `[null-label]` in

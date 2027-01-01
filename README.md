@@ -22,6 +22,21 @@ This conflicts with `graphify-go`: both install a `graphify` binary. Or download
 
 A line such as `language.inc=php` in the project's `.graphifyrc` reads `.inc` files as PHP. The value is a language or an extension (`.php`).
 
+## Pictures and exports
+
+`build`, `update`, `watch` and `cluster-only` write `graphify-out/graph.html`, an interactive view of the graph; `--no-viz` turns it off. `graphify export <format>` writes the rest into `graphify-out/`:
+
+| Format | Output |
+|---|---|
+| `html` | `graph.html` again (a large graph shows communities only) |
+| `callflow-html` | `<project>-callflow.html`, Mermaid call-flow diagrams |
+| `obsidian` | `obsidian/`, one note per node (`--dir` for your own vault) |
+| `wiki` | `wiki/`, Markdown articles from `index.md` |
+| `svg`, `graphml` | `graph.svg`, `graph.graphml` (Gephi, yEd) |
+| `neo4j`, `falkordb` | `cypher.txt`; `--push <uri>` loads a database instead |
+
+`graphify tree` writes `GRAPH_TREE.html`, a collapsible tree by folder and file. With the installed skill, `/graphify . --wiki` (also `--svg`, `--obsidian`, `--graphml`, `--neo4j`, `--falkordb`) asks the agent to build, then run that export; `--no-viz` builds without `graph.html`.
+
 ## Precise lookups
 
 For one symbol or file, these print `file:line` answers, far shorter than a `query`:

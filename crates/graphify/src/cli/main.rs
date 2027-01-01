@@ -3211,12 +3211,23 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             let vault = vault.unwrap_or_else(|| join(&[&out_dir, "obsidian"]));
             let done =
                 export::obsidian_from_json(jp, labels, Path::new(&vault), named).map_err(msg)?;
-            if !done.skipped.is_empty() {
+            if done.pruned > 0 {
                 w!(
                     stderr,
-                    "[graphify] WARNING: skipped {} file(s) graphify did not create: {}\n",
-                    done.skipped.len(),
-                    done.skipped[..done.skipped.len().min(5)].join(", ")
+                    "[graphify] pruned {} note(s) for nodes no longer in the graph\n",
+                    done.pruned
+                )?;
+            }
+            let n = done.skipped.len();
+            if n > 0 {
+                let more = match n.saturating_sub(5) {
+                    0 => String::new(),
+                    m => format!(" (+{m} more)"),
+                };
+                w!(
+                    stderr,
+                    "[graphify] WARNING: skipped {n} pre-existing file(s) graphify did not create, to avoid overwriting your notes: {}{more}. Export into an empty directory (or the default graphify-out/obsidian) to get the full vault.\n",
+                    done.skipped[..n.min(5)].join(", ")
                 )?;
             }
             w!(
@@ -3264,6 +3275,12 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         "callflow-html" => {
             let done =
                 export::callflow_from_json(jp, labels, Path::new(&out_dir), &flow).map_err(msg)?;
+            if done.nodes >= 5000 {
+                w!(
+                    stderr,
+                    "WARNING: Large graph -- Mermaid rendering may be slow. Consider --max-sections 5.\n"
+                )?;
+            }
             let out = done.path.display();
             w!(
                 stdout,

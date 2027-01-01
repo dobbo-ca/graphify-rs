@@ -17,7 +17,7 @@ use super::export::{Error, path_err};
 use super::formats::read_object;
 use super::html::escape;
 use crate::cli::save_result::civil_from_days;
-use crate::detect::go_lossy;
+use crate::detect::{go_lossy, graphify_out_name};
 use crate::fsutil::write_file_atomic;
 use crate::query::is_construction;
 
@@ -1406,8 +1406,9 @@ fn hyperedge_cards(hyperedges: &[&Row]) -> String {
 fn project_name(json_path: &Path) -> String {
     let path = fs::canonicalize(json_path).unwrap_or_else(|_| json_path.to_path_buf());
     let dir = path.parent();
+    let out = graphify_out_name();
     let dir = match dir {
-        Some(d) if d.file_name().is_some_and(|n| n == "graphify-out") => d.parent(),
+        Some(d) if d.file_name().is_some_and(|n| n == out.as_str()) => d.parent(),
         d => d,
     };
     dir.and_then(Path::file_name).map_or_else(
