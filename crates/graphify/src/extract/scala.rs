@@ -288,10 +288,8 @@ fn scala_locals(body: Option<Node<'_>>, src: &[u8]) -> (HashMap<String, Vec<Span
 /// non-`using` clause, generic and qualified types reduced to their last name. `None` when it
 /// names no type or one of the extension's own type parameters.
 fn scala_extension_receiver(n: Node<'_>, src: &[u8]) -> Option<String> {
-    let clause = kids(n).find(|c| {
-        c.kind() == "parameters"
-            && !(0..c.child_count()).any(|j| c.child(j).is_some_and(|u| u.kind() == "using"))
-    })?;
+    let clause =
+        kids(n).find(|c| c.kind() == "parameters" && !kids(*c).any(|u| u.kind() == "using"))?;
     let param = named_kids(clause).find(|c| c.kind() == "parameter")?;
     let mut t = param.child_by_field_name("type")?;
     if t.kind() == "generic_type" {
@@ -902,10 +900,8 @@ impl Builder {
             match c.kind() {
                 "type_identifier" => name = node_text(c, src).into_owned(),
                 "stable_type_identifier" => {
-                    for j in 0..c.named_child_count() {
-                        if let Some(s) = c.named_child(j) {
-                            name = node_text(s, src).into_owned();
-                        }
+                    for s in named_kids(c) {
+                        name = node_text(s, src).into_owned();
                     }
                 }
                 _ => {}
@@ -923,10 +919,8 @@ impl Builder {
         for c in named_kids(n) {
             match c.kind() {
                 "class_parameters" => {
-                    for j in 0..c.named_child_count() {
-                        if let Some(p) = c.named_child(j)
-                            && p.kind() == "class_parameter"
-                        {
+                    for p in named_kids(c) {
+                        if p.kind() == "class_parameter" {
                             self.scala_type_refs(type_id, p.child_by_field_name("type"), skip, src);
                         }
                     }
@@ -966,10 +960,8 @@ impl Builder {
                         continue;
                     }
                     params = true;
-                    for j in 0..c.named_child_count() {
-                        if let Some(p) = c.named_child(j)
-                            && p.kind() == "parameter"
-                        {
+                    for p in named_kids(c) {
+                        if p.kind() == "parameter" {
                             self.scala_type_refs(id, p.child_by_field_name("type"), &skip, src);
                         }
                     }
@@ -1040,15 +1032,9 @@ impl Builder {
                     {
                         next.push(base);
                     }
-                    for i in 0..t.named_child_count() {
-                        if let Some(args) = t.named_child(i)
-                            && args.kind() == "type_arguments"
-                        {
-                            for j in 0..args.named_child_count() {
-                                if let Some(a) = args.named_child(j) {
-                                    next.push(a);
-                                }
-                            }
+                    for args in named_kids(t) {
+                        if args.kind() == "type_arguments" {
+                            next.extend(named_kids(args));
                         }
                     }
                     stack.extend(next.into_iter().rev());
@@ -1338,10 +1324,8 @@ fn scala_nested(body: Option<Node<'_>>, src: &[u8]) -> HashSet<String> {
 fn scala_type_params(n: Node<'_>, skip: &HashSet<String>, src: &[u8]) -> HashSet<String> {
     let mut out = skip.clone();
     let mut stack = Vec::new();
-    for i in 0..n.named_child_count() {
-        if let Some(c) = n.named_child(i)
-            && c.kind() == "type_parameters"
-        {
+    for c in named_kids(n) {
+        if c.kind() == "type_parameters" {
             stack.push(c);
         }
     }

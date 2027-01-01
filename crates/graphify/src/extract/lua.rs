@@ -315,9 +315,7 @@ pub(crate) fn child_by_kind<'t>(n: arborist::Node<'t>, kind: &str) -> Option<arb
 
 /// Go `firstNamed` (`lua.go:233`): the first named child of `n`.
 pub(crate) fn first_named(n: arborist::Node<'_>) -> Option<arborist::Node<'_>> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.is_named())
+    kids(n).find(|c| c.is_named())
 }
 
 #[cfg(test)]

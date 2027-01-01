@@ -333,6 +333,11 @@ struct NsFn {
     own: bool,
 }
 
+/// The function of a `using` scope `f:id`, which is not a path in a namespace `f` (`f::app`).
+fn fn_scope(scope: &str) -> Option<&str> {
+    scope.strip_prefix("f:").filter(|id| !id.starts_with(':'))
+}
+
 /// The names of the namespace path `path`, without the anonymous namespace of `file`.
 fn ns_comps(path: &str, file: &str) -> Vec<String> {
     let own_anon = format!("@anon:{file}");
@@ -637,7 +642,7 @@ impl<'a> CppTypes<'a> {
                     for seg in name.split("::").filter(|s| !s.is_empty()) {
                         x.namespaces.insert(seg.to_string());
                     }
-                    let scope = if scope.starts_with("f:") {
+                    let scope = if fn_scope(scope).is_some() {
                         scope.into()
                     } else {
                         anon(scope, file)
@@ -1097,7 +1102,7 @@ impl<'a> CppTypes<'a> {
         }
         // `using impl::Sock;` in `api`: `api::Sock` is `impl::Sock`.
         for (scope, name, kind) in self.usings.values().flatten() {
-            if *kind != "f" || scope.is_empty() || scope.starts_with("f:") {
+            if *kind != "f" || scope.is_empty() || fn_scope(scope).is_some() {
                 continue;
             }
             let last = name.rsplit("::").next().unwrap_or(name);
@@ -1355,7 +1360,7 @@ impl<'a> CppTypes<'a> {
         for (&file, usings) in &self.usings {
             let of = out.entry(file).or_default();
             for &(ref scope, written, kind) in usings {
-                let (at, base) = match scope.strip_prefix("f:") {
+                let (at, base) = match fn_scope(scope) {
                     Some(id) => {
                         let pk = self.paths.get(id).map_or("", |p| &**p);
                         (scope.to_string(), ns_comps(pk, file))

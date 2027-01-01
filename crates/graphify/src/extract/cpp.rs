@@ -245,9 +245,7 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
 /// `compound_statement` around byte `b` is not a `compound_statement`, and there is one.
 fn in_list(root: Node<'_>, b: usize) -> bool {
     let mut n = root;
-    while let Some(c) = (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.start_byte() as usize <= b && b < c.end_byte() as usize)
+    while let Some(c) = kids(n).find(|c| c.start_byte() as usize <= b && b < c.end_byte() as usize)
     {
         n = c;
     }
@@ -364,15 +362,20 @@ impl Cpp {
         if kind != "template_declaration" && !kind.starts_with("preproc_") {
             self.alias_scope = matches!(kind, "translation_unit" | "declaration_list");
         }
-        for (i, c) in (0..).zip(kids(n)) {
+        // The tokens after one are read only in an ERROR.
+        let pieces: Vec<Node<'_>> = if n.is_error() {
+            kids(n).collect()
+        } else {
+            Vec::new()
+        };
+        for (i, c) in kids(n).enumerate() {
             // D-254: `J\ttag` for `struct tag {` whose body the parse left in pieces.
-            if n.kind() == "ERROR"
-                && matches!(c.kind(), "struct" | "union" | "enum")
-                && let (Some(tag), Some(open)) = (n.child(i + 1), n.child(i + 2))
+            if matches!(c.kind(), "struct" | "union" | "enum")
+                && let Some([tag, open]) = pieces.get(i + 1..i + 3)
                 && tag.kind() == "type_identifier"
                 && open.kind() == "{"
             {
-                let tag = node_text(tag, src);
+                let tag = node_text(*tag, src);
                 self.b.res.cpp_types.push(format!("J\t{tag}"));
             }
             match c.kind() {
@@ -499,11 +502,8 @@ impl Cpp {
             if alias {
                 names.push(cpp_name_text(n.child_by_field_name("name"), src));
             } else {
-                for j in 0..n.child_count() {
-                    if n.field_name_for_child(j) != Some("declarator") {
-                        continue;
-                    }
-                    let mut cur = n.child(j);
+                for d in declarators(n) {
+                    let mut cur = Some(d);
                     while let Some(d) = cur
                         && d.kind() != "type_identifier"
                     {
@@ -582,11 +582,8 @@ impl Cpp {
         if n.kind() == "alias_declaration" {
             names.push(cpp_name_text(n.child_by_field_name("name"), src));
         } else {
-            for j in 0..n.child_count() {
-                if n.field_name_for_child(j) != Some("declarator") {
-                    continue;
-                }
-                let mut cur = n.child(j);
+            for d in declarators(n) {
+                let mut cur = Some(d);
                 while let Some(d) = cur
                     && d.kind() != "type_identifier"
                 {
@@ -639,12 +636,8 @@ impl Cpp {
         if n.has_error() {
             return;
         }
-        for i in 0..n.child_count() {
-            let Some(d) = n.child(i) else { continue };
-            if n.field_name_for_child(i) != Some("declarator")
-                || cpp_is_method_decl(Some(d))
-                || cpp_returns_function_pointer(d)
-            {
+        for d in declarators(n) {
+            if cpp_is_method_decl(Some(d)) || cpp_returns_function_pointer(d) {
                 continue;
             }
             for (name, _) in cpp_bound_names(d, src) {
@@ -805,11 +798,7 @@ impl Cpp {
         self.cpp_record_types(&id, n, "", &parts, src);
         self.cpp_signature(&id, n, src);
         // A `static` function has internal linkage, like a function of an anonymous namespace.
-        if (0..n.child_count()).any(|i| {
-            n.child(i).is_some_and(|c| {
-                c.kind() == "storage_class_specifier" && node_text(c, src) == "static"
-            })
-        }) {
+        if kids(n).any(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static") {
             self.qual = "@anon".to_string();
         }
         self.cpp_calls(n, &parts, &id, src);
@@ -935,15 +924,13 @@ impl Cpp {
             let Some(name) = n.child_by_field_name("name") else {
                 return false;
             };
-            let target = (0..n.named_child_count())
-                .filter_map(|i| n.named_child(i))
-                .find(|c| {
-                    c.start_byte() > name.start_byte()
-                        && matches!(
-                            c.kind(),
-                            "namespace_identifier" | "nested_namespace_specifier"
-                        )
-                });
+            let target = named_kids(n).find(|c| {
+                c.start_byte() > name.start_byte()
+                    && matches!(
+                        c.kind(),
+                        "namespace_identifier" | "nested_namespace_specifier"
+                    )
+            });
             if let Some(t) = target {
                 let t = gostd::strings::fields(&node_text(t, src)).concat();
                 let t = t.trim_start_matches(':').to_string();
@@ -1027,10 +1014,8 @@ impl Cpp {
         let Some(args) = t.child_by_field_name("arguments") else {
             return;
         };
-        for i in 0..args.named_child_count() {
-            if let Some(a) = args.named_child(i)
-                && a.kind() == "type_descriptor"
-            {
+        for a in named_kids(args) {
+            if a.kind() == "type_descriptor" {
                 self.cpp_type_refs(id, a.child_by_field_name("type"), src, loc);
             }
         }
@@ -1192,15 +1177,11 @@ impl Cpp {
         // D-1141: the qualified name a written `A::T` is compared with.
         self.b.res.cpp_types.push(format!("QN\t{type_id}\t{qpath}"));
 
-        for i in 0..n.named_child_count() {
-            let Some(c) = n.named_child(i) else { continue };
+        for c in named_kids(n) {
             if c.kind() != "base_class_clause" {
                 continue;
             }
-            for j in 0..c.named_child_count() {
-                let Some(mut base) = c.named_child(j) else {
-                    continue;
-                };
+            for mut base in named_kids(c) {
                 if base.kind() == "access_specifier" {
                     continue;
                 }
@@ -1277,10 +1258,8 @@ impl Cpp {
             }
             // `template <class T> static T v;` is a variable template member.
             if m.kind() == "template_declaration" {
-                for j in 0..m.named_child_count() {
-                    if let Some(c) = m.named_child(j)
-                        && matches!(c.kind(), "declaration" | "field_declaration")
-                    {
+                for c in named_kids(m) {
+                    if matches!(c.kind(), "declaration" | "field_declaration") {
                         self.cpp_fields(c, type_id, name, src);
                         self.cpp_method_decls(c, type_id, name, src);
                     }
@@ -1293,10 +1272,8 @@ impl Cpp {
             // D-197: `friend void f() {..}` defines a free function; upstream's walk has no
             // `friend_declaration` branch, so the function inside is a plain one.
             if m.kind() == "friend_declaration" {
-                for j in 0..m.named_child_count() {
-                    if let Some(c) = m.named_child(j)
-                        && c.kind() == "function_definition"
-                    {
+                for c in named_kids(m) {
+                    if c.kind() == "function_definition" {
                         self.cpp_func(c, m, src);
                     }
                 }
@@ -1304,11 +1281,7 @@ impl Cpp {
             // D-150: `template<class T> void Inline() {}` in the body is a method too; its
             // parameters name no type while it lasts.
             let tmpl = (m.kind() == "template_declaration")
-                .then(|| {
-                    (0..m.named_child_count())
-                        .filter_map(|j| m.named_child(j))
-                        .find(|c| c.kind() == "function_definition")
-                })
+                .then(|| named_kids(m).find(|c| c.kind() == "function_definition"))
                 .flatten();
             let outer_params = tmpl.map(|_| {
                 let inner = cpp_template_params(m, &self.t_params, src);
@@ -1446,10 +1419,7 @@ impl Cpp {
                 .or_else(|| first_named(d));
         }
         if let Some(params) = decl.and_then(|d| d.child_by_field_name("parameters")) {
-            for i in 0..params.named_child_count() {
-                let Some(p) = params.named_child(i) else {
-                    continue;
-                };
+            for p in named_kids(params) {
                 if p.kind() != "parameter_declaration" {
                     continue;
                 }
@@ -1465,14 +1435,10 @@ impl Cpp {
                 "declaration" => {
                     let t = self.cpp_decl_type(n.child_by_field_name("type"), src);
                     let (from, to) = local.scope().map_or((fs, fe), cpp_span);
-                    for i in 0..n.child_count() {
-                        if let Some(d) = n.child(i)
-                            && n.field_name_for_child(i) == Some("declarator")
-                        {
-                            for (name, typed) in cpp_bound_names(d, src) {
-                                let t = if typed { t.clone() } else { String::new() };
-                                vars.push((name, t, cpp_span(n).0, from, to));
-                            }
+                    for d in declarators(n) {
+                        for (name, typed) in cpp_bound_names(d, src) {
+                            let t = if typed { t.clone() } else { String::new() };
+                            vars.push((name, t, cpp_span(n).0, from, to));
                         }
                     }
                 }
@@ -1523,19 +1489,12 @@ impl Cpp {
     /// `T\tpath\tname` for a namespace-scope function declared `static` (`static void run();`):
     /// a later definition of it without `static` keeps the internal linkage.
     fn cpp_static_decls(&mut self, n: Node<'_>, src: &[u8]) {
-        let is_static = (0..n.child_count()).any(|i| {
-            n.child(i).is_some_and(|c| {
-                c.kind() == "storage_class_specifier" && node_text(c, src) == "static"
-            })
-        });
+        let is_static =
+            kids(n).any(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static");
         if !is_static {
             return;
         }
-        for i in 0..n.child_count() {
-            let Some(mut d) = n.child(i) else { continue };
-            if n.field_name_for_child(i) != Some("declarator") {
-                continue;
-            }
+        for mut d in declarators(n) {
             while matches!(
                 d.kind(),
                 "pointer_declarator" | "reference_declarator" | "parenthesized_declarator"
@@ -1559,9 +1518,8 @@ impl Cpp {
     /// The names a namespace-scope declaration declares (`extern Conn* g_conn;`): a global
     /// is another reading of a receiver name, so no local type is trusted beside it.
     fn cpp_global_names(&mut self, n: Node<'_>, src: &[u8]) {
-        for i in 0..n.child_count() {
-            let Some(d) = n.child(i) else { continue };
-            if n.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+        for d in declarators(n) {
+            if cpp_is_method_decl(Some(d)) {
                 continue;
             }
             for (name, _) in cpp_bound_names(d, src) {
@@ -1647,9 +1605,9 @@ impl Cpp {
     /// `contains` edge from the class, and a bodiless definition for resolution. Upstream
     /// `engine.py:11699-11721`.
     fn cpp_method_decls(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
-        for i in 0..m.child_count() {
-            let Some(d) = m.child(i) else { continue };
-            if m.field_name_for_child(i) != Some("declarator") || !cpp_is_method_decl(Some(d)) {
+        let mut sig = None;
+        for d in declarators(m) {
+            if !cpp_is_method_decl(Some(d)) {
                 continue;
             }
             let (_, mname) = cpp_declarator_name(Some(d), src);
@@ -1663,7 +1621,9 @@ impl Cpp {
                 path: self.tpath.clone(),
                 name: mname,
                 loc: line(d),
-                sig: cpp_member_sig(m, m.parent(), &self.conditionals, src),
+                sig: (sig
+                    .get_or_insert_with(|| cpp_member_sig(m, m.parent(), &self.conditionals, src)))
+                .clone(),
             });
         }
     }
@@ -1789,9 +1749,8 @@ impl Cpp {
             }
         }
         for f in decls {
-            for j in 0..f.child_count() {
-                let Some(d) = f.child(j) else { continue };
-                if f.field_name_for_child(j) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+            for d in declarators(f) {
+                if cpp_is_method_decl(Some(d)) {
                     continue;
                 }
                 let fname = cpp_field_name(d, src);
@@ -1807,15 +1766,17 @@ impl Cpp {
     /// data member a `field_declaration` declares (`int a, *b;`, `static int n;`, `T (*cb)(int);`).
     /// A method declaration is not a field.
     fn cpp_fields(&mut self, m: Node<'_>, type_id: &str, owner: &str, src: &[u8]) {
-        for i in 0..m.child_count() {
-            let Some(d) = m.child(i) else { continue };
-            if m.field_name_for_child(i) != Some("declarator") || cpp_is_method_decl(Some(d)) {
+        let mut after = kids(m).peekable();
+        for d in declarators(m) {
+            if cpp_is_method_decl(Some(d)) {
                 continue;
             }
             // `int Q::*pm;` parses as the field `Q` followed by an ERROR: a pointer to member.
             // D-197: that is a lone `:` ERROR; the one of `Q_OBJECT public: Foo()` holds nodes and
             // leaves `public` a field.
-            if m.child(i + 1)
+            after.by_ref().find(|c| *c == d);
+            if after
+                .peek()
                 .is_some_and(|x| x.is_error() && x.named_child_count() == 0)
             {
                 continue;
@@ -2040,8 +2001,7 @@ impl Cpp {
         } else {
             None
         };
-        for i in 0..c.child_count() {
-            let Some(k) = c.child(i) else { continue };
+        for k in kids(c) {
             if !matches!(
                 k.kind(),
                 "identifier" | "qualified_identifier" | "namespace_identifier"
@@ -2091,9 +2051,8 @@ impl Cpp {
                 .or_else(|| first_named(d));
         }
         if let Some(params) = decl.and_then(|d| d.child_by_field_name("parameters")) {
-            for i in 0..params.named_child_count() {
-                if let Some(p) = params.named_child(i)
-                    && p.kind() == "parameter_declaration"
+            for p in named_kids(params) {
+                if p.kind() == "parameter_declaration"
                     && let Some(d) = p.child_by_field_name("declarator")
                 {
                     out.push((cpp_field_name(d, src), whole.0, whole.1));
@@ -2105,12 +2064,9 @@ impl Cpp {
             match n.kind() {
                 "declaration" => {
                     let (_, to) = local.scope().map_or(whole, bytes);
-                    for i in 0..n.child_count() {
+                    for d in declarators(n) {
                         // A local prototype (`int box(int);`) names the function, not a value.
-                        if let Some(d) = n.child(i)
-                            && n.field_name_for_child(i) == Some("declarator")
-                            && d.kind() != "function_declarator"
-                        {
+                        if d.kind() != "function_declarator" {
                             for (name, _) in cpp_bound_names(d, src) {
                                 out.push((name, n.end_byte(), to));
                             }
@@ -2302,8 +2258,7 @@ impl Cpp {
 /// no field.
 fn cpp_bodies(func: Node<'_>) -> Vec<CppPart<'_>> {
     let body = func.child_by_field_name("body");
-    (0..func.child_count())
-        .filter_map(|i| func.child(i))
+    kids(func)
         .filter(|c| {
             c.kind() == "field_initializer_list" || c.kind() == "try_statement" && body.is_none()
         })
@@ -2414,6 +2369,11 @@ fn cpp_span(n: Node<'_>) -> (u32, u32) {
     (n.start_position().row + 2, n.end_position().row + 2)
 }
 
+/// The declarators of a declaration, in one read (see [`kids`]).
+fn declarators(n: Node<'_>) -> Vec<Node<'_>> {
+    n.children_by_field_name("declarator", &mut n.walk())
+}
+
 /// The names a declarator binds, each with whether its type is the declared one: a structured
 /// binding (`auto [a, b] = f();`) binds several names of types the declaration does not give.
 fn cpp_bound_names(d: Node<'_>, src: &[u8]) -> Vec<(String, bool)> {
@@ -2425,8 +2385,7 @@ fn cpp_bound_names(d: Node<'_>, src: &[u8]) -> Vec<(String, bool)> {
             None => return vec![(cpp_field_name(d, src), true)],
         }
     }
-    (0..cur.named_child_count())
-        .filter_map(|i| cur.named_child(i))
+    named_kids(cur)
         .filter(|c| c.kind() == "identifier")
         .map(|c| (node_text(c, src).into_owned(), false))
         .collect()
@@ -2466,10 +2425,7 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
     let Some(list) = n.child_by_field_name("parameters") else {
         return out;
     };
-    for i in 0..list.named_child_count() {
-        let Some(mut p) = list.named_child(i) else {
-            continue;
-        };
+    for mut p in named_kids(list) {
         // `int N`: a value, but `v<T, N>` reads it as a type name.
         if let Some(d) = p.child_by_field_name("declarator")
             && d.kind() == "identifier"
@@ -2488,10 +2444,8 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
             continue;
         }
         // `class T = Default`: the first type name is the parameter.
-        for j in 0..p.named_child_count() {
-            if let Some(c) = p.named_child(j)
-                && c.kind() == "type_identifier"
-            {
+        for c in named_kids(p) {
+            if c.kind() == "type_identifier" {
                 out.insert(node_text(c, src).into_owned());
                 break;
             }
@@ -2516,13 +2470,11 @@ fn cpp_member_sig(
         return String::new();
     };
     let mut parts: Vec<String> = Vec::new();
-    for i in 0..m.child_count() {
-        if let Some(c) = m.child(i) {
-            match c.kind() {
-                "type_qualifier" => parts.push(norm(c)),
-                "=" | "default_method_clause" | "delete_method_clause" => return String::new(),
-                _ => {}
-            }
+    for c in kids(m) {
+        match c.kind() {
+            "type_qualifier" => parts.push(norm(c)),
+            "=" | "default_method_clause" | "delete_method_clause" => return String::new(),
+            _ => {}
         }
     }
     if parent.is_some_and(|p| p.kind() == "template_declaration")
@@ -2559,11 +2511,8 @@ fn cpp_member_sig(
         return String::new();
     }
     parts.push(cpp_param_types(params, src));
-    for i in 0..f.child_count() {
-        if let Some(c) = f.child(i)
-            && c.start_byte() >= params.end_byte()
-            && c.kind() != "virtual_specifier"
-        {
+    for c in kids(f) {
+        if c.start_byte() >= params.end_byte() && c.kind() != "virtual_specifier" {
             parts.push(norm(c));
         }
     }
@@ -2576,13 +2525,10 @@ fn cpp_member_sig(
 /// comments: `(const T &a, int = 3)` is `( const T & , int )`.
 fn cpp_param_types(params: Node<'_>, src: &[u8]) -> String {
     let mut skip: HashSet<(u32, u32)> = HashSet::default();
-    for i in 0..params.named_child_count() {
-        let Some(p) = params.named_child(i) else {
-            continue;
-        };
+    for p in named_kids(params) {
         if let Some(v) = p.child_by_field_name("default_value") {
             skip.insert((v.start_byte(), v.end_byte()));
-            for t in (0..p.child_count()).filter_map(|j| p.child(j)) {
+            for t in kids(p) {
                 if t.kind() == "=" {
                     skip.insert((t.start_byte(), t.end_byte()));
                 }
@@ -2741,10 +2687,7 @@ fn cpp_specialization(n: Node<'_>, parent: Node<'_>, src: &[u8]) -> Option<(Stri
         return None;
     }
     let body = n.child_by_field_name("body").map(|b| b.start_byte());
-    if (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .any(|c| Some(c.start_byte()) != body && c.has_error())
-    {
+    if kids(n).any(|c| Some(c.start_byte()) != body && c.has_error()) {
         return None;
     }
     let mut d = n.child_by_field_name("declarator")?;

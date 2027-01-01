@@ -365,9 +365,7 @@ impl<'t> Scopes<'t> {
             }
             let params = kids(base).filter(|c| c.kind() == "class_parameters");
             for p in params.flat_map(kids) {
-                let field = (0..p.child_count())
-                    .filter_map(|i| p.child(i))
-                    .any(|c| matches!(c.kind(), "val" | "var"));
+                let field = super::builder::kids(p).any(|c| matches!(c.kind(), "val" | "var"));
                 if field && !private(p, src) && field_text(p, "name", src) == name {
                     return Some(self.type_of(p.child_by_field_name("type"), src));
                 }

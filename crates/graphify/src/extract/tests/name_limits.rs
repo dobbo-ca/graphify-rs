@@ -60,15 +60,15 @@ fn csharp_scopes_are_quick() {
     let fields = rep(2800, |i| {
         format!("class C{i}{{B{i} b;void M(){{b.F();}}}}\n")
     });
-    let types = rep(4000, |i| format!("class B{i}{{}}\n"));
-    let generic = rep(4000, |i| format!("void M{i}(){{F<int>();}}\n"));
+    let types = rep(6400, |i| format!("class B{i}{{}}\n"));
+    let generic = rep(6400, |i| format!("void M{i}(){{F<int>();}}\n"));
     quick(
         "a.cs",
         &[
             ("usings", usings + &fields),
             (
                 "bases",
-                rep(3000, |i| format!("class C{i}:C{}{{T f;}}\n", i + 1)),
+                rep(3800, |i| format!("class C{i}:C{}{{T f;}}\n", i + 1)),
             ),
             ("generic calls", format!("class A{{{types}{generic}}}")),
         ],
@@ -191,7 +191,7 @@ fn jvm_types_are_quick() {
             ("nested types", format!("class A{{{types}}}")),
         ],
     );
-    let (open, close) = ("class A{".repeat(3000), "}".repeat(3000));
+    let (open, close) = ("class A{".repeat(4500), "}".repeat(4500));
     quick("a.kt", &[("deep types", format!("{open}val a=f(){close}"))]);
 }
 
@@ -266,4 +266,113 @@ fn reads_stop_at_the_limits() {
     );
     assert_eq!(nodes("a.java", java.clone()).calls.len(), 100);
     assert_eq!(types("a.java", java), 64);
+}
+
+/// A run of comments (`@`) in a list: the places that read the children of such a node.
+fn wide(rel: &str, lists: &[&'static str]) {
+    let comments = "/**/".repeat(30000);
+    let source = |s: &&'static str| (*s, s.replace('@', &comments));
+    quick(rel, &lists.iter().map(source).collect::<Vec<_>>());
+}
+
+#[test]
+fn wide_lists_of_cpp_are_quick() {
+    wide(
+        "a.cpp",
+        &[
+            "void g(){int a,@ b;}",
+            "int a,@ b;",
+            "static void a(int),@ b(int);",
+            "class A{int a,@ b;};",
+            "class A{void a(),@ b();};",
+            "class A{struct{int a,@ b;};};",
+            "class A{struct{int a;}@ b;};",
+            "typedef int a,@ b;",
+            "void g(){typedef int a,@ b;}",
+            "void g(int a,@ int b){}",
+            "class A{void g(int a,@ int b);};",
+            "class A{void g(int a @);};",
+            "class A{void g()@const;};",
+            "class A{void @g();};",
+            "void g(){auto[a,@ b]=f();}",
+            "class A:B,@ C{};",
+            "class A:B<int,@ C>{};",
+            "class A @{};",
+            "template<class T,@ class U>class A{};",
+            "class A{template<class T>@void g(){}};",
+            "class A{friend @void g(){}};",
+            "class A{A()@:a(f()){}};",
+            "void @g(){f();}",
+            "using @a::b;",
+            "namespace a @=b;",
+            "template<>void @g<int>(){}",
+        ],
+    );
+}
+
+#[test]
+fn wide_lists_of_java_are_quick() {
+    wide(
+        "a.java",
+        &[
+            "class A{int a,@ b;}",
+            "class A{A a=f(),@ b=g();}",
+            "interface A{int a=1,@ b=2;}",
+            "class A{void m(){A a,@ b;a.f();}}",
+            "class A{void m(int a,@ int b){}}",
+            "class A{void m(int a @){}}",
+            "class A{void m(int @...a){}}",
+            "class A{A(int a,@ int b){}}",
+            "class A{void m(){f(a,@ b);}}",
+            "class A{void m(){g((a,@ b)->a.f());}}",
+            "class A{void m(){g((B a,@ B b)->a.f());}}",
+            "class A{B<C,@ D>a;}",
+            "class A implements B,@ C{}",
+            "interface A extends B,@ C{}",
+            "class A<T,@ U>{}",
+            "record A(int a,@ int b){}",
+            "record A(int @a){}",
+            "import @a.b.C;",
+            "package @a.b;",
+            "enum A{B;@void m(){}}",
+            "class A{static @int a;}",
+            "class A{private @static void m(){}}",
+        ],
+    );
+}
+
+#[test]
+fn wide_lists_of_kt_are_quick() {
+    wide(
+        "a.kt",
+        &[
+            "class A(val a:B,@ val b:C)",
+            "class A(val @a:B)",
+            "class A:B(),@ C",
+            "class A:B<C,@ D>()",
+            "class A<T,@ U>",
+            "class A{companion object @{fun m(){}}}",
+            "class A{companion object{@fun m(){}}}",
+            "fun f(a:A,@ b:B){a.m()}",
+            "fun @f(a:A){a.m()}",
+            "fun f(a:A)@:B{a.m()}",
+            "import @a.b.C",
+            "typealias A @=B",
+            "enum class A{B{@override fun m(){}}}",
+        ],
+    );
+}
+
+#[test]
+fn wide_lists_of_scala_are_quick() {
+    wide(
+        "a.scala",
+        &[
+            "class A(val a:B,@ val b:C){def m()=a.f()}",
+            "class A(@val a:B){def m()=a.f()}",
+            "class A{def m(a:B,@ b:C)=a.f()}",
+            "class A{def m(a:B[C,@ D])=a.f()}",
+            "extension(@a:B)def m()=a.f()",
+        ],
+    );
 }

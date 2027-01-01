@@ -7,7 +7,7 @@ use std::cell::RefCell;
 
 use arborist::{Language, Node};
 
-use super::builder::{line, node_text};
+use super::builder::{kids, line, named_kids, node_text};
 use super::extract::TypeRef;
 use crate::model::Loc;
 use crate::model::Text;
@@ -238,7 +238,7 @@ fn note_later(n: Node<'_>, src: &[u8]) {
     let at = line(n);
     let named = |n| {
         let n: Node<'_> = n;
-        (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+        named_kids(n)
     };
     let typed = |c: &Node<'_>| c.kind().ends_with("_type");
     let note = |t, ctx| note_type(t, ctx, at, src);
@@ -318,7 +318,7 @@ fn note_type(t: Node<'_>, ctx: &'static str, at: Loc, src: &[u8]) {
     };
     // upstream reads the first name of Swift's `A.B`
     let mut named = false;
-    for c in (0..t.named_child_count()).filter_map(|i| t.named_child(i)) {
+    for c in named_kids(t) {
         let name = c.kind() == "type_identifier";
         if !(kind == "user_type" && name && named) {
             note_type(c, ctx, at, src);
@@ -434,8 +434,7 @@ pub(super) fn note(root: Node<'_>, src: &[u8]) {
         }
         // Kotlin has no field for it: the type after the value parameters.
         if kind & is::FUNCTION_DECLARATION != 0 {
-            let after = (0..n.child_count())
-                .filter_map(|i| n.child(i))
+            let after = kids(n)
                 .skip_while(|c| c.kind() != "function_value_parameters")
                 .skip(1)
                 .take_while(|c| c.kind() != "function_body");

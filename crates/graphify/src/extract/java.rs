@@ -106,17 +106,15 @@ fn java_function(b: &mut Builder, rets: &mut HashMap<String, String>, m: Node<'_
     java_anon(b, rets, &id, &anon, &skip, src);
     let refs = b.res.type_refs.len();
     if let Some(ps) = m.child_by_field_name("parameters") {
-        for i in 0..ps.named_child_count() {
-            if let Some(p) = ps.named_child(i) {
-                match p.kind() {
-                    "formal_parameter" => {
-                        java_type_refs(b, &id, p.child_by_field_name("type"), &skip, false, src)
-                    }
-                    "spread_parameter" => {
-                        java_type_refs(b, &id, java_spread_type(p), &skip, false, src)
-                    }
-                    _ => {}
+        for p in named_kids(ps) {
+            match p.kind() {
+                "formal_parameter" => {
+                    java_type_refs(b, &id, p.child_by_field_name("type"), &skip, false, src)
                 }
+                "spread_parameter" => {
+                    java_type_refs(b, &id, java_spread_type(p), &skip, false, src)
+                }
+                _ => {}
             }
         }
     }
@@ -263,8 +261,7 @@ fn java_body(
             }
             "enum_constant" => java_enum_constant(b, rets, type_id, m, src),
             "enum_body_declarations" => {
-                for j in 0..m.named_child_count() {
-                    let Some(f) = m.named_child(j) else { continue };
+                for f in named_kids(m) {
                     match f.kind() {
                         // Upstream labels an enum's methods `.name()`, with no type before the dot.
                         "method_declaration" | "constructor_declaration" => {
@@ -306,10 +303,8 @@ fn java_field_nodes(b: &mut Builder, owner_id: &str, owner: &str, f: Node<'_>, s
     } else {
         "field"
     };
-    for i in 0..f.named_child_count() {
-        if let Some(d) = f.named_child(i)
-            && d.kind() == "variable_declarator"
-        {
+    for d in named_kids(f) {
+        if d.kind() == "variable_declarator" {
             b.field(owner_id, owner, &field_text(d, "name", src), kind, line(d));
         }
     }
@@ -320,10 +315,8 @@ fn java_field_nodes(b: &mut Builder, owner_id: &str, owner: &str, f: Node<'_>, s
 fn java_field_types(b: &mut Builder, owner_id: &str, f: Node<'_>, src: &[u8]) {
     // One of no project type hides the field of its name in a base (D-566).
     let t = java_recv_type(f.child_by_field_name("type"), &b.java_names, src);
-    for i in 0..f.named_child_count() {
-        if let Some(d) = f.named_child(i)
-            && d.kind() == "variable_declarator"
-        {
+    for d in named_kids(f) {
+        if d.kind() == "variable_declarator" {
             let name = field_text(d, "name", src);
             if !name.is_empty() {
                 b.res.java_rets.push(format!("{owner_id}.{name} {t}"));
@@ -366,14 +359,8 @@ fn lombok_imported(src: &[u8]) -> bool {
 /// when the file imports `lombok.Getter` or `lombok.*`. `Some(true)` for `@Getter(AccessLevel.NONE)`.
 fn lombok_getter(decl: Node<'_>, names: &JavaNames, src: &[u8]) -> Option<bool> {
     let imported = || *names.lombok.get_or_init(|| lombok_imported(src));
-    for i in 0..decl.named_child_count() {
-        let Some(mods) = decl.named_child(i).filter(|m| m.kind() == "modifiers") else {
-            continue;
-        };
-        for j in 0..mods.named_child_count() {
-            let Some(a) = mods.named_child(j) else {
-                continue;
-            };
+    for mods in named_kids(decl).filter(|m| m.kind() == "modifiers") {
+        for a in named_kids(mods) {
             if a.kind() != "marker_annotation" && a.kind() != "annotation" {
                 continue;
             }
@@ -394,14 +381,9 @@ fn lombok_getter(decl: Node<'_>, names: &JavaNames, src: &[u8]) -> Option<bool> 
 
 /// Whether the member `m` has the modifier `static`.
 fn java_static(m: Node<'_>) -> bool {
-    (0..m.named_child_count())
-        .filter_map(|i| m.named_child(i))
+    named_kids(m)
         .filter(|m| m.kind() == "modifiers")
-        .any(|m| {
-            (0..m.child_count())
-                .filter_map(|i| m.child(i))
-                .any(|c| c.kind() == "static")
-        })
+        .any(|m| kids(m).any(|c| c.kind() == "static"))
 }
 
 /// Upstream #5148 (D-135): Lombok `@Getter` writes `getX()` / `isX()` at compile time, so the
@@ -433,21 +415,14 @@ fn java_lombok_getters(
             .filter(|c| c.kind() == "method_declaration")
             .filter(|c| {
                 c.child_by_field_name("parameters").is_some_and(|ps| {
-                    !(0..ps.child_count())
-                        .filter_map(|i| ps.child(i))
+                    !kids(ps)
                         .any(|p| p.kind() == "formal_parameter" || p.kind() == "spread_parameter")
                 })
             })
             .map(|c| gostd::strings::to_lower(&field_text(c, "name", src)))
             .collect()
     });
-    for i in 0..f.named_child_count() {
-        let Some(d) = f
-            .named_child(i)
-            .filter(|d| d.kind() == "variable_declarator")
-        else {
-            continue;
-        };
+    for d in named_kids(f).filter(|d| d.kind() == "variable_declarator") {
         let field = field_text(d, "name", src);
         if field.is_empty() {
             continue;
@@ -572,18 +547,16 @@ fn java_member(
 
     let skip = java_type_params(m, src, skip);
     if let Some(ps) = m.child_by_field_name("parameters") {
-        for i in 0..ps.named_child_count() {
+        for p in named_kids(ps) {
             // D-131: a varargs parameter references its element type.
-            if let Some(p) = ps.named_child(i) {
-                match p.kind() {
-                    "formal_parameter" => {
-                        java_type_refs(b, &mid, p.child_by_field_name("type"), &skip, false, src)
-                    }
-                    "spread_parameter" => {
-                        java_type_refs(b, &mid, java_spread_type(p), &skip, false, src)
-                    }
-                    _ => {}
+            match p.kind() {
+                "formal_parameter" => {
+                    java_type_refs(b, &mid, p.child_by_field_name("type"), &skip, false, src)
                 }
+                "spread_parameter" => {
+                    java_type_refs(b, &mid, java_spread_type(p), &skip, false, src)
+                }
+                _ => {}
             }
         }
     }
@@ -686,9 +659,7 @@ fn java_anon(
 
 /// The type node of a `spread_parameter`: its first child that is not modifiers or the name.
 fn java_spread_type(p: Node<'_>) -> Option<Node<'_>> {
-    (0..p.named_child_count())
-        .filter_map(|j| p.named_child(j))
-        .find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
+    named_kids(p).find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
 }
 
 /// D-128: a method's arity (`2`, or `2+` with a varargs last parameter) and its erased signature
@@ -697,16 +668,13 @@ fn java_signature(m: Node<'_>, src: &[u8]) -> (String, String) {
     let mut types: Vec<String> = Vec::new();
     let mut varargs = false;
     if let Some(ps) = m.child_by_field_name("parameters") {
-        for i in 0..ps.named_child_count() {
-            let Some(p) = ps.named_child(i) else { continue };
+        for p in named_kids(ps) {
             let spread = p.kind() == "spread_parameter";
             if p.kind() != "formal_parameter" && !spread {
                 continue;
             }
             let t = p.child_by_field_name("type").or_else(|| {
-                (0..p.named_child_count())
-                    .filter_map(|j| p.named_child(j))
-                    .find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
+                named_kids(p).find(|c| c.kind() != "modifiers" && c.kind() != "variable_declarator")
             });
             let mut depth = 0;
             let mut ty = String::new();
@@ -760,8 +728,7 @@ fn java_enum_constant(
         java_code_calls(b, type_id, n.parent(), args, src);
     }
     let none = HashSet::default();
-    for i in 0..n.child_count() {
-        let Some(body) = n.child(i) else { continue };
+    for body in kids(n) {
         if body.kind() != "class_body" {
             continue;
         }
@@ -782,8 +749,7 @@ fn java_enum_constant(
 /// graphify-rs-0gc.24 (D-097): the dotted name of a `package` clause, kept in `Result::go_pkg`
 /// (a Java or Kotlin file has no Go package).
 pub(super) fn jvm_package(n: Node<'_>, src: &[u8]) -> String {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
+    kids(n)
         .find(|c| {
             matches!(
                 c.kind(),
@@ -797,14 +763,13 @@ pub(super) fn jvm_package(n: Node<'_>, src: &[u8]) -> String {
 /// Go `javaImport`: records the imported type or package path. A trailing `.*` (on-demand
 /// import) is stripped to the package path.
 fn java_import(b: &mut Builder, n: Node<'_>, src: &[u8]) {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind() == "scoped_identifier" || c.kind() == "identifier" {
             let text = node_text(c, src);
             let spec = text.strip_suffix(".*").unwrap_or(&text);
             b.imp(spec, line(n));
             // D-166: `w spec` marks an on-demand import (an `asterisk` child), which names no type.
-            if (0..n.child_count()).any(|k| n.child(k).is_some_and(|c| c.kind() == "asterisk")) {
+            if kids(n).any(|c| c.kind() == "asterisk") {
                 b.res.java_ovl.push(format!("w {spec}"));
             }
             return;
@@ -839,11 +804,8 @@ fn java_init_calls(b: &mut Builder, type_id: &str, m: Node<'_>, src: &[u8]) {
     if !matches!(m.kind(), "field_declaration" | "constant_declaration") {
         return java_code_calls(b, type_id, m.parent(), m, src);
     }
-    for i in 0..m.named_child_count() {
-        let value = m
-            .named_child(i)
-            .and_then(|d| d.child_by_field_name("value"));
-        if let Some(value) = value {
+    for d in named_kids(m) {
+        if let Some(value) = d.child_by_field_name("value") {
             java_code_calls(b, type_id, m.parent(), value, src);
         }
     }
@@ -968,8 +930,7 @@ fn java_calls_in(
             if b.res.calls.len() > n {
                 let args = c.child_by_field_name("arguments");
                 let argc = args.map_or(0, |a| {
-                    (0..a.named_child_count())
-                        .filter_map(|i| a.named_child(i))
+                    named_kids(a)
                         .filter(|x| !x.kind().ends_with("comment"))
                         .count()
                 });
@@ -1428,8 +1389,7 @@ fn java_own_receivers(
         }
     }
     if let Some(ps) = params {
-        for i in 0..ps.named_child_count() {
-            let Some(p) = ps.named_child(i) else { continue };
+        for p in named_kids(ps) {
             let (name, t) = java_param(p, names, src);
             if t.is_empty() {
                 ambiguous.insert(name);
@@ -1466,17 +1426,15 @@ fn java_own_receivers(
             | "type_pattern"
             | "record_pattern_component" => {
                 let name = n.child_by_field_name("name").or_else(|| {
-                    (0..n.named_child_count())
-                        .rev()
-                        .filter_map(|i| n.named_child(i))
-                        .find(|c| c.kind() == "identifier" && n.kind().contains("pattern"))
+                    named_kids(n)
+                        .filter(|c| c.kind() == "identifier" && n.kind().contains("pattern"))
+                        .last()
                 });
                 if let Some(name) = name {
                     let t = match n.kind() {
                         "instanceof_expression" => n.child_by_field_name("right"),
                         // `A | B e` has no one type.
-                        "catch_formal_parameter" => (0..n.named_child_count())
-                            .filter_map(|i| n.named_child(i))
+                        "catch_formal_parameter" => named_kids(n)
                             .find(|c| c.kind() == "catch_type" && c.named_child_count() == 1)
                             .and_then(|c| c.named_child(0)),
                         _ => n.child_by_field_name("type").or_else(|| n.named_child(0)),
@@ -1526,8 +1484,7 @@ fn java_param(p: Node<'_>, names: &JavaNames, src: &[u8]) -> (String, String) {
 
 /// The names of the `variable_declarator`s of a declaration.
 fn java_declarator_names(d: Node<'_>, src: &[u8]) -> Vec<String> {
-    (0..d.named_child_count())
-        .filter_map(|i| d.named_child(i))
+    named_kids(d)
         .filter(|c| c.kind() == "variable_declarator")
         .map(|c| field_text(c, "name", src))
         .filter(|n| !n.is_empty())
@@ -1540,7 +1497,7 @@ fn java_lambda_params(l: Node<'_>, names: &JavaNames, src: &[u8]) -> Vec<(String
     let Some(ps) = l.child_by_field_name("parameters") else {
         return Vec::new();
     };
-    let kids = || (0..ps.named_child_count()).filter_map(|i| ps.named_child(i));
+    let kids = || named_kids(ps);
     match ps.kind() {
         "identifier" => vec![(node_text(ps, src).into_owned(), String::new())],
         "inferred_parameters" => kids()
@@ -1572,10 +1529,8 @@ fn java_recv_type(t: Option<Node<'_>>, names: &JavaNames, src: &[u8]) -> String 
             raw[raw.rfind('.').map_or(0, |i| i + 1)..].to_string()
         }
         "generic_type" => {
-            for i in 0..t.child_count() {
-                if let Some(c) = t.child(i)
-                    && (c.kind() == "type_identifier" || c.kind() == "scoped_type_identifier")
-                {
+            for c in kids(t) {
+                if c.kind() == "type_identifier" || c.kind() == "scoped_type_identifier" {
                     return java_recv_type(Some(c), names, src);
                 }
             }
@@ -1611,10 +1566,8 @@ fn java_supertypes(
         java_type_list(b, type_id, ifs, "implements", skip, src);
     }
     if n.kind() == "interface_declaration" {
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i)
-                && c.kind() == "extends_interfaces"
-            {
+        for c in kids(n) {
+            if c.kind() == "extends_interfaces" {
                 java_type_list(b, type_id, c, "inherits", skip, src);
             }
         }
@@ -1670,15 +1623,12 @@ fn java_type_list(
     skip: &HashSet<String>,
     src: &[u8],
 ) {
-    for i in 0..n.child_count() {
-        let Some(list) = n.child(i) else { continue };
+    for list in kids(n) {
         if list.kind() != "type_list" {
             continue;
         }
-        for j in 0..list.named_child_count() {
-            if let Some(c) = list.named_child(j) {
-                java_base(b, type_id, c, relation, skip, src);
-            }
+        for c in named_kids(list) {
+            java_base(b, type_id, c, relation, skip, src);
         }
     }
 }
@@ -1906,12 +1856,9 @@ fn java_type_params(n: Node<'_>, src: &[u8], skip: &HashSet<String>) -> HashSet<
     let Some(tp) = n.child_by_field_name("type_parameters") else {
         return out;
     };
-    for i in 0..tp.named_child_count() {
-        let Some(p) = tp.named_child(i) else { continue };
-        for j in 0..p.named_child_count() {
-            if let Some(id) = p.named_child(j)
-                && id.kind() == "type_identifier"
-            {
+    for p in named_kids(tp) {
+        for id in named_kids(p) {
+            if id.kind() == "type_identifier" {
                 out.insert(node_text(id, src).into_owned());
                 break;
             }
@@ -1947,8 +1894,7 @@ fn java_type_refs(
         }
         "scoped_type_identifier" => java_scoped(b, id, t, qual, src),
         "generic_type" => {
-            for i in 0..t.named_child_count() {
-                let Some(c) = t.named_child(i) else { continue };
+            for c in named_kids(t) {
                 if c.kind() == "scoped_type_identifier" {
                     java_scoped(b, id, c, qual, src);
                     break;
@@ -1961,8 +1907,8 @@ fn java_type_refs(
             java_type_args(b, id, t, skip, src);
         }
         _ => {
-            for i in 0..t.named_child_count() {
-                java_type_refs(b, id, t.named_child(i), skip, qual, src);
+            for c in named_kids(t) {
+                java_type_refs(b, id, Some(c), skip, qual, src);
             }
         }
     }
@@ -1986,12 +1932,10 @@ fn java_scoped(b: &mut Builder, id: &str, t: Node<'_>, qual: bool, src: &[u8]) {
 
 /// Go `javaTypeArgs`: records the types in the type arguments of the generic_type `t`.
 fn java_type_args(b: &mut Builder, id: &str, t: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
-    for i in 0..t.named_child_count() {
-        if let Some(args) = t.named_child(i)
-            && args.kind() == "type_arguments"
-        {
-            for j in 0..args.named_child_count() {
-                java_type_refs(b, id, args.named_child(j), skip, false, src);
+    for args in named_kids(t) {
+        if args.kind() == "type_arguments" {
+            for c in named_kids(args) {
+                java_type_refs(b, id, Some(c), skip, false, src);
             }
         }
     }
@@ -2009,8 +1953,7 @@ fn java_record_components(
     let Some(ps) = n.child_by_field_name("parameters") else {
         return;
     };
-    for i in 0..ps.named_child_count() {
-        let Some(p) = ps.named_child(i) else { continue };
+    for p in named_kids(ps) {
         match p.kind() {
             "formal_parameter" => {
                 java_type_refs(b, type_id, p.child_by_field_name("type"), skip, false, src)
@@ -2019,8 +1962,7 @@ fn java_record_components(
             _ => {}
         }
         // D-390: each component is a private final field. A `...` one names it in a declarator.
-        let d = (0..p.named_child_count())
-            .filter_map(|j| p.named_child(j))
+        let d = named_kids(p)
             .find(|c| c.kind() == "variable_declarator")
             .unwrap_or(p);
         b.field(type_id, name, &field_text(d, "name", src), "field", line(p));
@@ -2042,17 +1984,11 @@ const JAVA_LANG_ANNOTATIONS: [&str; 5] = [
 fn java_annotations(b: &mut Builder, id: &str, n: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
     let mut seen: HashSet<String> = HashSet::default();
     let before = b.res.type_refs.len();
-    for i in 0..n.named_child_count() {
-        let Some(mods) = n.named_child(i) else {
-            continue;
-        };
+    for mods in named_kids(n) {
         if mods.kind() != "modifiers" {
             continue;
         }
-        for j in 0..mods.named_child_count() {
-            let Some(a) = mods.named_child(j) else {
-                continue;
-            };
+        for a in named_kids(mods) {
             if a.kind() != "marker_annotation" && a.kind() != "annotation" {
                 continue;
             }
@@ -2103,10 +2039,8 @@ fn java_class_literals(
         }
         return;
     }
-    for i in 0..n.named_child_count() {
-        if let Some(c) = n.named_child(i) {
-            java_class_literals(b, id, c, skip, seen, src);
-        }
+    for c in named_kids(n) {
+        java_class_literals(b, id, c, skip, seen, src);
     }
 }
 
