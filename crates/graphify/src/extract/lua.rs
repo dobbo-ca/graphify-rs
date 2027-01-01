@@ -14,7 +14,7 @@ use arborist::Node;
 use arborist_grammars::lua;
 use gostd::unicode::is_space;
 
-use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
+use super::builder::{Builder, line, node_text, parse_root, short_text, walk, walk_kinds};
 use super::extract::Result;
 use crate::idutil::normalize_id;
 
@@ -250,13 +250,13 @@ fn lua_call(
         return;
     }
     if name.kind() == "dot_index_expression" {
-        callee = node_text(name, src).into_owned();
+        callee = short_text(node_text(name, src).into_owned());
         b.call(caller_id, &callee, line(c));
         return;
     }
     let mut recv = name
         .child_by_field_name("table")
-        .map_or_else(String::new, |t| node_text(t, src).into_owned());
+        .map_or_else(String::new, |t| short_text(node_text(t, src).into_owned()));
     // engine.py:13886: `self:m()` in a method is a call of the sibling `T:m`, else `T.m`.
     if let (true, "self", Some(t)) = (
         name.kind() == "method_index_expression" && !callee.is_empty(),

@@ -133,3 +133,21 @@ fn salt_id_is_plain_plus_12_hex_per_spelling() {
     assert_ne!(a, salt_id("m_py_run", "_run"));
     assert_eq!(make_id(&[&a]), a, "a salted id is its own normal form");
 }
+
+/// D-1360: a long id ends with a hash of all of it, and is an id that a second pass keeps.
+#[test]
+fn a_long_id_has_a_limit() {
+    let long = "Ab_".repeat(1000);
+    let at_limit = "a".repeat(1024);
+    assert_eq!(make_id(&[&at_limit]), at_limit);
+    let ids = ["x", "y", "z"].map(|end| make_id(&[&long, end]));
+    for id in &ids {
+        assert!(id.starts_with("ab_ab_") && id.len() < 600, "{id}");
+        assert_eq!(normalize_id(id), *id);
+        assert_eq!(make_id(&[id]), *id);
+    }
+    assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+    // A cut in the middle of a letter.
+    assert!(make_id(&[&"\u{3b1}".repeat(600), "x\u{3b1}"]).len() < 600);
+    assert!(make_id(&["a", &"\u{3b1}".repeat(600)]).len() < 600);
+}

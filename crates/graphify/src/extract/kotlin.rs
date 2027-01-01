@@ -10,7 +10,9 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::bound_calls::Bound;
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
+use super::builder::{
+    Builder, full_recv_text, line, node_text, parse_root, short_text, walk_kinds,
+};
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::golang::field_text;
 use super::kotlin_calls::{KtFile, KtNames, KtSig, call_line, lambda_call};
@@ -763,7 +765,7 @@ impl Builder {
                                 call: None,
                             });
                         }
-                        let mut recv = recv_text(Some(callee), Some(nm), src);
+                        let mut recv = full_recv_text(Some(callee), Some(nm), src);
                         // D-566: `!rule.ready()` parses as `(!rule).ready()`: a prefix operator is
                         // applied to the result.
                         let operand = recv.trim_start_matches(['!', '-', '+', ' ']);
@@ -808,6 +810,7 @@ impl Builder {
                         } else if recv.rsplit('.').next().is_some_and(kt_upper) {
                             companion = true;
                         }
+                        let recv = short_text(recv);
                         self.call_recv(caller_id, &node_text(nm, src), &recv, line(c));
                     }
                 }

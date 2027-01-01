@@ -10,7 +10,9 @@ use std::sync::OnceLock;
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, full_recv_text, line, node_text, parse_root, short_text, walk, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::child_by_kind;
@@ -384,7 +386,7 @@ fn zig_member_call<'t>(
     let object = func.child_by_field_name("object");
     // `var l: Lexer = try .init();`: the annotation names the receiver.
     let receiver = object.or_else(|| t.annotated.get(&call.start_byte()).copied());
-    let text = recv_text(Some(func), Some(member), src);
+    let text = full_recv_text(Some(func), Some(member), src);
     match receiver.and_then(|r| t.resolve(r, &f.scope, 0)) {
         Some(Ty::Local(owner)) => {
             let target = t.s.methods.get(&(owner, callee.into_owned()));
@@ -412,12 +414,12 @@ fn zig_member_call<'t>(
             b.call_recv(&f.id, &callee, &recv, line(call));
         }
         Some(Ty::Value(_)) => {}
-        Some(Ty::Module(_)) => b.call_recv(&f.id, &callee, &text, line(call)),
+        Some(Ty::Module(_)) => b.call_recv(&f.id, &callee, &short_text(text), line(call)),
         // An unknown receiver that is written as a type (`Lexer(u8).init()`) still names one.
         None => {
             let tail = text.rsplit('.').next().unwrap_or("");
             if object.is_some() && tail.starts_with(gostd::unicode::is_upper) {
-                b.call_recv(&f.id, &callee, &text, line(call));
+                b.call_recv(&f.id, &callee, &short_text(text), line(call));
             }
         }
     }

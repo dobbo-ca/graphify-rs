@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
-use crate::extract::tests::util::resolve_src;
+use crate::extract::tests::util::{extract_bytes, resolve_src};
 use crate::testutil::on_worker_stack;
 
 /// The edges of `srcs` with this relation, as `file:label file:label`. It must not take 5 s.
@@ -113,4 +113,127 @@ fn ts_field_of_a_base_with_many_ways_up() {
     src.push_str("ok() { this.last8.m(); }\n}\n");
     let got = edges(&[("a.ts", &src)], "calls");
     assert_eq!(got, ["a.ts:S.ok() a.ts:Q.m()".to_string()].into());
+}
+
+/// D-1361: each call of `x.g().g()...` kept the text of all the calls before it.
+#[test]
+fn a_call_chain_keeps_little_text() {
+    let g = "g".repeat(40);
+    let chain = |op: &str| format!("{op}{g}()").repeat(400);
+    let (dots, colons, arrows) = (chain("."), chain(":"), chain("->"));
+    for (rel, src) in [
+        ("a.c", format!("void f() {{ x{dots}; }}")),
+        ("a.cpp", format!("void f() {{ x{dots}; }}")),
+        ("a.go", format!("package p\nfunc f() {{ x{dots} }}\n")),
+        ("a.java", format!("class A {{ void f() {{ x{dots}; }} }}")),
+        ("a.js", format!("function f() {{ x{dots}; }}\n")),
+        ("a.kt", format!("fun f() {{ x{dots} }}")),
+        ("a.lua", format!("function f() x{dots} end")),
+        ("b.lua", format!("function f() x{colons} end")),
+        ("a.php", format!("<?php function f() {{ $x{arrows}; }}\n")),
+        ("a.py", format!("def f():\n    x{dots}\n")),
+        ("a.rs", format!("fn f() {{ x{dots}; }}\n")),
+        ("a.scala", format!("object A {{ def f() = {{ x{dots} }} }}")),
+        ("a.swift", format!("func f() {{ x{dots} }}\n")),
+    ] {
+        let r = on_worker_stack(|| extract_bytes(rel, src.as_bytes()));
+        assert!(!r.over_budget && r.nodes.len() > 1, "{rel}: not read");
+        let text = r.call_text.iter().chain(&r.cpp_types).map(String::len);
+        let text: usize = text.sum();
+        assert!(text < 1_000_000, "{rel}: {text} bytes");
+    }
+}
+
+/// D-1361: a long receiver still names what it names: its first and its last name.
+#[test]
+fn a_long_receiver_keeps_its_ends() {
+    let arg = "'x', ".repeat(400);
+    let src = format!("import m\ndef f():\n    m.g([{arg}]).K.h()\n");
+    let r = extract_bytes("a.py", src.as_bytes());
+    let recv = r
+        .calls
+        .iter()
+        .map(|c| r.call(c).recv)
+        .find(|r| r.len() > 200);
+    let recv = recv.expect("a long receiver");
+    assert!(
+        recv.starts_with("m.g(['x'") && recv.ends_with("]).K") && recv.len() < 300,
+        "{recv}"
+    );
+}
+
+/// D-1360: an id holds the ids of all that is around it.
+#[test]
+fn ids_and_labels_have_a_limit() {
+    let n = 300;
+    let nest: String = (0..n)
+        .map(|i| format!("class N{i}{} {{\n", "x".repeat(40)))
+        .collect();
+    let nest = nest + &"};\n".repeat(n);
+    let long = "X".repeat(20_000);
+    let members = |f: &dyn Fn(usize) -> String| (0..200).map(f).collect::<String>();
+    for (rel, src) in [
+        ("a.cs", nest.clone()),
+        ("a.groovy", nest.clone()),
+        ("a.cpp", nest.clone()),
+        ("a.scala", nest),
+        (
+            "a.ts",
+            format!("namespace {} {{", "x".repeat(40)).repeat(n) + "class C {}" + &"}".repeat(n),
+        ),
+        (
+            "b.swift",
+            format!(
+                "class {long} {{\n{}}}\n",
+                members(&|i| format!("func a{i}() {{}}\n"))
+            ),
+        ),
+        (
+            "B.java",
+            format!(
+                "class {long} {{\n{}}}\n",
+                members(&|i| format!("void a{i}() {{}}\n"))
+            ),
+        ),
+        (
+            "b.erl",
+            format!(
+                "-module(x{long}).\n{}",
+                members(&|i| format!("a{i}() -> ok.\n"))
+            ),
+        ),
+        (
+            "b.r",
+            format!(
+                "{long} <- function() {{\n{}}}\n",
+                members(&|i| format!("a{i} <- function() 1\n"))
+            ),
+        ),
+        (
+            "c.r",
+            format!(
+                "`{long}` <- function() {{\n{}}}\n",
+                members(&|i| format!("a{i} <- function() 1\n"))
+            ),
+        ),
+        (
+            "b.f90",
+            format!(
+                "module x{long}\n{}end module\n",
+                "integer :: a\n".repeat(200)
+            ),
+        ),
+    ] {
+        let r = on_worker_stack(|| extract_bytes(rel, src.as_bytes()));
+        assert!(!r.over_budget && r.nodes.len() > 1, "{rel}: not read");
+        let text: usize = r.nodes.iter().map(|n| n.id.len() + n.label.len()).sum();
+        assert!(text < 1_000_000, "{rel}: {text} bytes");
+        let ids: BTreeSet<&str> = r.nodes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids.len(), r.nodes.len(), "{rel}");
+        assert!(
+            ids.len() > 199 || rel == "a.ts" || rel == "b.f90",
+            "{rel}: {}",
+            ids.len()
+        );
+    }
 }

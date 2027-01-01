@@ -14,7 +14,7 @@ use gostd::strings::trim_space;
 use super::builder::{Builder, line, node_text, parse_root, walk};
 use super::extract::{Def, Imp, Result};
 use super::idsalt::FileIds;
-use crate::idutil::make_id;
+use crate::idutil::{bound_id, make_id};
 use crate::model::{Confidence, Edge, Loc, Node as GraphNode, Relation, Text};
 
 const CLASS_CONSTRUCTORS: [&str; 3] = ["R6Class", "setRefClass", "ggproto"];
@@ -206,11 +206,11 @@ impl<'t> R<'t, '_> {
         // `make_id` drops punctuation: `%||%` would be empty, `%foo%` would be `foo`.
         if make_id(&[name]).is_empty() || name.starts_with('`') {
             let hex: String = name.bytes().map(|c| format!("{c:02x}")).collect();
-            return format!("{owner}__operator__{hex}");
+            return bound_id(&format!("{owner}__operator__{hex}")).into_owned();
         }
         // Verbatim, so the scope of an operator keeps its own namespace.
         if owner.contains("__operator__") {
-            return format!("{owner}_{}", make_id(&[name]));
+            return bound_id(&format!("{owner}_{}", make_id(&[name]))).into_owned();
         }
         self.b.child_id(owner, name)
     }

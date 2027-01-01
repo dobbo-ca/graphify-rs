@@ -22,7 +22,7 @@ use gostd::strings::trim_space;
 
 use super::extract::{Call, DYN_DEFERRED, Def, Imp, Result, TypeRef};
 use super::resolve::stub_id;
-use crate::idutil::{make_id, salt_id};
+use crate::idutil::{bound_id, make_id, salt_id};
 use crate::model::{
     Confidence, Edge, File, Loc, MEMBER_VALUE, Relation, file_of, line as model_line, rel,
 };
@@ -122,7 +122,7 @@ impl Builder {
         }
         self.res.nodes.push(crate::model::Node {
             id: id.into(),
-            label: label.into(),
+            label: (*short_label(label)).into(),
             file_type: "code".into(),
             source_file: (&self.file).into(),
             source_location: loc.to_string().into(),
@@ -261,6 +261,7 @@ impl Builder {
     /// declaration (`_x`/`x`, `Run`/`run`, `Foo.bar`/`foo_bar`) gets `plain` + a hash of its
     /// spelling (upstream `DeclIdRegistry`). The same spelling again is the same id.
     pub(crate) fn claim(&self, plain: String, raw: &str) -> String {
+        let raw = &*bound_id(raw);
         let id = match self.claims.borrow_mut().entry(plain.clone()) {
             // The pre-scan gave the plain id to another spelling (public over underscore).
             Entry::Vacant(_) if super::idsalt::preferred(&plain).is_some_and(|p| p != raw) => {
@@ -660,9 +661,44 @@ pub(crate) fn bind_type(types: &mut HashMap<String, String>, name: &str, typ: &s
 /// Go `recvSeps`: the member-access operators that end a receiver, longest first.
 const RECV_SEPS: [&str; 6] = ["?->", "?.", "->", "::", ".", ":"];
 
+/// A source text longer than this is not stored whole: each call of a chain would hold the text of
+/// the chain before it.
+const MAX_TEXT: usize = 1024;
+/// The bytes kept of each end of a longer text.
+const TEXT_END: usize = 128;
+
+fn ends(s: &str, mark: &str) -> String {
+    let head = &s[..s.floor_char_boundary(TEXT_END)];
+    let tail = &s[s.ceil_char_boundary(s.len() - TEXT_END)..];
+    format!("{head}{mark}{tail}")
+}
+
+/// D-1361: a receiver or a callee, without its middle when it is long. What the resolver asks of a
+/// text that is no path is its first and its last name. The mark is no name, and holds the length,
+/// so two calls of a chain keep different texts.
+pub(crate) fn short_text(s: String) -> String {
+    if s.len() <= MAX_TEXT {
+        return s;
+    }
+    ends(&s, &format!("(?{})", s.len()))
+}
+
+/// D-1360: the label of a node, without its middle when it is long.
+fn short_label(s: &str) -> Cow<'_, str> {
+    if s.len() <= MAX_TEXT {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(ends(s, "…"))
+}
+
+/// [`full_recv_text`], short enough to keep.
+pub(crate) fn recv_text(expr: Option<Node<'_>>, name: Option<Node<'_>>, src: &[u8]) -> String {
+    short_text(full_recv_text(expr, name, src))
+}
+
 /// Go `recvText`: the source between the start of `expr` and its trailing `name`, minus the
 /// access operator.
-pub(crate) fn recv_text(expr: Option<Node<'_>>, name: Option<Node<'_>>, src: &[u8]) -> String {
+pub(crate) fn full_recv_text(expr: Option<Node<'_>>, name: Option<Node<'_>>, src: &[u8]) -> String {
     let (Some(expr), Some(name)) = (expr, name) else {
         return String::new();
     };
