@@ -1726,6 +1726,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         let imported = ImportedSet::new(&imp_targets);
         let js = !r.type_refs.is_empty() && js_like(&r.file);
         let js_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
+        // The nodes of this file by label, without the `()` of a function.
+        let named: OnceCell<HashMap<&str, Vec<&Node>>> = OnceCell::new();
         let mut bound = if js {
             jm().bound(r)
         } else {
@@ -2057,13 +2059,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     tgt = bound.get(t.name.as_str()).cloned().unwrap_or_default();
                     if tgt.is_empty() {
                         // A definition in a namespace of the file is no Def.
-                        for n in &r.nodes {
-                            if (n.label == name || n.label == format!("{name}()"))
-                                && n.id != t.from_id
-                            {
-                                tgt = n.id.to_string();
-                                break;
+                        let named = named.get_or_init(|| {
+                            let mut m: HashMap<&str, Vec<&Node>> = HashMap::default();
+                            for n in &r.nodes {
+                                let l = n.label.as_str();
+                                m.entry(l.strip_suffix("()").unwrap_or(l))
+                                    .or_default()
+                                    .push(n);
                             }
+                            m
+                        });
+                        let mut same = named.get(name.as_str()).into_iter().flatten();
+                        if let Some(n) = same.find(|n| n.id != t.from_id) {
+                            tgt = n.id.to_string();
                         }
                         let g = type_defs(ids(&global, &name), &name, &id_file);
                         if tgt.is_empty() && g.len() == 1 {
