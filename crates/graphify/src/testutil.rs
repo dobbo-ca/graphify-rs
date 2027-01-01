@@ -61,6 +61,22 @@ pub fn on_worker_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     })
 }
 
+/// Runs `f` in a child process, so that a stack overflow fails one test and does not end the test
+/// binary. `test` is the caller: `concat!(module_path!(), "::name")`.
+pub fn in_child(test: &str, f: impl FnOnce()) {
+    if std::env::var_os("GRAPHIFY_TEST_CHILD").is_some() {
+        return f();
+    }
+    let (_, name) = test.split_once("::").expect("a path with the crate name");
+    let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
+        .args([name, "--exact"])
+        .env("GRAPHIFY_TEST_CHILD", "1")
+        .output()
+        .expect("run the test binary");
+    let text = crate::detect::go_lossy(&[out.stdout, out.stderr].concat());
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
+}
+
 /// A small deterministic generator for property tests that port Go's `math/rand` use. The Go
 /// tests compare two code paths, so any sequence serves; the seed only fixes it.
 pub struct Rng(u64);
