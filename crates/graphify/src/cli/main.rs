@@ -632,8 +632,6 @@ pub(crate) fn assemble_with(
     workers: usize,
     parse: &ParseFn<'_>,
 ) -> (Vec<ExtractResult>, Hashes, StatIndex, AssembleStats) {
-    // Every kind is named before any worker parses (plan hazard "KindMask registration order").
-    extract::kinds::register_kinds();
     extract::set_scan(root, files);
     let workers = workers.min(files.len()).max(1);
     // Cold build only: an update parses few files and already stats each.

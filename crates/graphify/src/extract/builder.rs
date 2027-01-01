@@ -552,7 +552,7 @@ pub(crate) fn parse_root<R>(
 ) -> Option<R> {
     crate::ts::parse(src, lang, |root| {
         // No JSON kind is a name or a declaration: there is nothing to note.
-        if !std::ptr::eq(lang, arborist_grammars::json::language()) {
+        if lang.tables.name != "json" {
             super::type_context::note(root, src);
         }
         let out = f(root);

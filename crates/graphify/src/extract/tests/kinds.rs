@@ -1,7 +1,7 @@
 //! The plan's Task 15 added tests for hazard "KindMask registration order": an arborist tree
 //! carries mask bits only for kinds named before it was parsed, and bits go in first-registration
-//! order, so every kind is named once at startup, in Go's order, and nowhere else. Both tests read
-//! the extract sources; while no extractor is ported they hold trivially (every
+//! order, so every kind is named once per language, before its first parse, and nowhere else. The tests
+//! read the extract sources; while no extractor is ported they hold trivially (every
 //! `register_kinds` is empty). A grammar PR that adds a file to `extract/mod.rs` adds it to
 //! `SOURCES`; one that adds kind names keeps them inside its `register_kinds`.
 
@@ -208,5 +208,38 @@ fn kind_bits_match_go_order() {
             text.contains("fn register_kinds"),
             "{lang}.rs has no `fn register_kinds`"
         );
+    }
+}
+
+/// `ts::parse` names a language's kinds through `kinds::registrar`, by grammar name: every language
+/// with a `register_kinds` needs its entry, or its first parse panics in the extractor.
+#[test]
+fn every_registered_language_has_a_registrar() {
+    use arborist_grammars as g;
+    let langs = [
+        g::bash::language(),
+        g::c::language(),
+        g::cpp::language(),
+        g::csharp::language(),
+        g::golang::language(),
+        g::java::language(),
+        g::javascript::language(),
+        g::typescript::language(),
+        g::tsx::language(),
+        g::julia::language(),
+        g::kotlin::language(),
+        g::lua::language(),
+        g::php::language(),
+        g::python::language(),
+        g::ruby::language(),
+        g::rust::language(),
+        g::scala::language(),
+        g::hcl::language(),
+        g::verilog::language(),
+        g::zig::language(),
+    ];
+    for l in langs {
+        let name = l.tables.name;
+        assert!(crate::extract::kinds::registrar(name).is_some(), "{name}");
     }
 }

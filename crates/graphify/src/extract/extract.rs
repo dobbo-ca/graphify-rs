@@ -745,7 +745,6 @@ pub fn file(root: &Path, rel: &str) -> io::Result<Result> {
 /// budget stops gives the file node alone with `over_budget` set (Go's `recover` of
 /// `ts.ErrBudget`). Unsupported extensions give an empty result.
 pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
-    super::kinds::register_kinds();
     let parsed = file_from_bytes_inner(rel, src).map(|mut r| {
         super::type_context::apply(&mut r.type_refs, &r.nodes);
         // All results stay in memory until the resolve, so the spare room of the large ones counts.
