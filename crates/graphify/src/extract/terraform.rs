@@ -641,7 +641,7 @@ pub(super) fn tf_ref_address<'t>(
 fn takes_context(after: &[Node<'_>], src: &[u8]) -> bool {
     let ends = |c: &&Node<'_>| matches!(c.kind(), "get_attr" | "index" | "splat");
     let last = after.iter().take_while(ends).last();
-    last.is_some_and(|c| node_text(*c, src).ends_with(".context"))
+    last.is_some_and(|c| c.utf8_text(src).ends_with(b".context"))
 }
 
 /// Go `firstIdent`.

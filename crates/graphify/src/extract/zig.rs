@@ -775,7 +775,7 @@ impl<'a, 't> Types<'a, 't> {
         let mut stack = vec![n];
         for _ in 0..ZIG_ARG_NODES {
             let Some(n) = stack.pop() else { break };
-            if n.kind() == "builtin_function" && node_text(n, self.src).starts_with("@import") {
+            if n.kind() == "builtin_function" && n.utf8_text(self.src).starts_with(b"@import") {
                 return true;
             }
             push_named(&mut stack, n);

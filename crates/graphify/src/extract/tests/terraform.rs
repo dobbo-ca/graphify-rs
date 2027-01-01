@@ -1261,6 +1261,21 @@ fn deep_expressions_stay_fast() {
     }
 }
 
+/// Each reference in an index read the text of the whole index, to see if `.context` ends it.
+#[test]
+fn deep_indexes_of_a_context_stay_fast() {
+    let src = format!(
+        "module \"m\" {{\n  context = {}module.b.context /*{}*/{}\n}}\n",
+        "module.a[".repeat(10_000),
+        "é".repeat(1_000_000),
+        "]".repeat(10_000)
+    );
+    let r = crate::extract::tests::util::extract_fast("main.tf", &src);
+    let inherits = |e: &&Edge| e.relation.as_str() == "inherits_context";
+    assert_eq!(r.edges.iter().filter(inherits).count(), 1);
+    assert_eq!(r.edges.len(), 10_002);
+}
+
 /// D-1400: a list keeps the lists in it down to 32 of them.
 #[test]
 fn deep_lists_are_dropped_from_an_attribute() {

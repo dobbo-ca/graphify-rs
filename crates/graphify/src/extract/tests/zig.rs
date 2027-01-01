@@ -651,3 +651,17 @@ fn many_comments_stay_fast() {
     let r = crate::extract::tests::util::extract_fast("a.zig", &src);
     assert!(r.nodes.iter().any(|n| n.label == "A"));
 }
+
+/// Each `if` that is called on read the text of up to 256 builtin calls in it, to see if one is an
+/// `@import`.
+#[test]
+fn deep_ifs_that_are_called_on_stay_fast() {
+    let src = format!(
+        "fn f(a: bool) void {{\n  {}b // {}\n{};\n}}\n",
+        "(if (a) @a(@a(@a(@a(@a(@a(@a(@a(".repeat(1_000),
+        "é".repeat(100_000),
+        ")))))))) else b).f()".repeat(1_000)
+    );
+    let r = crate::extract::tests::util::extract_fast("a.zig", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "f()"));
+}
