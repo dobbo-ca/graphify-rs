@@ -55,7 +55,7 @@ means the name is ambiguous: give `FILE:NAME`. Exit 4 means no match.
 
 | Command | Output in `graphify-out/` |
 |---|---|
-| `graphify export html` | `graph.html` (communities only, for a large graph) |
+| `graphify export html` | `graph.html` (communities only above `--node-limit`, 5000) |
 | `graphify export callflow-html` | `<project>-callflow.html`, Mermaid call flows |
 | `graphify export obsidian [--dir PATH]` | `obsidian/`, one note per node |
 | `graphify export wiki` | `wiki/`, start at `index.md` |

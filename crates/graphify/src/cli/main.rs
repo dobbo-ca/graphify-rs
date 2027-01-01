@@ -3039,6 +3039,11 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
+    // D-1330: a help flag where an option can stand prints usage and runs nothing.
+    let help = |a: &str| matches!(a, "--help" | "-h" | "-?");
+    if help(format) {
+        return super::usage(stdout);
+    }
     // An option before the format would make its value the folder, which is printed back.
     if format.starts_with('-') {
         let name = format.split('=').next().unwrap_or_default();
@@ -3052,6 +3057,9 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let mut flow = export::CallflowOptions::default();
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
+        if help(a) {
+            return super::usage(stdout);
+        }
         if format == "callflow-html" && callflow_flag(&mut flow, a, &mut rest)? {
             continue;
         }

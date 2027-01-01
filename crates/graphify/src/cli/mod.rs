@@ -152,8 +152,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             usage(stdout)
         }
         // D-493: as upstream's help guard, a help flag anywhere runs nothing.
-        // D-1330: `export` too.
-        b"check-update" | b"provider" | b"serve" | b"export"
+        b"check-update" | b"provider" | b"serve"
             if rest.iter().any(|a| a == "--help" || a == "-h" || a == "-?") =>
         {
             usage(stdout)

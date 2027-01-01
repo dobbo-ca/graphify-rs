@@ -34,6 +34,47 @@ fn graphify_out_names_the_project_and_the_title() {
     assert!(page.contains("<title>graphify - myout/graph.html</title>"));
 }
 
+fn page_exists(d: &TempDir, rel: &str) -> bool {
+    d.path().join(rel).exists()
+}
+
+#[test]
+fn callflow_strips_the_whole_output_folder() {
+    // A `graphify-out` graph of another project, with `GRAPHIFY_OUT` set.
+    let d = project("other/graphify-out", GRAPH);
+    let env = [("GRAPHIFY_OUT", "myout")];
+    let graph = "other/graphify-out/graph.json";
+    ok_in(
+        d.path(),
+        &["export", "callflow-html", "--graph", graph],
+        &env,
+    );
+    assert!(page_exists(&d, "other/graphify-out/other-callflow.html"));
+
+    // A nested relative folder goes with all its parts.
+    let d = project("proj/build/graph", GRAPH);
+    let env = [("GRAPHIFY_OUT", "build/graph")];
+    ok_in(&d.join("proj"), &["export", "callflow-html"], &env);
+    assert!(page_exists(&d, "proj/build/graph/proj-callflow.html"));
+}
+
+#[test]
+fn title_starts_at_the_last_output_folder() {
+    let d = project("out/host/out", GRAPH);
+    let out = d.join("out/host/out");
+    let env = [("GRAPHIFY_OUT", out.to_str().expect("utf-8"))];
+    ok_in(d.path(), &["export", "html"], &env);
+    let page = fs::read_to_string(out.join("graph.html")).expect("graph.html");
+    assert!(page.contains("<title>graphify - out/graph.html</title>"));
+}
+
+#[test]
+fn help_as_an_option_value_is_the_value() {
+    let d = project("graphify-out", GRAPH);
+    ok_in(d.path(), &["export", "obsidian", "--dir", "-h"], &[]);
+    assert!(page_exists(&d, "-h/graph.canvas"));
+}
+
 #[test]
 fn export_help_runs_nothing() {
     let d = project("graphify-out", GRAPH);
@@ -61,12 +102,20 @@ fn obsidian_says_what_it_pruned_and_skipped() {
     )
     .expect("graph.json");
     let r = run_in(d.path(), &["export", "obsidian"], &[]);
-    assert!(
-        r.stderr
-            .contains("note(s) for nodes no longer in the graph"),
-        "{}",
-        r.stderr
-    );
+    // Node `b` only: the note of its community does not count.
+    assert!(r.stderr.contains("pruned 1 note(s)"), "{}", r.stderr);
+
+    // A note the user removed is not counted.
+    let d = project("graphify-out", GRAPH);
+    ok_in(d.path(), &["export", "obsidian"], &[]);
+    fs::remove_file(d.join("graphify-out/obsidian/b.md")).expect("note of b");
+    fs::write(
+        d.join("graphify-out/graph.json"),
+        r#"{"nodes":[{"id":"a","label":"a","community":0}],"links":[]}"#,
+    )
+    .expect("graph.json");
+    let r = run_in(d.path(), &["export", "obsidian"], &[]);
+    assert!(!r.stderr.contains("pruned"), "{}", r.stderr);
 
     let nodes: Vec<String> = (0..7)
         .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}","community":0}}"#))

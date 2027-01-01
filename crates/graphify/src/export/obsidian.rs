@@ -512,10 +512,11 @@ pub fn obsidian_from_json(
         }
         let path = dir.join(name);
         match fs::remove_file(&path) {
+            Ok(()) => pruned += usize::from(!name.starts_with(COMMUNITY)),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(path_err("remove", &path, &e));
             }
-            _ => pruned += 1,
+            Err(_) => {}
         }
     }
     let mut out = Vaulted {

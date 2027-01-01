@@ -24,11 +24,11 @@ A line such as `language.inc=php` in the project's `.graphifyrc` reads `.inc` fi
 
 ## Pictures and exports
 
-`build`, `update`, `watch` and `cluster-only` write `graphify-out/graph.html`, an interactive view of the graph; `--no-viz` turns it off. `graphify export <format>` writes the rest into `graphify-out/`:
+`build`, `update`, `watch` and `cluster-only` write `graphify-out/graph.html`, an interactive view of the graph. They never replace a file graphify did not make; `--no-viz` writes none and removes graphify's. `graphify export <format>` writes the rest into `graphify-out/`:
 
 | Format | Output |
 |---|---|
-| `html` | `graph.html` again (a large graph shows communities only) |
+| `html` | `graph.html` again (above 5000 nodes it shows communities; a higher `--node-limit` draws the nodes on a Canvas page) |
 | `callflow-html` | `<project>-callflow.html`, Mermaid call-flow diagrams |
 | `obsidian` | `obsidian/`, one note per node (`--dir` for your own vault) |
 | `wiki` | `wiki/`, Markdown articles from `index.md` |

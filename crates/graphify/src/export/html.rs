@@ -92,7 +92,7 @@ pub(super) fn title(out: &Path) -> String {
     let name = graphify_out_name();
     let from = parts
         .iter()
-        .position(|p| *p == name || p.starts_with("graphify-out"))
+        .rposition(|p| *p == name || p.starts_with("graphify-out"))
         .unwrap_or(parts.len().saturating_sub(1));
     parts[from..].join("/")
 }
