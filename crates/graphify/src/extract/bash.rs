@@ -302,20 +302,28 @@ fn bash_items(
                 let name = c.child_by_field_name("name");
                 buf.clear();
                 c.children(&mut buf);
-                let mut subs: Vec<Node<'_>> = Vec::new();
-                let mut walk: Vec<Node<'_>> =
-                    buf.iter().copied().filter(|&k| Some(k) != name).collect();
-                while let Some(k) = walk.pop() {
+                let mut subs: Vec<(Node<'_>, usize)> = Vec::new();
+                let args = buf.iter().filter(|&&k| Some(k) != name);
+                let mut walk: Vec<(Node<'_>, usize)> = args.map(|&k| (k, at)).collect();
+                while let Some((k, mut at)) = walk.pop() {
                     if k.kind() == "command_substitution" {
-                        subs.push(k);
+                        subs.push((k, at));
                     } else {
+                        if matches!(k.kind(), "for_statement" | "function_definition") {
+                            scopes.push(Scope {
+                                caller: scopes[at].caller.clone(),
+                                node: Some(k),
+                                up: at,
+                            });
+                            at = scopes.len() - 1;
+                        }
                         let mut kids: Vec<Node<'_>> = Vec::new();
                         k.children(&mut kids);
-                        walk.extend(kids);
+                        walk.extend(kids.into_iter().map(|k| (k, at)));
                     }
                 }
-                subs.sort_by_key(|k| std::cmp::Reverse(k.start_byte()));
-                stack.extend(subs.into_iter().map(|k| (k, at)));
+                subs.sort_by_key(|(k, _)| std::cmp::Reverse(k.start_byte()));
+                stack.extend(subs);
             }
             "for_statement" => {
                 scopes.push(Scope {

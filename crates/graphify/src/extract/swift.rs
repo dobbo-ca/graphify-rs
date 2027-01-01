@@ -625,14 +625,16 @@ struct Generics(HashMap<String, Vec<(u32, u32)>>);
 impl Generics {
     fn new(root: Node<'_>, src: &[u8]) -> Generics {
         let mut out: HashMap<String, Vec<(u32, u32)>> = HashMap::default();
+        let mut buf = Vec::new();
         root.preorder(|n| {
-            if n.kind() == "type_parameters"
-                && let Some(scope) = n.parent()
-            {
-                for p in kids(n).filter(|c| c.kind() == "type_parameter") {
+            // From the scope down: `parent` reads the tree from its root.
+            buf.clear();
+            n.children(&mut buf);
+            for &list in buf.iter().filter(|c| c.kind() == "type_parameters") {
+                for p in kids(list).filter(|c| c.kind() == "type_parameter") {
                     if let Some(t) = first_kind(p, &["type_identifier"]) {
                         let spans = out.entry(node_text(t, src).into_owned()).or_default();
-                        spans.push((scope.start_byte(), scope.end_byte()));
+                        spans.push((n.start_byte(), n.end_byte()));
                     }
                 }
             }

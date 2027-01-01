@@ -59,6 +59,20 @@ fn bash_sources_deep_in_groups() {
     assert_eq!(read("a.sh", &src).imps.len(), 1000);
 }
 
+/// A `for` or a function between a command and a `$(..)` in its arguments is around the `source`.
+#[test]
+fn bash_loop_in_a_process_substitution() {
+    for src in [
+        "cat <(for f in a b; do echo \"$(source \"lib/$f.sh\"; v)\"; done)\n",
+        "g() { cat <(for f in a b; do echo \"$(source \"lib/$f.sh\"; v)\"; done); }\n",
+        "cat <(g() { echo \"$(source \"lib/$1.sh\"; v)\"; }; g a; g b)\n",
+    ] {
+        let r = read("a.sh", src);
+        let specs: Vec<&str> = r.imps.iter().map(|im| im.spec.as_str()).collect();
+        assert_eq!(specs, ["$/lib/b.sh", "$/lib/a.sh"], "{src}");
+    }
+}
+
 #[test]
 fn markdown_a_long_target_is_not_copied_for_each_use() {
     for link in ["[a][] ", "[a] "] {
@@ -212,4 +226,11 @@ fn pascal_tokens_are_those_of_the_regexp() {
         let want = re.find_all_string_index(&text, -1);
         assert_eq!(tokens(&mask(&text)), want, "{text:?}");
     }
+}
+
+#[test]
+fn swift_generic_functions_deep_in_blocks() {
+    let funcs = each(12_000, |i| format!("func f{i}<T>(a: T) {{}}\n"));
+    let src = format!("{}{funcs}{}", "do {\n".repeat(4000), "}\n".repeat(4000));
+    read("a.swift", &src);
 }
