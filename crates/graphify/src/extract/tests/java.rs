@@ -161,3 +161,18 @@ fn test_extract_java_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+/// Each call and each type climbed to the root, and each step of a climb starts at the root.
+#[test]
+fn long_chains_and_deep_types_stay_fast() {
+    crate::extract::kinds::register_kinds();
+    let chain = format!("class A {{ void f() {{ x{}; }} }}", ".g()".repeat(800));
+    let types = "class A {".repeat(500) + &"}".repeat(500);
+    let locals = "if (a) { B b; b.g(); ".repeat(500) + &"}".repeat(500);
+    let locals = format!("class A {{ void f() {{ {locals} }} }}");
+    for src in [chain, types, locals] {
+        let start = std::time::Instant::now();
+        crate::testutil::on_worker_stack(|| extract_java("A.java", src.as_bytes()));
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    }
+}
