@@ -22,8 +22,17 @@ use crate::cli::save_result::civil_from_days;
 
 pub(crate) const SCHEMA: &str = "bitemporal-1";
 const SEP: char = '\u{1f}';
-/// Attributes that are bookkeeping, not facts. `source_location` moves when code above does.
-const NODE_SKIP: [&str; 5] = ["_origin", "_src", "_tgt", "id", "source_location"];
+/// Attributes that are bookkeeping, not facts. `source_location` moves when code above does,
+/// and clustering renumbers `community` when any file changes.
+const NODE_SKIP: [&str; 7] = [
+    "_origin",
+    "_src",
+    "_tgt",
+    "community",
+    "community_name",
+    "id",
+    "source_location",
+];
 const EDGE_SKIP: [&str; 6] = [
     "_origin",
     "_src",
@@ -39,7 +48,8 @@ type Bucket = BTreeMap<String, Vec<Obj>>;
 
 #[derive(Default)]
 pub(crate) struct History {
-    schema: String,
+    /// Top-level keys of the file that this version does not know; a save keeps them.
+    extra: Obj,
     nodes: Bucket,
     edges: Bucket,
     commits: Vec<Obj>,
@@ -397,6 +407,47 @@ fn close_commit(v: &mut Obj, seq: Option<i64>) {
     }
 }
 
+/// A version of an older snapshot: it is on the commit axis only. Its valid interval is empty,
+/// so no time view sees it.
+fn commit_only(v: &Obj) -> bool {
+    text(v, "axis") == Some("commit")
+}
+
+fn commit_open(v: &Obj) -> bool {
+    v.contains_key("commit_from") && is_null(v, "commit_to")
+}
+
+/// Makes the commit axis show `want` from this run on, and leaves the other axes alone.
+fn sync_commit(
+    versions: &mut Vec<Obj>,
+    want: Option<&Obj>,
+    same: impl Fn(&Obj, &Obj) -> bool,
+    run: &Ingest<'_>,
+    seq: Option<i64>,
+) {
+    if seq.is_none() {
+        return;
+    }
+    let mut kept = false;
+    for v in versions.iter_mut().rev().filter(|v| commit_open(v)) {
+        match want {
+            Some(a) if !kept && attrs(v).is_some_and(|old| same(old, a)) => {
+                kept = true;
+                note_location(v, a, run, seq);
+            }
+            _ => close_commit(v, seq),
+        }
+    }
+    if let Some(a) = want
+        && !kept
+    {
+        let mut v = new_version(a, run, seq);
+        v.insert("valid_to".into(), str_value(run.valid));
+        v.insert("axis".into(), str_value("commit"));
+        versions.push(v);
+    }
+}
+
 /// Records a move of an unchanged fact: a `loc` entry when this run's location is not the one
 /// its own views show now.
 fn note_location(version: &mut Obj, a: &Obj, run: &Ingest<'_>, seq: Option<i64>) -> bool {
@@ -469,46 +520,69 @@ fn ingest_bucket(
     };
     for (id, &a) in incoming {
         let versions = bucket.entry(id.clone()).or_default();
-        let Some(i) = versions.iter().position(is_live) else {
+        let mut want = a.clone();
+        if let Some(i) = versions.iter().position(is_live) {
+            let cur = &mut versions[i];
+            let old = attrs(cur);
+            if old.is_some_and(|old| material(old, a)) {
+                report.unchanged += 1;
+                if note_location(cur, a, run, seq) {
+                    report.relocated += 1;
+                }
+            } else {
+                let from = key(text(cur, "valid_from"));
+                let wins = match run.policy {
+                    Policy::TxLatest => true,
+                    Policy::Confidence => old.is_none_or(|old| rank(a) >= rank(old)),
+                    Policy::ValidLatest => run.valid >= from.as_str(),
+                };
+                if !wins {
+                    report.kept += 1;
+                    want = old.cloned().unwrap_or_default();
+                } else if run.valid < from.as_str() {
+                    // An older snapshot says nothing about the valid axis from `from` on.
+                    report.kept += 1;
+                    sync_commit(versions, Some(a), material, run, seq);
+                } else {
+                    if run.valid > from.as_str() {
+                        // The code changed: the old value was true until now.
+                        cur.insert("valid_to".into(), str_value(run.valid));
+                        report.revised += 1;
+                    } else {
+                        // The same snapshot gave another answer: correct the belief.
+                        cur.insert("tx_to".into(), str_value(run.tx));
+                        report.superseded += 1;
+                    }
+                    close_commit(cur, seq);
+                    versions.push(new_version(a, run, seq));
+                }
+            }
+        } else if versions
+            .iter()
+            .filter(|v| !commit_only(v))
+            .any(|v| run.valid < key(text(v, "valid_to")).as_str())
+        {
+            // Older than the removal of this fact: it does not bring the fact back.
+            report.kept += 1;
+            sync_commit(versions, Some(a), material, run, seq);
+        } else {
             // Never reopen a closed interval: the fact was absent in the gap.
             if versions.is_empty() {
                 report.added += 1;
             } else {
                 report.reappeared += 1;
             }
+            versions.iter_mut().for_each(|v| close_commit(v, seq));
             versions.push(new_version(a, run, seq));
-            continue;
-        };
-        let cur = &mut versions[i];
-        let old = attrs(cur);
-        if old.is_some_and(|old| material(old, a)) {
-            report.unchanged += 1;
-            if note_location(cur, a, run, seq) {
-                report.relocated += 1;
-            }
-            continue;
         }
-        let from = key(text(cur, "valid_from"));
-        let wins = match run.policy {
-            Policy::TxLatest => true,
-            Policy::Confidence => old.is_none_or(|old| rank(a) >= rank(old)),
-            Policy::ValidLatest => run.valid >= from.as_str(),
-        };
-        if !wins {
-            report.kept += 1;
-            continue;
+        // The two axes parted at an older snapshot: bring the commit axis back.
+        let parted = versions.iter().any(commit_only)
+            || versions
+                .iter()
+                .any(|v| is_live(v) && v.contains_key("commit_from") && !commit_open(v));
+        if parted {
+            sync_commit(versions, Some(&want), material, run, seq);
         }
-        if run.valid > from.as_str() {
-            // The code changed: the old value was true until now.
-            cur.insert("valid_to".into(), str_value(run.valid));
-            report.revised += 1;
-        } else {
-            // The same snapshot gave another answer: correct the belief.
-            cur.insert("tx_to".into(), str_value(run.tx));
-            report.superseded += 1;
-        }
-        close_commit(cur, seq);
-        versions.push(new_version(a, run, seq));
     }
     if run.full {
         for (id, versions) in bucket.iter_mut() {
@@ -516,10 +590,18 @@ fn ingest_bucket(
                 continue;
             }
             if let Some(cur) = versions.iter_mut().find(|v| is_live(v)) {
-                cur.insert("valid_to".into(), str_value(run.valid));
-                close_commit(cur, seq);
-                report.tombstoned += 1;
+                let from = key(text(cur, "valid_from"));
+                if run.valid > from.as_str() {
+                    cur.insert("valid_to".into(), str_value(run.valid));
+                    report.tombstoned += 1;
+                } else if run.valid == from.as_str() {
+                    cur.insert("tx_to".into(), str_value(run.tx));
+                    report.tombstoned += 1;
+                } else {
+                    report.kept += 1;
+                }
             }
+            versions.iter_mut().for_each(|v| close_commit(v, seq));
         }
     }
 }
@@ -554,10 +636,7 @@ impl History {
         let data = match fs::read(path) {
             Ok(d) => d,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(History {
-                    schema: SCHEMA.to_string(),
-                    ..History::default()
-                });
+                return Ok(History::default());
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
@@ -595,12 +674,19 @@ impl History {
                 .collect()
         };
         let (nodes, edges) = (bucket("nodes")?, bucket("edges")?);
-        let commits = match root.get_mut("commits") {
-            Some(c) => list(c)?,
+        match root.remove("schema") {
+            None => {}
+            Some(Value::String(ref s)) if s == SCHEMA => {}
+            Some(_) => return None,
+        }
+        let commits = match root.remove("commits") {
+            Some(mut c) => list(&mut c)?,
             None => Vec::new(),
         };
+        root.remove("nodes");
+        root.remove("edges");
         Some(History {
-            schema: text(root, "schema").unwrap_or(SCHEMA).to_string(),
+            extra: std::mem::take(root),
             nodes,
             edges,
             commits,
@@ -611,8 +697,8 @@ impl History {
     pub(crate) fn into_json(self) -> Result<Vec<u8>, gostd::json::Error> {
         let list = |v: Vec<Obj>| Value::Array(v.into_iter().map(Value::Object).collect());
         let bucket = |b: Bucket| Value::Object(b.into_iter().map(|(k, v)| (k, list(v))).collect());
-        let mut root = Obj::new();
-        root.insert("schema".into(), Value::String(self.schema));
+        let mut root = self.extra;
+        root.insert("schema".into(), str_value(SCHEMA));
         root.insert("nodes".into(), bucket(self.nodes));
         root.insert("edges".into(), bucket(self.edges));
         root.insert("commits".into(), list(self.commits));
@@ -717,7 +803,8 @@ impl History {
                 *id == selector || versions.iter().any(|v| label(v) == Some(selector))
             })
             .map(move |(id, versions)| {
-                let name = versions.last().and_then(label).unwrap_or(id);
+                let newest = versions.iter().rev().find(|v| !commit_only(v));
+                let name = newest.and_then(label).unwrap_or(id);
                 ("node", name.to_string(), versions.as_slice())
             });
         let edges = self
@@ -735,13 +822,15 @@ impl History {
         for (id, versions) in &self.nodes {
             let named = |v: &Obj| attrs(v).and_then(|a| text(a, "label")) == Some(selector);
             if id == selector || versions.iter().any(named) {
-                rows.extend(versions.iter().map(|v| ("node", id.clone(), v)));
+                let seen = versions.iter().filter(|v| !commit_only(v));
+                rows.extend(seen.map(|v| ("node", id.clone(), v)));
             }
         }
         for (k, versions) in &self.edges {
             if k.contains(selector) {
                 let name = k.replace(SEP, " -> ");
-                rows.extend(versions.iter().map(|v| ("edge", name.clone(), v)));
+                let seen = versions.iter().filter(|v| !commit_only(v));
+                rows.extend(seen.map(|v| ("edge", name.clone(), v)));
             }
         }
         rows.sort_by_cached_key(|(_, name, v)| (name.clone(), key(text(v, "tx_from"))));
@@ -787,10 +876,6 @@ impl History {
                 b.values().filter(|v| v.iter().any(is_live)).count(),
             )
         })
-    }
-
-    pub(crate) fn schema(&self) -> &str {
-        &self.schema
     }
 
     pub(crate) fn commits(&self) -> &[Obj] {

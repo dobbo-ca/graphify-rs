@@ -257,3 +257,18 @@ fn sqlite_splits_an_index_at_every_count_near_a_page_edge() {
         assert!(out.into_iter().map(|r| r.1).eq(keys), "{n}");
     }
 }
+
+#[test]
+fn sqlite_export_removes_the_files_an_old_database_left() {
+    let dir = crate::testutil::TempDir::new();
+    let db = dir.path().join("h.db");
+    let side = ["-wal", "-shm", "-journal"].map(|s| dir.path().join(format!("h.db{s}")));
+    for f in &side {
+        std::fs::write(f, "left over").unwrap();
+    }
+    export(&History::default(), &db).unwrap();
+    assert!(side.iter().all(|f| !f.exists()));
+    // Anything but a missing file is an error.
+    std::fs::create_dir(&side[0]).unwrap();
+    assert!(export(&History::default(), &db).is_err());
+}

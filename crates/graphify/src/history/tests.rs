@@ -155,3 +155,97 @@ fn a_file_of_another_shape_is_refused() {
         assert!(History::parse(bad.as_bytes()).is_none(), "{bad}");
     }
 }
+
+#[test]
+fn an_older_snapshot_leaves_the_valid_axis_alone() {
+    let mut h = History::default();
+    h.ingest(
+        &graph(&[("a", "new", "L1"), ("b", "b", "L2")]),
+        &run(T2, T1, "head"),
+    );
+    let r = h.ingest(&graph(&[("a", "old", "L1")]), &run(T1, T2, "older"));
+    assert_eq!(
+        (r.kept, r.revised, r.superseded, r.tombstoned),
+        (2, 0, 0, 0)
+    );
+    let at = |h: &History, t: &str| {
+        labels(
+            h,
+            &View::At {
+                valid: t.into(),
+                tx: T3.into(),
+            },
+        )
+    };
+    assert_eq!(at(&h, T2), ["new@L1", "b@L2"]);
+    assert_eq!(labels(&h, &View::Live), ["new@L1", "b@L2"]);
+    assert_eq!(labels(&h, &View::Commit(1)), ["old@L1"]);
+    assert_eq!(h.timeline("a").len(), 1);
+    // Back at the newer checkout, the commit axis follows again.
+    h.ingest(
+        &graph(&[("a", "new", "L1"), ("b", "b", "L2")]),
+        &run(T2, T3, "head"),
+    );
+    assert_eq!(labels(&h, &View::Commit(2)), ["new@L1", "b@L2"]);
+    assert_eq!(labels(&h, &View::Commit(1)), ["old@L1"]);
+    assert_eq!(labels(&h, &View::Commit(0)), ["new@L1", "b@L2"]);
+    // And a removal there closes what the older snapshot opened.
+    h.ingest(&graph(&[]), &run(T3, T3, "gone"));
+    assert!(labels(&h, &View::Commit(3)).is_empty());
+}
+
+#[test]
+fn an_older_snapshot_does_not_bring_a_removed_fact_back() {
+    let mut h = History::default();
+    h.ingest(&graph(&[("a", "a", "L1")]), &run(T1, T1, "c1"));
+    h.ingest(&graph(&[]), &run(T3, T1, "c3"));
+    let r = h.ingest(&graph(&[("a", "a", "L1")]), &run(T2, T2, "c2"));
+    assert_eq!((r.reappeared, r.kept), (0, 1));
+    assert!(labels(&h, &View::Live).is_empty());
+    assert_eq!(labels(&h, &View::Commit(2)), ["a@L1"]);
+}
+
+#[test]
+fn the_same_valid_time_corrects_a_removal_on_the_tx_axis() {
+    let mut h = History::default();
+    h.ingest(&graph(&[("a", "a", "L1")]), &run(T1, T1, "c1"));
+    h.ingest(&graph(&[]), &run(T1, T2, "c1"));
+    assert!(labels(&h, &View::Live).is_empty());
+    let believed = View::At {
+        valid: T1.into(),
+        tx: T1.into(),
+    };
+    assert_eq!(labels(&h, &believed), ["a@L1"]);
+}
+
+#[test]
+fn a_new_community_is_not_a_new_version() {
+    let mut h = History::default();
+    let mut g = graph(&[("a", "a", "L1")]);
+    let set = |g: &mut Obj, n: f64| {
+        let Some(Value::Array(nodes)) = g.get_mut("nodes") else {
+            unreachable!()
+        };
+        let Value::Object(node) = &mut nodes[0] else {
+            unreachable!()
+        };
+        node.insert("community".into(), Value::Number(n));
+        node.insert("community_name".into(), Value::String(format!("c{n}")));
+    };
+    set(&mut g, 1.0);
+    h.ingest(&g, &run(T1, T1, "c1"));
+    set(&mut g, 2.0);
+    assert_eq!(h.ingest(&g, &run(T2, T2, "c2")).revised, 0);
+}
+
+#[test]
+fn a_save_keeps_unknown_keys_and_another_schema_is_refused() {
+    let h = History::parse(br#"{"nodes":{},"edges":{},"note":"keep"}"#).unwrap();
+    let out = String::from_utf8(h.into_json().unwrap()).unwrap();
+    assert!(out.contains(r#""note":"keep""#), "{out}");
+    assert!(out.contains(r#""schema":"bitemporal-1""#), "{out}");
+    for schema in [r#""bitemporal-2""#, "2", "null"] {
+        let data = format!(r#"{{"schema":{schema},"nodes":{{}},"edges":{{}}}}"#);
+        assert!(History::parse(data.as_bytes()).is_none(), "{schema}");
+    }
+}

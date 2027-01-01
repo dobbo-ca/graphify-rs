@@ -226,3 +226,92 @@ fn cite_stays_in_the_repository() {
     assert!(out.contains("no valid commit id"), "{out}");
     assert!(!d.join("pwned").exists());
 }
+
+const GRAPH: &str = r#"{"nodes":[{"id":"a","label":"first"}],"links":[]}"#;
+
+#[test]
+fn ingest_refuses_what_is_not_a_graph_and_two_views_at_once() {
+    let t = TempDir::new();
+    let d = t.path();
+    t.write("g.json", GRAPH);
+    ok(history(d, &["ingest", "g.json", "--history", "h.json"]));
+    let before = fs::read(d.join("h.json")).unwrap();
+    for bad in [
+        "{}",
+        r#"{"nodes":[]}"#,
+        r#"{"nodes":{},"links":[]}"#,
+        r#"{"links":[]}"#,
+    ] {
+        t.write("bad.json", bad);
+        let r = history(d, &["ingest", "bad.json", "--history", "h.json"]);
+        assert_eq!(r.code, Some(1), "{bad} {}", r.stdout);
+    }
+    assert_eq!(fs::read(d.join("h.json")).unwrap(), before);
+    for sub in [["cite", "first"], ["neighbors", "a"]] {
+        for other in ["--as-of", "--tx"] {
+            let mut args = sub.to_vec();
+            args.extend([
+                "--at-commit",
+                "abcd",
+                other,
+                "2024-01-01",
+                "--history",
+                "h.json",
+            ]);
+            assert_eq!(history(d, &args).code, Some(2), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_named_head_does_not_change_the_valid_time() {
+    let t = TempDir::new();
+    let d = t.path();
+    git(d, &["init", "-q"], "");
+    t.write("HEAD", "x\n");
+    t.write("g.json", GRAPH);
+    git(d, &["add", "HEAD"], "2020-05-05T00:00:00Z");
+    git(d, &["commit", "-qm", "c"], "2020-05-05T00:00:00Z");
+    let out = ok(history(d, &["ingest", "g.json", "--history", "h.json"]));
+    assert!(
+        out.contains("valid_time=2020-05-05T00:00:00+00:00"),
+        "{out}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_that_waited_for_the_lock_reads_the_graph_after_it() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let t = TempDir::new();
+    let d = t.path();
+    t.write("g.json", GRAPH);
+    fs::create_dir(d.join("out")).unwrap();
+    let held = fs::File::open(d.join("out")).unwrap();
+    held.lock().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_graphify"))
+        .current_dir(d)
+        .args(["history", "ingest", "g.json", "--history", "out/h.json"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stderr.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(
+        line.contains("waiting for another graphify process"),
+        "{line}"
+    );
+    t.write("g.json", &GRAPH.replace("first", "second"));
+    held.unlock().unwrap();
+    assert!(child.wait().unwrap().success());
+    let saved = fs::read_to_string(d.join("out/h.json")).unwrap();
+    assert!(
+        saved.contains("second") && !saved.contains("first"),
+        "{saved}"
+    );
+}

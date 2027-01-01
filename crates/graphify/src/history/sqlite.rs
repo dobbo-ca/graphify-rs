@@ -403,6 +403,16 @@ pub(crate) fn export(history: &History, path: &Path) -> Result<usize, String> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    // SQLite would apply what an earlier database left behind to the new file.
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut side = path.as_os_str().to_owned();
+        side.push(suffix);
+        if let Err(e) = std::fs::remove_file(&side)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(format!("{}: {e}", Path::new(&side).display()));
+        }
+    }
     write_file_atomic(path, &bytes, 0o644).map_err(|e| e.to_string())?;
     Ok(versions.len())
 }

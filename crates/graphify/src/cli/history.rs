@@ -108,11 +108,15 @@ impl Args<'_> {
     }
 
     fn query(&mut self) -> Result<Query, Error> {
-        Ok(Query {
+        let q = Query {
             sha: self.opt("--at-commit")?,
             valid: self.opt("--as-of")?,
             tx: self.opt("--tx")?,
-        })
+        };
+        if q.sha.is_some() && (q.valid.is_some() || q.tx.is_some()) {
+            return Err(self.fail(2, "--at-commit does not go with --as-of or --tx"));
+        }
+        Ok(q)
     }
 }
 
@@ -137,9 +141,15 @@ fn save(path: &Path, history: History) -> Result<(), Error> {
 fn read_graph(path: &str) -> Result<Obj, Error> {
     let data = fs::read(path).map_err(|e| Error::Msg(format!("{path}: {e}")))?;
     let mut v: Value = gostd::json::unmarshal(&data).map_err(msg)?;
+    // Any other object would read as an empty graph, and a full ingest would remove all facts.
+    let list = |m: &Obj, k: &str| matches!(m.get(k), Some(Value::Array(_)));
     match &mut v {
-        Value::Object(m) => Ok(std::mem::take(m)),
-        _ => Err(Error::Msg(format!("{path} is not a graph.json object"))),
+        Value::Object(m) if list(m, "nodes") && (list(m, "links") || list(m, "edges")) => {
+            Ok(std::mem::take(m))
+        }
+        _ => Err(Error::Msg(format!(
+            "{path} is not a graph.json: it needs the arrays `nodes` and `links` or `edges`"
+        ))),
     }
 }
 
@@ -166,6 +176,8 @@ fn head_time(dir: &str) -> Option<String> {
         "--no-show-signature",
         "--format=%cI",
         "HEAD",
+        // A file named HEAD makes the name ambiguous without it.
+        "--",
     ];
     normalize(&git(dir, &args)?)
 }
@@ -174,12 +186,16 @@ fn head_sha(dir: &str) -> Option<String> {
     git(dir, &["rev-parse", "HEAD"])
 }
 
-/// Loads the history at `path`, folds `graph` into it and writes it, under the lock of its
-/// directory so that two writers cannot drop each other's run.
-fn fold(path: &str, graph: &Obj, run: &Ingest<'_>, stderr: Out<'_>) -> Result<Report, Error> {
+/// The lock of the directory of `path`. A writer takes it before it reads the graph, HEAD and
+/// the history, so that a run that waited records what is there after the wait.
+fn lock(path: &str, stderr: Out<'_>) -> Result<Option<fs::File>, Error> {
     let parent = dir(path);
     let _ = fs::create_dir_all(&parent);
-    let _lock = lock_out(&parent, stderr)?;
+    lock_out(&parent, stderr)
+}
+
+/// Loads the history at `path`, folds `graph` into it and writes it. The caller holds [`lock`].
+fn fold(path: &str, graph: &Obj, run: &Ingest<'_>) -> Result<Report, Error> {
     let mut history = load(path)?;
     let report = history.ingest(graph, run);
     save(Path::new(path), history)?;
@@ -199,6 +215,10 @@ pub(super) fn add_build(
         return Ok(());
     }
     let path = join(&[out, "history.json"]);
+    let _lock = match lock(&path, stderr) {
+        Ok(l) => l,
+        Err(e) => return w!(stderr, "[graphify history] skipped: {e}\n"),
+    };
     let tx = now();
     let valid = head_time(root).unwrap_or_else(|| tx.clone());
     let commit = head_sha(root);
@@ -209,7 +229,7 @@ pub(super) fn add_build(
         policy: Policy::TxLatest,
         full: true,
     };
-    match read_graph(&graph_path).and_then(|g| fold(&path, &g, &run, stderr)) {
+    match read_graph(&graph_path).and_then(|g| fold(&path, &g, &run)) {
         Ok(r) => w!(
             stdout,
             "History updated ({path}): +{} new, {} reappeared, {} revised, {} corrected, {} tombstoned, {} unchanged ({} moved line) (valid_time={valid})\n",
@@ -309,9 +329,7 @@ pub(super) fn cmd_history(
 
 fn stats(path: &str, stdout: Out<'_>) -> Result<(), Error> {
     let history = load(path)?;
-    let schema = history.schema();
-    let schema = if schema.is_empty() { SCHEMA } else { schema };
-    w!(stdout, "history: {path}  (schema {schema})\n")?;
+    w!(stdout, "history: {path}  (schema {SCHEMA})\n")?;
     for (name, (entities, versions, live)) in ["nodes", "edges"].into_iter().zip(history.counts()) {
         w!(
             stdout,
@@ -538,6 +556,7 @@ fn ingest(a: &mut Args<'_>, path: &str, stdout: Out<'_>) -> Result<(), Error> {
     if !Path::new(&graph_path).is_file() {
         return Err(a.fail(1, &format!("not found: {graph_path}")));
     }
+    let _lock = lock(path, a.stderr)?;
     let graph = read_graph(&graph_path)?;
     let tx = tx.unwrap_or_else(now);
     let at = dir(&graph_path);
@@ -552,7 +571,7 @@ fn ingest(a: &mut Args<'_>, path: &str, stdout: Out<'_>) -> Result<(), Error> {
         policy,
         full,
     };
-    let r = fold(path, &graph, &run, a.stderr)?;
+    let r = fold(path, &graph, &run)?;
     let short: String = commit.as_deref().unwrap_or("-").chars().take(12).collect();
     w!(
         stdout,
