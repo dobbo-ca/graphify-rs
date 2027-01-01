@@ -658,39 +658,44 @@ impl IgnoreRule {
             return true;
         }
         let path: Vec<&str> = target.split('/').collect();
-        match_globstar(&path, &self.segs, 0, 0, &mut HashMap::new())
+        match_globstar(&path, &self.segs)
     }
 }
 
 /// Go `matchGlobstar` (upstream `_match_globstar_parts`): `**` spans zero or more segments, but
-/// one or more when it is the last segment. Memoized; the recursion is bounded by the segment
-/// counts of the path and the pattern.
-fn match_globstar(
-    path: &[&str],
-    pat: &[Seg],
-    pi: usize,
-    qi: usize,
-    memo: &mut HashMap<(usize, usize), bool>,
-) -> bool {
-    if let Some(&v) = memo.get(&(pi, qi)) {
-        return v;
-    }
-    let res = if qi == pat.len() {
-        pi == path.len()
-    } else if pat[qi].globstar {
-        if qi == pat.len() - 1 {
-            pi < path.len()
-        } else {
-            match_globstar(path, pat, pi, qi + 1, memo)
-                || (pi < path.len() && match_globstar(path, pat, pi + 1, qi, memo))
+/// one or more when it is the last segment. Each `**` takes as few segments as it can, and after
+/// a mismatch the last one takes one more: no recursion, as the pattern's length is the scanned
+/// tree's.
+fn match_globstar(path: &[&str], pat: &[Seg]) -> bool {
+    let (mut pi, mut qi) = (0, 0);
+    // The last `**` passed: where the path goes on after it, and the pattern segment after it.
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        match pat.get(qi) {
+            None if pi == path.len() => return true,
+            Some(s) if s.globstar => {
+                qi += 1;
+                if qi == pat.len() {
+                    return pi < path.len();
+                }
+                star = Some((pi, qi));
+                continue;
+            }
+            Some(s) if pi < path.len() && s.matches(path[pi]) => {
+                pi += 1;
+                qi += 1;
+                continue;
+            }
+            _ => {}
         }
-    } else {
-        pi < path.len()
-            && pat[qi].matches(path[pi])
-            && match_globstar(path, pat, pi + 1, qi + 1, memo)
-    };
-    memo.insert((pi, qi), res);
-    res
+        match &mut star {
+            Some((from, after)) if *from < path.len() => {
+                *from += 1;
+                (pi, qi) = (*from, *after);
+            }
+            _ => return false,
+        }
+    }
 }
 
 /// Go `ancestorDirs`: the directories to consult for `rel`, from the root (`""`) down to its
@@ -772,6 +777,10 @@ pub(super) fn parse_ignore(base: &str, data: &str) -> IgnoreFile {
                     re: None,
                 };
                 if part == "**" {
+                    // `**/**` is `**`.
+                    if r.segs.last().is_some_and(|s| s.globstar) {
+                        continue;
+                    }
                     s.globstar = true;
                     r.globstar = true;
                 } else if part.contains(['*', '?', '[']) {
