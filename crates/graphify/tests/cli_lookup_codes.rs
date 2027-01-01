@@ -573,9 +573,8 @@ fn ask_graphifyrc_follows_upstream_graph_root() {
 }
 
 /// #1016: a bad or missing value of a flag is an error, not a symbol name or "nothing impacted".
-/// #1027: a directory where upstream would build it names `build`.
 #[test]
-fn affected_flags_and_directory_hint() {
+fn affected_flags() {
     let t = common::TempDir::new();
     t.write("a.py", "def a():\n    pass\n");
     common::ok_in(t.path(), &["build", "."], &[]);
@@ -597,12 +596,27 @@ fn affected_flags_and_directory_hint() {
         assert!(r.stderr.contains(says), "{flags:?}: {}", r.stderr);
     }
     common::ok_in(t.path(), &["affected", "a.py", "--depth", "1"], &[]);
-    for args in [&["."][..], &["extract", "."]] {
-        let r = common::run_in(t.path(), args, &[]);
-        assert_eq!(
-            (r.code, r.stderr.as_str()),
-            (Some(1), "use: graphify build .\n")
-        );
-    }
     common::ok_in(t.path(), &["extract", "a.py"], &[]);
+}
+
+/// #1055 (D-1290): a directory as the command, or as the argument of `extract`, is built.
+#[test]
+fn a_directory_is_built() {
+    for args in [
+        &["src", "--code-only"][..],
+        &["extract", "src", "--code-only"],
+        &["build", "src", "--code-only"],
+    ] {
+        let t = common::TempDir::new();
+        t.write("src/a.py", "def a():\n    pass\n");
+        let r = common::ok_in(t.path(), args, &[]);
+        assert!(r.stdout.contains("built graph: 1 files"), "{}", r.stdout);
+        assert!(t.path().join("src/graphify-out/graph.json").is_file());
+    }
+    // A command name wins over a directory of the same name.
+    let t = common::TempDir::new();
+    t.write("version/a.py", "def a():\n    pass\n");
+    let r = common::ok_in(t.path(), &["version"], &[]);
+    assert!(r.stdout.starts_with("graphify "), "{}", r.stdout);
+    assert!(!t.path().join("version/graphify-out").exists());
 }

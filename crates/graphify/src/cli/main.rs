@@ -1133,6 +1133,7 @@ pub(crate) fn write_outputs(
             e => Err(msg(e)),
         };
     }
+    super::backup::backup_if_protected(&out_dir, stdout, stderr)?;
     // The report only reads the graph, so it is made while graph.json is encoded.
     let (mut res, md) = thread::scope(|s| {
         let md = thread::Builder::new()
@@ -1577,6 +1578,8 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
         }
         match a {
             "--no-gitignore" => opts.no_gitignore = true,
+            // Upstream's switch for what `build` without `--semantic` already is (D-1290).
+            "--code-only" => {}
             "--cargo" => opts.cargo = true,
             "--no-manifests" => opts.no_manifests = true,
             "--force" => opts.force = true,
@@ -1852,6 +1855,7 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
         if cmd == "build"
             && (a == "--no-gitignore"
                 || a == "--google-workspace"
+                || a == "--code-only"
                 || scope_flag(&args, &mut i).is_some())
         {
             i += 1;
@@ -2172,6 +2176,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md =
         report::generate_excluding(&g, &communities, &root, commit, &corpus, knobs.exclude_hubs);
     let graph_path = join(&[&out_dir, "graph.json"]);
+    super::backup::backup_if_protected(&out_dir, stdout, stderr)?;
     // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
     export::write_communities(doc, &g, &communities, Path::new(&graph_path)).map_err(msg)?;
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
