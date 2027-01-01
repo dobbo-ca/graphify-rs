@@ -12,7 +12,9 @@ use std::sync::OnceLock;
 use arborist::Node;
 use arborist_grammars::ruby;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, Climber, kids, line, named_kids, node_text, parse_root, recv_text, walk, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::lua::first_named;
@@ -20,7 +22,7 @@ use crate::langfamily;
 use crate::model::{Confidence, Edge, Relation, file_of, rel};
 use gostd::strings::{to_lower, trim_space};
 
-/// Go `rubyMethodKinds` (`ruby.go:168`): the mask of `method`.
+/// Go `rubyMethodKinds` (`ruby.go:168`): the mask of `method`, and of the types around it.
 static RUBY_METHOD_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `rubyLocalKinds` (`ruby.go:169`): the nodes that bind a local.
 static RUBY_LOCAL_KINDS: OnceLock<u32> = OnceLock::new();
@@ -34,7 +36,8 @@ fn mask(m: &OnceLock<u32>) -> u32 {
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
 pub(super) fn register_kinds() {
     let lang = ruby::language();
-    RUBY_METHOD_KINDS.get_or_init(|| lang.kind_mask(&["method", "singleton_method"]));
+    RUBY_METHOD_KINDS
+        .get_or_init(|| lang.kind_mask(&["method", "singleton_method", "class", "module"]));
     RUBY_LOCAL_KINDS.get_or_init(|| {
         lang.kind_mask(&[
             "assignment",
@@ -61,11 +64,35 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
         let mut ruby_methods = HashSet::default();
         let mut own = HashSet::default();
         let mut members = HashSet::default();
+        let mut around = HashMap::default();
+        // The number of each qualified name, by that of the type around it and the segment. A
+        // name for each method would be quadratic in the depth.
+        let mut names: HashMap<(u32, String), u32> = HashMap::default();
+        // The end of each type around the walk, its number, and whether it is a class.
+        let mut open: Vec<(u32, u32, bool)> = Vec::new();
         walk_kinds(Some(root), mask(&RUBY_METHOD_KINDS), |nv| {
+            while open.pop_if(|o| o.0 <= nv.start_byte()).is_some() {}
+            let outer = open.last().map(|&(_, n, class)| (n, class));
+            if matches!(nv.kind(), "class" | "module") {
+                // The keyword is a node too.
+                if !nv.is_named() {
+                    return true;
+                }
+                let name = ruby_name_node(nv).map_or_else(Default::default, |x| node_text(x, src));
+                let number = name
+                    .split("::")
+                    .fold(outer.map_or(0, |o| o.0), |up, segment| {
+                        let next = names.len() as u32 + 1;
+                        *names.entry((up, segment.to_string())).or_insert(next)
+                    });
+                open.push((nv.end_byte(), number, nv.kind() == "class"));
+                return true;
+            }
             let name = field_text(nv, "name", src);
-            if let Some(t) = enclosing_type(nv) {
+            if let Some(o) = outer {
                 members.insert(name.clone());
-                own.insert((qualified_name(t, src), name.clone()));
+                own.insert((o.0, name.clone()));
+                around.insert(nv.start_byte(), o);
             }
             ruby_methods.insert(name);
             true
@@ -75,6 +102,7 @@ pub(crate) fn extract_ruby(rel: &str, src: &[u8]) -> Option<Result> {
             ruby_methods,
             own,
             members,
+            around,
             ns: Vec::new(),
             singleton: false,
             module_fn: false,
@@ -98,9 +126,12 @@ struct Rb {
     b: Builder,
     /// Go `rubyMethods`: method names defined in the file (bare self-sends).
     ruby_methods: HashSet<String>,
-    /// (qualified name of the enclosing class or module, method name) of every def in it, so a
-    /// reopened class has the methods of each of its bodies.
-    own: HashSet<(String, String)>,
+    /// (number of the qualified name of the enclosing class or module, method name) of every def in
+    /// it, so a reopened class has the methods of each of its bodies.
+    own: HashSet<(u32, String)>,
+    /// The start of each def in a class or module to the number of the type, and whether it is a
+    /// class.
+    around: HashMap<u32, (u32, bool)>,
     /// Names that some class or module defines (the others are free functions of the file).
     members: HashSet<String>,
     /// Upstream `ruby_namespace`: the `::` segments of the enclosing classes and modules.
@@ -113,25 +144,6 @@ struct Rb {
     types: HashMap<usize, (String, String)>,
 }
 
-/// The name of the class or module `t`, qualified as `ruby_type` does it.
-fn qualified_name(t: Node<'_>, src: &[u8]) -> String {
-    let outer = enclosing_type(t).map(|o| qualified_name(o, src));
-    let name = ruby_name_node(t).map_or_else(Default::default, |x| node_text(x, src));
-    outer.map_or_else(|| name.to_string(), |o| format!("{o}::{name}"))
-}
-
-/// The nearest class or module around `n`.
-fn enclosing_type(n: Node<'_>) -> Option<Node<'_>> {
-    let mut p = n.parent();
-    while let Some(x) = p {
-        if matches!(x.kind(), "class" | "module") {
-            return Some(x);
-        }
-        p = x.parent();
-    }
-    None
-}
-
 /// The enclosing type of a member: its node id and its qualified name.
 type Owner<'a> = Option<(&'a str, &'a str)>;
 
@@ -139,19 +151,14 @@ type Owner<'a> = Option<(&'a str, &'a str)>;
 /// child that is a constant, a scope resolution or an identifier.
 fn ruby_name_node(n: Node<'_>) -> Option<Node<'_>> {
     n.child_by_field_name("name").or_else(|| {
-        (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .find(|c| matches!(c.kind(), "constant" | "scope_resolution" | "identifier"))
+        kids(n).find(|c| matches!(c.kind(), "constant" | "scope_resolution" | "identifier"))
     })
 }
 
 /// Upstream `_find_body`: the `body` field, else the first `body_statement` child.
 fn ruby_body(n: Node<'_>) -> Option<Node<'_>> {
-    n.child_by_field_name("body").or_else(|| {
-        (0..n.child_count())
-            .filter_map(|i| n.child(i))
-            .find(|c| c.kind() == "body_statement")
-    })
+    n.child_by_field_name("body")
+        .or_else(|| kids(n).find(|c| c.kind() == "body_statement"))
 }
 
 impl Rb {
@@ -169,10 +176,8 @@ impl Rb {
                     && let Some(body) = n.child_by_field_name("body")
                 {
                     self.singleton = true;
-                    for i in 0..body.child_count() {
-                        if let Some(c) = body.child(i) {
-                            self.walk(c, owner, false, src);
-                        }
+                    for c in kids(body) {
+                        self.walk(c, owner, false, src);
                     }
                     self.singleton = false;
                     return;
@@ -187,22 +192,15 @@ impl Rb {
                 if owner.is_some()
                     && n.child_by_field_name("receiver").is_none()
                     && let Some(args) = n.child_by_field_name("arguments")
-                    && (0..args.child_count())
-                        .filter_map(|i| args.child(i))
-                        .any(|d| matches!(d.kind(), "method" | "singleton_method"))
+                    && kids(args).any(|d| matches!(d.kind(), "method" | "singleton_method"))
                 {
-                    for i in 0..n.child_count() {
-                        let Some(c) = n.child(i) else {
-                            continue;
-                        };
+                    for c in kids(n) {
                         if c == args {
-                            for j in 0..args.child_count() {
-                                if let Some(d) = args.child(j) {
-                                    let o = matches!(d.kind(), "method" | "singleton_method")
-                                        .then_some(owner)
-                                        .flatten();
-                                    self.walk(d, o, false, src);
-                                }
+                            for d in kids(args) {
+                                let o = matches!(d.kind(), "method" | "singleton_method")
+                                    .then_some(owner)
+                                    .flatten();
+                                self.walk(d, o, false, src);
                             }
                         } else {
                             self.walk(c, None, false, src);
@@ -214,10 +212,8 @@ impl Rb {
             _ => {}
         }
         let top = n.kind() == "program";
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i) {
-                self.walk(c, None, top, src);
-            }
+        for c in kids(n) {
+            self.walk(c, None, top, src);
         }
     }
 
@@ -231,7 +227,7 @@ impl Rb {
         let Some((type_id, type_name)) = owner else {
             let id = self.b.id(&[&name]);
             self.b.def(&id, &name, &format!("{name}()"), line(n));
-            self.ruby_calls(ruby_body(n), &id, false, false, src);
+            self.ruby_calls(n, &id, false, false, src);
             return;
         };
         let class_method = self.singleton || n.kind() == "singleton_method";
@@ -254,7 +250,7 @@ impl Rb {
             is_static: class_method || self.module_fn,
             ..Def::default()
         });
-        self.ruby_calls(ruby_body(n), &mid, true, class_method, src);
+        self.ruby_calls(n, &mid, true, class_method, src);
     }
 
     /// Go `rubyType`: a class or module, qualified by the enclosing ones (`Rack::Auth`, and
@@ -309,21 +305,17 @@ impl Rb {
         let Some(body) = ruby_body(n) else {
             return;
         };
-        if (0..body.child_count())
-            .filter_map(|i| body.child(i))
-            .any(|s| {
-                matches!(s.kind(), "alias" | "undef")
-                    || s.kind() == "call"
-                        && s.child_by_field_name("receiver").is_none()
-                        && changes_lookup(&field_text(s, "method", src))
-            })
-        {
+        if kids(body).any(|s| {
+            matches!(s.kind(), "alias" | "undef")
+                || s.kind() == "call"
+                    && s.child_by_field_name("receiver").is_none()
+                    && changes_lookup(&field_text(s, "method", src))
+        }) {
             self.b.res.rb_unsafe.push(type_id.clone());
         }
         // D-231: `include`/`extend`/`prepend <Const>` in the body, or in its `class << self`, mixes
         // the module in; resolve binds the full path lexically, as upstream.
-        let sing = (0..body.child_count())
-            .filter_map(|i| body.child(i))
+        let sing = kids(body)
             .filter(|c| {
                 c.kind() == "singleton_class"
                     && c.child_by_field_name("value")
@@ -331,7 +323,7 @@ impl Rb {
             })
             .filter_map(|c| c.child_by_field_name("body"));
         for b in std::iter::once(body).chain(sing) {
-            for s in (0..b.child_count()).filter_map(|i| b.child(i)) {
+            for s in kids(b) {
                 if s.kind() != "call"
                     || s.child_by_field_name("receiver").is_some()
                     || !s.child_by_field_name("method").is_some_and(|m| {
@@ -343,7 +335,7 @@ impl Rb {
                 let Some(args) = s.child_by_field_name("arguments") else {
                     continue;
                 };
-                for a in (0..args.child_count()).filter_map(|i| args.child(i)) {
+                for a in kids(args) {
                     if matches!(a.kind(), "constant" | "scope_resolution") {
                         self.b
                             .type_ref(&type_id, &node_text(a, src), "mixes_in", line(s));
@@ -354,24 +346,18 @@ impl Rb {
         let depth = self.ns.len();
         self.ns.extend(segments);
         let module_fn = n.kind() == "module"
-            && (0..body.child_count())
-                .filter_map(|i| body.child(i))
-                .any(|c| match c.kind() {
-                    "identifier" => node_text(c, src) == "module_function",
-                    "call" => match &*field_text(c, "method", src) {
-                        "module_function" => true,
-                        "extend" => {
-                            field_text(c, "arguments", src).trim_matches(['(', ')']) == "self"
-                        }
-                        _ => false,
-                    },
+            && kids(body).any(|c| match c.kind() {
+                "identifier" => node_text(c, src) == "module_function",
+                "call" => match &*field_text(c, "method", src) {
+                    "module_function" => true,
+                    "extend" => field_text(c, "arguments", src).trim_matches(['(', ')']) == "self",
                     _ => false,
-                });
+                },
+                _ => false,
+            });
         let outer_fn = std::mem::replace(&mut self.module_fn, module_fn);
-        for i in 0..body.child_count() {
-            if let Some(m) = body.child(i) {
-                self.walk(m, Some((&type_id, &name)), true, src);
-            }
+        for m in kids(body) {
+            self.walk(m, Some((&type_id, &name)), true, src);
         }
         self.module_fn = outer_fn;
         self.ns.truncate(depth);
@@ -393,9 +379,7 @@ impl Rb {
                 "assignment" | "operator_assignment" => {
                     if let Some(l) = n.child_by_field_name("left") {
                         let class = n.kind() == "assignment" && makes_class(n, src);
-                        let list = (0..l.named_child_count())
-                            .filter_map(|i| l.named_child(i))
-                            .filter(|_| l.kind() == "left_assignment_list");
+                        let list = named_kids(l).filter(|_| l.kind() == "left_assignment_list");
                         for c in std::iter::once(l).chain(list) {
                             if c.kind() == "constant" {
                                 found.push((c, node_text(c, src).into_owned(), "const", class));
@@ -411,9 +395,7 @@ impl Rb {
                         ) =>
                 {
                     let args = n.child_by_field_name("arguments");
-                    for a in args.into_iter().flat_map(|a| {
-                        (0..a.named_child_count()).filter_map(move |i| a.named_child(i))
-                    }) {
+                    for a in args.into_iter().flat_map(named_kids) {
                         let t = node_text(a, src);
                         let name = match a.kind() {
                             "simple_symbol" => t.trim_start_matches(':'),
@@ -436,8 +418,9 @@ impl Rb {
             .iter()
             .map(|n| n.label.to_string())
             .collect();
+        let mut climber = Climber::new(root, Vec::new());
         for (n, name, kind, class) in found {
-            let Some(at) = late_owner(n, kind == "attr", src) else {
+            let Some(at) = late_owner(climber.above(n), kind == "attr", src) else {
                 continue;
             };
             let (owner_id, owner) = match at {
@@ -489,26 +472,24 @@ impl Rb {
         }
     }
 
-    /// Go `rubyCalls`: walks a method body and records each call site. `in_type`: the method is
+    /// Go `rubyCalls`: walks the body of the method `m` and records each call site. `in_type`: it is
     /// a member of a class or module; `class_method`: it is a class method, whose receiver-less call
     /// of a name this file does not define is not bound (upstream never crosses the method kind,
     /// and the name alone cannot tell the kind of a definition in another file).
     fn ruby_calls(
         &mut self,
-        body: Option<Node<'_>>,
+        m: Node<'_>,
         caller_id: &str,
         in_type: bool,
         class_method: bool,
         src: &[u8],
     ) {
-        let Some(body) = body else {
+        let Some(body) = ruby_body(m) else {
             return;
         };
         // Parameters and assigned locals shadow same-named methods.
         let mut locals: HashSet<String> = HashSet::default();
-        if let Some(m) = body.parent() {
-            add_idents(m.child_by_field_name("parameters"), src, &mut locals);
-        }
+        add_idents(m.child_by_field_name("parameters"), src, &mut locals);
         // D-1231: the class of a local whose every binding is `K.new` of one `K`.
         let mut types: HashMap<String, Option<String>> =
             locals.iter().map(|l| (l.clone(), None)).collect();
@@ -549,9 +530,9 @@ impl Rb {
             }
             true
         });
-        let around = body.parent().and_then(enclosing_type);
-        let own_class = !class_method && around.is_some_and(|t| t.kind() == "class");
-        let own_type = around.map(|t| qualified_name(t, src));
+        let around = self.around.get(&m.start_byte()).copied();
+        let own_class = !class_method && around.is_some_and(|t| t.1);
+        let mut climber = Climber::new(body, vec![m]);
         let b = &mut self.b;
         let ruby_methods = &self.ruby_methods;
         let own = &self.own;
@@ -568,12 +549,11 @@ impl Rb {
                             // A receiver-less call of a method the caller's own class defines
                             // binds there, even when a subclass overrides it.
                             Some(m)
-                                if own_type.as_ref().is_some_and(|t| {
+                                if around.is_some_and(|t| {
                                     in_type
                                         && bare
                                         && matches!(m.kind(), "identifier" | "constant")
-                                        && own
-                                            .contains(&(t.clone(), node_text(m, src).into_owned()))
+                                        && own.contains(&(t.0, node_text(m, src).into_owned()))
                                 }) =>
                             {
                                 b.call_recv(caller_id, &node_text(m, src), "self", line(c));
@@ -584,7 +564,9 @@ impl Rb {
                 }
                 // Paren-less self-send parses as a bare identifier, unless it is the method or
                 // receiver of a call.
-                "identifier" if !c.parent().is_some_and(|p| ruby_call_part(p, c)) => {
+                "identifier"
+                    if !(climber.above(c).next()).is_some_and(|p| ruby_call_part(p, c)) =>
+                {
                     let name = node_text(c, src);
                     if ruby_methods.contains(&*name) && !locals.contains(&*name) {
                         // Inside a class it binds to that class, not by bare name, unless
@@ -619,12 +601,15 @@ fn makes_class(n: Node<'_>, src: &[u8]) -> bool {
         })
 }
 
-/// The class or module (its start byte) a constant or an `attr_*` name at `n` belongs to,
+/// The class or module (its start byte) a constant or an `attr_*` name under `ups` belongs to,
 /// `Some(None)` for a constant of the file, `None` for no node: a constant of a singleton class, an
 /// `attr_*` in a block (of another class) or of the file, and anything in a parse error.
-fn late_owner(n: Node<'_>, attr: bool, src: &[u8]) -> Option<Option<usize>> {
-    let mut p = n.parent();
-    while let Some(x) = p {
+fn late_owner<'t>(
+    ups: impl Iterator<Item = Node<'t>>,
+    attr: bool,
+    src: &[u8],
+) -> Option<Option<usize>> {
+    for x in ups {
         match x.kind() {
             "class" | "module" => return Some(Some(x.start_byte() as usize)),
             "ERROR" => return None,
@@ -632,7 +617,6 @@ fn late_owner(n: Node<'_>, attr: bool, src: &[u8]) -> Option<Option<usize>> {
             "singleton_class" if !attr || field_text(x, "value", src) != "self" => return None,
             _ => {}
         }
-        p = x.parent();
     }
     (!attr).then_some(None)
 }
@@ -1026,17 +1010,12 @@ fn ruby_first_string_arg(n: Node<'_>, src: &[u8]) -> String {
     let Some(args) = n.child_by_field_name("arguments") else {
         return String::new();
     };
-    for i in 0..args.child_count() {
-        let Some(a) = args.child(i) else {
-            continue;
-        };
+    for a in kids(args) {
         if a.kind() != "string" {
             continue;
         }
-        for j in 0..a.child_count() {
-            if let Some(c) = a.child(j)
-                && c.kind() == "string_content"
-            {
+        for c in kids(a) {
+            if c.kind() == "string_content" {
                 return node_text(c, src).into_owned();
             }
         }
