@@ -150,7 +150,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             usage(stdout)
         }
         // D-493: as upstream's help guard, a help flag anywhere runs nothing.
-        b"check-update" | b"provider"
+        b"check-update" | b"provider" | b"serve"
             if rest.iter().any(|a| a == "--help" || a == "-h" || a == "-?") =>
         {
             usage(stdout)
@@ -285,7 +285,8 @@ usage:
   graphify validate [graph.json]  check graph.json for structural problems [--graph path]
   graphify diagnose multigraph report same-endpoint edge collapse risk [--graph path --json --max-examples N --directed|--undirected --extract-path path]
   graphify benchmark [graph.json]  token reduction of graph queries against reading the whole corpus
-  graphify serve [graph.json]  MCP stdio server over graph.json, read again when it changes
+  graphify serve [graph.json]  MCP stdio server over graph.json, read again when it changes [--graph path]; GRAPHIFY_MAX_CONTEXTS (8) other project graphs stay loaded
+      --transport http         Streamable HTTP instead [--host 127.0.0.1 --port 8080 --path /mcp --api-key K (or GRAPHIFY_API_KEY) --json-response --stateless --session-timeout 3600]; project_path stays under the served project. No TLS: the key and the answers travel in clear text, so put a TLS proxy in front of a non-loopback bind
   graphify prs [number]        open PRs with CI, review, worktree and graph impact (needs gh) [--triage --worktrees --conflicts --wrong-base --base B --repo R --graph path]
   graphify extract <file>      print one file's extracted nodes/edges (debug)
   graphify export <fmt> [path] convert graph.json to graphml, dot, csv, okf, Cypher (neo4j, falkordb) a Markdown wiki, an Obsidian vault, graph.html, graph.svg or a call-flow page (callflow-html: [--report f] [--sections f] [--output f] [--lang l] [--max-sections n] [--diagram-scale x] [--max-diagram-nodes n] [--max-diagram-edges n]) [--graph path] [--labels path] [--dir path] [--node-limit n] [--no-viz] [--no-hulls] [--push uri --user u --password p: this machine only, but any host with bolt+s:// or neo4j+s:// (TLS, verified; +ssc:// accepts any certificate)]

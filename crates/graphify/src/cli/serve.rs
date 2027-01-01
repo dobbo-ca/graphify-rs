@@ -1,5 +1,5 @@
 //! Port of `serve.go`: `serve [graph.json] [--graph path]`, a minimal MCP server speaking
-//! newline-delimited JSON-RPC 2.0 over stdio. Owner: graphify-rs-ihc.22 (plan Task 22).
+//! newline-delimited JSON-RPC 2.0 over stdio, or over HTTP (`serve_http.rs`). Owner: graphify-rs-ihc.22 (plan Task 22).
 //!
 //! `renderPathChain`, `modelOf` and `parseGraphFlag` are also ported in `main.rs`
 //! (graphify-rs-ihc.20) for `path` and `god-nodes`; the copies here leave that file alone.
@@ -15,6 +15,9 @@ use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
 use gostd::strings::{to_lower, trim_space};
 
+#[path = "serve_http.rs"]
+mod http;
+
 use super::githead::git_head;
 use super::{Error, Out, msg, path_error, querylog};
 use crate::detect::{git_may_fetch, go_lossy, hardened_git, output_within};
@@ -26,6 +29,129 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Go `maxContexts`: how many other projects' graphs stay loaded.
 const MAX_CONTEXTS: usize = 8;
+
+/// Upstream `_max_server_contexts`: `GRAPHIFY_MAX_CONTEXTS`, at least 1; [`MAX_CONTEXTS`] when
+/// blank or no integer.
+fn max_contexts(env: Option<&str>) -> usize {
+    env.and_then(|v| trim_space(v).parse::<i64>().ok())
+        .map_or(MAX_CONTEXTS, |n| {
+            usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+        })
+}
+
+/// The largest GRAPH_REPORT.md a network client is sent.
+const MAX_REPORT: u64 = 4 * 1024 * 1024;
+
+/// The limits of a `tools/call` from the network: numbers, then the length of a string, the words
+/// of `question` and the entries of a list.
+const MAX_NUMBERS: [(&str, i64); 4] = [
+    ("max_cycle_length", 20),
+    ("top_n", 100),
+    ("token_budget", 100_000),
+    ("max_hops", 64),
+];
+const MAX_TEXT: usize = 1024;
+const MAX_WORDS: usize = 64;
+const MAX_ITEMS: usize = 32;
+
+/// Cuts the work a network client can ask for down to the limits above.
+fn clamp_args(args: &mut Args) {
+    let cut = |s: &mut String| s.truncate(s.floor_char_boundary(MAX_TEXT));
+    for value in args.values_mut() {
+        match value {
+            Value::String(s) => cut(s),
+            Value::Array(a) => {
+                a.truncate(MAX_ITEMS);
+                for v in a {
+                    if let Value::String(s) = v {
+                        cut(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::String(q)) = args.get_mut("question") {
+        let words = gostd::strings::fields(q);
+        if words.len() > MAX_WORDS {
+            *q = words[..MAX_WORDS].join(" ");
+        }
+    }
+    for (key, max) in MAX_NUMBERS {
+        // A value that is no number is left for the tool to refuse.
+        let n = match args.get(key) {
+            Some(Value::Number(v)) => *v,
+            Some(Value::String(v)) => v.parse::<i64>().map_or(0.0, |n| n as f64),
+            _ => continue,
+        };
+        if n > max as f64 {
+            args.insert(key.to_string(), Value::Number(max as f64));
+        }
+    }
+}
+
+/// `text` with `root` taken out where it stands as a path: at the start of one, and up to the end
+/// of a component. The same letters inside another path stay.
+fn hide_root(text: &str, root: &str) -> String {
+    let word = |c: char| gostd::unicode::is_letter(c) || gostd::unicode::is_number(c);
+    let in_name = |c: char| word(c) || matches!(c, '_' | '-' | '.' | '/' | '\\');
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices(root) {
+        let before = &text[..at];
+        if !before.ends_with("://") && before.chars().next_back().is_some_and(in_name) {
+            continue;
+        }
+        let mut end = at + root.len();
+        let mut after = text[end..].chars();
+        let with = match after.next() {
+            Some('/') => {
+                end += 1;
+                ""
+            }
+            // The stop of a sentence.
+            Some('.') if !after.next().is_some_and(word) => ".",
+            Some(c) if in_name(c) => continue,
+            _ => ".",
+        };
+        out.push_str(before.get(done..).unwrap_or_default());
+        out.push_str(with);
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    out
+}
+
+/// The answers that need no graph; `None` for any other method.
+fn static_reply(req: &RpcRequest) -> Option<RpcResponse> {
+    let result = match req.method.as_str() {
+        "initialize" => object(vec![
+            ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
+            (
+                "capabilities",
+                object(vec![
+                    ("tools", object(vec![])),
+                    ("resources", object(vec![])),
+                ]),
+            ),
+            (
+                "serverInfo",
+                object(vec![
+                    ("name", s("graphify")),
+                    ("version", s(super::main::VERSION)),
+                ]),
+            ),
+        ]),
+        "tools/list" => object(vec![(
+            "tools",
+            Value::Array(tool_defs().into_iter().map(Value::Object).collect()),
+        )]),
+        "resources/list" => resource_list(),
+        "ping" if !req.id.0.is_empty() => object(vec![]),
+        _ => return None,
+    };
+    Some(reply(req, result))
+}
 
 /// Go `nodeArgHelp`.
 const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
@@ -73,12 +199,10 @@ const RESOURCES: [(&str, &str, &str, &str); 6] = [
 /// A tool call's arguments (Go `map[string]any`).
 type Args = BTreeMap<String, Value>;
 
-/// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout.
+/// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout, or
+/// over HTTP with `--transport http`.
 pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let args = args
-        .iter()
-        .map(|a| go_lossy(a.as_encoded_bytes()))
-        .collect();
+    let (http, args) = http::parse_http_args(args, std::env::var_os("GRAPHIFY_API_KEY"))?;
     let (positionals, mut graph_path) = parse_graph_flag(args);
     if positionals.len() > 1 {
         return Err(Error::Msg(
@@ -95,7 +219,10 @@ pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
             }
         }
     }
-    serve(Path::new(&graph_path), io::stdin().lock(), stdout)
+    match http {
+        Some(opts) => http::serve_http(Path::new(&graph_path), opts, stderr),
+        None => serve(Path::new(&graph_path), io::stdin().lock(), stdout),
+    }
 }
 
 /// Go `cmdServe` after its argument parsing: answers the requests on `stdin` about `graph`
@@ -197,6 +324,9 @@ struct McpServer {
     launch: Option<(PathBuf, Option<Cached>)>,
     /// Absolute project directory to its loaded graph.
     contexts: BTreeMap<PathBuf, Cached>,
+    max_contexts: usize,
+    /// The directory a `project_path` must stay under; `None` (stdio) takes any.
+    root: Option<PathBuf>,
 }
 
 /// Go `rpcRequest`: `id` is kept raw so it round-trips unchanged.
@@ -286,6 +416,8 @@ impl McpServer {
             ctx: Rc::new(GraphCtx::new(g)),
             launch: None,
             contexts: BTreeMap::new(),
+            max_contexts: max_contexts(std::env::var("GRAPHIFY_MAX_CONTEXTS").ok().as_deref()),
+            root: None,
         }
     }
 
@@ -296,6 +428,34 @@ impl McpServer {
         // Each call tries again and reports the error.
         let _ = server.refresh();
         server
+    }
+
+    /// Keeps `project_path` inside the launch graph's project: for a client on the network.
+    fn restrict_to_launch_root(&mut self) {
+        if let Some((graph, _)) = &self.launch {
+            let graph = std::path::absolute(graph).unwrap_or_else(|_| graph.clone());
+            let out = crate::detect::graphify_out_env();
+            self.root = Some(http::served_root(&graph, out.as_deref()));
+        }
+    }
+
+    /// The graph.json of `project` when both are inside `root`, symlinks resolved.
+    fn graph_under_root(root: &Path, project: &Path) -> Result<PathBuf, Error> {
+        // One answer for "outside" and "missing": a client learns nothing about other paths.
+        let outside = || Error::Msg("project_path is outside the served root".to_string());
+        let root = root.canonicalize().map_err(|_| outside())?;
+        let project = project.canonicalize().map_err(|_| outside())?;
+        if !project.starts_with(&root) {
+            return Err(outside());
+        }
+        let graph = project_graph(&project, crate::detect::graphify_out_env().as_deref());
+        match graph.canonicalize() {
+            Ok(g) if g.starts_with(&root) && g.is_file() => Ok(g),
+            Ok(_) => Err(outside()),
+            Err(_) => Err(super::main::no_graph(&go_lossy(
+                graph.as_os_str().as_encoded_bytes(),
+            ))),
+        }
     }
 
     /// Puts the launch graph, as its file is now, in `ctx`.
@@ -312,8 +472,11 @@ impl McpServer {
     /// `graph.json` in the output directory keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
         let key = abs(Path::new(project)).map_err(msg)?;
-        let graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
-        if !graph.is_file() {
+        let mut graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
+        // A network client reads what is built; it never makes the server build.
+        if let Some(root) = &self.root {
+            graph = Self::graph_under_root(root, Path::new(project))?;
+        } else if !graph.is_file() {
             // D-310: a graphless worktree passed as `project_path` is built as a read there is.
             // Never with GRAPHIFY_OUT set.
             let root = go_lossy(key.as_os_str().as_encoded_bytes());
@@ -322,7 +485,7 @@ impl McpServer {
             }
         }
         let c = fresh(&graph, self.contexts.get(&key))?;
-        if self.contexts.len() >= MAX_CONTEXTS && !self.contexts.contains_key(&key) {
+        if self.contexts.len() >= self.max_contexts && !self.contexts.contains_key(&key) {
             // Go's own shortcut: flush all instead of LRU eviction.
             self.contexts.clear();
         }
@@ -368,38 +531,12 @@ impl McpServer {
             });
         };
         let notification = req.id.0.is_empty();
+        if let Some(response) = static_reply(&req) {
+            return Some(response);
+        }
         match req.method.as_str() {
-            "initialize" => Some(reply(
-                &req,
-                object(vec![
-                    ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
-                    (
-                        "capabilities",
-                        object(vec![
-                            ("tools", object(vec![])),
-                            ("resources", object(vec![])),
-                        ]),
-                    ),
-                    (
-                        "serverInfo",
-                        object(vec![
-                            ("name", s("graphify")),
-                            ("version", s(super::main::VERSION)),
-                        ]),
-                    ),
-                ]),
-            )),
-            "tools/list" => Some(reply(
-                &req,
-                object(vec![(
-                    "tools",
-                    Value::Array(tool_defs().into_iter().map(Value::Object).collect()),
-                )]),
-            )),
             "tools/call" => Some(self.call_tool(&req)),
-            "resources/list" => Some(reply(&req, resource_list())),
             "resources/read" => Some(self.read_resource(&req)),
-            "ping" if !notification => Some(reply(&req, object(vec![]))),
             "notifications/initialized" | "notifications/cancelled" => None,
             _ if notification => None,
             m => Some(fail(&req, -32601, &format!("method not found: {m}"))),
@@ -419,20 +556,38 @@ impl McpServer {
         if !p.arguments.0.is_empty() && unmarshal_into(&p.arguments.0, &mut args).is_err() {
             return fail(req, -32602, "invalid arguments");
         }
+        let network = self.root.is_some();
+        if network {
+            // `repo` would point the server's `gh` login at any repository it can read.
+            if matches!(p.name.as_str(), "list_prs" | "get_pr_impact" | "triage_prs")
+                && !matches!(args.get("repo"), None | Some(Value::Null))
+            {
+                return text_result(req, "Error: repo is not accepted over HTTP".to_string());
+            }
+            // `project_path` is checked as it is.
+            let project = args.remove("project_path");
+            clamp_args(&mut args);
+            args.extend(project.map(|p| ("project_path".to_string(), p)));
+        }
         let project = arg_string(&args, "project_path").to_string();
         let prev = if project.is_empty() {
             if let Err(e) = self.refresh() {
-                return text_result(req, format!("Error: {e}"));
+                return text_result(req, self.scrub(format!("Error: {e}")));
             }
             None
         } else {
             match self.context_for(&project) {
                 Ok(c) => Some(std::mem::replace(&mut self.ctx, c)),
-                Err(e) => return text_result(req, format!("Error: {e}")),
+                Err(e) => return text_result(req, self.scrub(format!("Error: {e}"))),
             }
         };
         args.remove("project_path");
-        let text = h(self, &args);
+        let mut text = h(self, &args);
+        // A loop that stopped left a partial answer.
+        if crate::deadline::cut() {
+            text = "Error: the call took longer than the server allows; narrow it".to_string();
+        }
+        let text = self.scrub(text);
         if let Some(prev) = prev {
             self.ctx = prev;
         }
@@ -482,11 +637,44 @@ impl McpServer {
     fn report_text(&self) -> String {
         self.launch
             .as_ref()
-            .and_then(|(graph, _)| std::fs::read(graph.with_file_name("GRAPH_REPORT.md")).ok())
+            .and_then(|(graph, _)| self.read_report(&graph.with_file_name("GRAPH_REPORT.md")))
             .map_or_else(
                 || "GRAPH_REPORT.md not found. Run graphify build first.".to_string(),
                 |b| go_lossy(&b),
             )
+    }
+
+    /// The report file; for a network client only a regular file under the root, of at most
+    /// [`MAX_REPORT`] bytes: a committed link could name any file of the host.
+    fn read_report(&self, path: &Path) -> Option<Vec<u8>> {
+        let Some(root) = &self.root else {
+            return std::fs::read(path).ok();
+        };
+        let path = path.canonicalize().ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        if !path.starts_with(root.canonicalize().ok()?)
+            || !meta.is_file()
+            || meta.len() > MAX_REPORT
+        {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+
+    /// `text` without the root of a network server: its clients need no path of this host.
+    fn scrub(&self, text: String) -> String {
+        let Some(root) = &self.root else { return text };
+        let mut text = text;
+        for root in [root.canonicalize().ok(), Some(root.clone())]
+            .into_iter()
+            .flatten()
+        {
+            let root = go_lossy(root.as_os_str().as_encoded_bytes());
+            if root.len() > 1 {
+                text = hide_root(&text, &root);
+            }
+        }
+        text
     }
 
     fn surprises_text(&self) -> String {
@@ -882,33 +1070,44 @@ impl McpServer {
     }
 
     /// Where `gh` and `git` run for the PR tools: the project of the graph in scope, as the server
-    /// may start elsewhere; `None` with `repo`.
-    fn gh_cwd(&self, args: &Args) -> Option<PathBuf> {
+    /// may start elsewhere; `None` with `repo`. For a network client it is the directory of that
+    /// graph, under the root: the root marker could name any directory.
+    fn gh_cwd(&self, args: &Args) -> Result<Option<PathBuf>, String> {
         if !arg_string(args, "repo").is_empty() {
-            return None;
+            return Ok(None);
         }
-        let graph = std::path::absolute(&self.ctx.g.path).ok()?;
-        Some(super::main::graph_root_for(graph.to_str()?).into())
+        let graph = std::path::absolute(&self.ctx.g.path).ok();
+        let Some(root) = &self.root else {
+            return Ok(graph.and_then(|g| Some(super::main::graph_root_for(g.to_str()?).into())));
+        };
+        let out = crate::detect::graphify_out_env();
+        graph
+            .map(|g| http::served_root(&g, out.as_deref()))
+            .and_then(|d| d.canonicalize().ok())
+            .filter(|d| root.canonicalize().is_ok_and(|r| d.starts_with(r)))
+            .map(Some)
+            .ok_or_else(|| "Error: the project is outside the served root".to_string())
     }
 
     /// Upstream `_tool_list_prs`.
     fn tool_list_prs(&self, args: &Args) -> String {
-        super::prs::list_text(
-            opt_arg(args, "repo"),
-            opt_arg(args, "base"),
-            self.gh_cwd(args).as_deref(),
-        )
+        match self.gh_cwd(args) {
+            Ok(cwd) => {
+                super::prs::list_text(opt_arg(args, "repo"), opt_arg(args, "base"), cwd.as_deref())
+            }
+            Err(e) => e,
+        }
     }
 
     /// Upstream `_tool_get_pr_impact`.
     fn tool_get_pr_impact(&self, args: &Args) -> String {
         match safe_int_arg(args, "pr_number", 0) {
-            Ok(n) if n > 0 => super::prs::impact_text(
-                n,
-                opt_arg(args, "repo"),
-                self.gh_cwd(args).as_deref(),
-                &self.ctx.g,
-            ),
+            Ok(n) if n > 0 => match self.gh_cwd(args) {
+                Ok(cwd) => {
+                    super::prs::impact_text(n, opt_arg(args, "repo"), cwd.as_deref(), &self.ctx.g)
+                }
+                Err(e) => e,
+            },
             Ok(_) => "Error: pr_number is required.".to_string(),
             Err(e) => e,
         }
@@ -916,12 +1115,16 @@ impl McpServer {
 
     /// Upstream `_tool_triage_prs`.
     fn tool_triage_prs(&self, args: &Args) -> String {
-        super::prs::triage_text(
-            opt_arg(args, "repo"),
-            opt_arg(args, "base"),
-            self.gh_cwd(args).as_deref(),
-            &self.ctx.g,
-        )
+        match self.gh_cwd(args) {
+            Ok(cwd) => super::prs::triage_text(
+                opt_arg(args, "repo"),
+                opt_arg(args, "base"),
+                cwd.as_deref(),
+                &self.ctx.g,
+                self.root.is_none(),
+            ),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolShortestPath`.
