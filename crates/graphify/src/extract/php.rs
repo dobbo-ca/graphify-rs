@@ -10,7 +10,7 @@ use arborist::Node;
 use gostd::strings::{fields, to_lower, trim_space};
 
 use super::builder::{
-    Builder, Climber, climb, kids, line, named_kids, node_text, parse_root, recv_text, walk_kinds,
+    Builder, Climber, kids, line, named_kids, node_text, parse_root, recv_text, walk_kinds,
 };
 use super::extract::{Def, Result};
 use super::golang::field_text;
@@ -291,7 +291,9 @@ fn php_closures<'t>(
             }
             _ => {}
         }
-        let climber = climber.get_or_insert_with(|| Climber::new(top, climb(top)));
+        // Nothing above `top` is needed: a route and a scope end at the function or the method, and a
+        // statement of the file has only namespaces and `ERROR` nodes around it.
+        let climber = climber.get_or_insert_with(|| Climber::new(top, Vec::new()));
         let name = php_route_name(climber.above(c), src).unwrap_or_else(|| {
             cx.closures += 1;
             format!("{{closure#{}}}", cx.closures)

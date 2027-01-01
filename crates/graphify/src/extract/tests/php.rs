@@ -3048,3 +3048,22 @@ fn test_php_deep_closures_stay_fast() {
     crate::testutil::on_worker_stack(|| extract_php("a.php", src.as_bytes()).expect("parses"));
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }
+
+/// The closure of each nested function or method climbed to the file.
+#[test]
+fn test_php_closures_of_deep_functions_stay_fast() {
+    for (open, close) in [
+        ("function f(){ $x=function(){}; ", "}"),
+        (
+            "class A{ function f(){ $x=function(){ $this->f(); }; ",
+            "}}",
+        ),
+        (
+            "function f(){ if($a){ foreach($a as $b){ $x=fn()=>1; ",
+            "}}}",
+        ),
+    ] {
+        let src = format!("<?php {}{}\n", open.repeat(400), close.repeat(400));
+        crate::extract::tests::util::extract_fast("a.php", &src);
+    }
+}
