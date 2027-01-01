@@ -120,7 +120,7 @@ fn python_chain_of_names_with_two_imports() {
 /// Each type kept a copy of all the names that the types around it see.
 #[test]
 fn scala_types_nested_deep() {
-    let n = 1500;
+    let n = 3000;
     let mut src = "class A {\n".to_string();
     for i in 0..n {
         writeln!(src, "class N{i}[T{i}] extends B{i} {{").unwrap();
