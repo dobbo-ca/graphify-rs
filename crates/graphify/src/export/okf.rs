@@ -22,6 +22,10 @@ use crate::security::sanitize_label;
 /// The files of the last export, so that the next removes those it no longer writes (#911).
 const MANIFEST: &str = ".graphify_okf_manifest.json";
 
+/// The longest directory of a concept. No longer path can be made (`PATH_MAX`), and the plan lists
+/// each of its ancestors, which takes the square of its length.
+const MAX_DIR: usize = 4096;
+
 // --- OKF (Open Knowledge Format) bundle ---
 //
 // `okf_from_json` serializes the graph at a graph.json as an Open Knowledge Format bundle under
@@ -71,20 +75,26 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
     // Names are given in id order, so they do not move with the order of graph.json.
     let mut by_name: Vec<&JsonNode> = nodes.iter().collect();
     by_name.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut used: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut used: HashMap<String, HashMap<String, usize>> = HashMap::new();
     for n in by_name {
         let dir = concept_dir(&n.source_file);
+        if dir.len() > MAX_DIR {
+            return Err(Error::Other(format!(
+                "export okf: the source_file of node {} has more than {MAX_DIR} bytes",
+                quote(n.id.as_bytes())
+            )));
+        }
         let mut base = make_id(&[&n.id]);
         if base.is_empty() {
             base = "unnamed".to_string();
         }
         let taken = used
             .entry(dir.clone())
-            .or_insert_with(|| HashSet::from(["index".to_string()]));
+            .or_insert_with(|| HashMap::from([("index".to_string(), 2)]));
         let c = Concept {
             node: n,
             dir,
-            file: unique(taken, base),
+            file: unique(taken, base, 2),
         };
         concepts.push(c.clone());
         by_id.insert(&n.id, c);

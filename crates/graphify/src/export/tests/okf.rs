@@ -10,7 +10,7 @@ use gostd::filepath::{Walk, walk_dir};
 
 use crate::export::okf::{concept_dir, safe_join};
 use crate::export::okf_from_json;
-use crate::testutil::TempDir;
+use crate::testutil::{TempDir, on_worker_stack};
 
 // okfSampleJSON has two nodes in distinct source dirs, one edge between them, and
 // a community + label with a YAML-significant character to exercise quoting.
@@ -195,4 +195,18 @@ fn test_okf_containment() {
         safe_join(Path::new("/base"), "../escape", "x.md").is_err(),
         "safeJoin accepted an escaping path, want error"
     );
+}
+
+/// No filesystem takes this path, so the export must say so before it lists every ancestor: that
+/// list grows with the square of the path (400 KB of path took more than 12 GB).
+#[test]
+fn okf_refuses_a_source_file_too_deep_to_write() {
+    let dir = TempDir::new();
+    let deep = "a/".repeat(3000);
+    let json = format!(r#"{{"nodes":[{{"id":"x","source_file":"{deep}"}}],"links":[]}}"#);
+    let json = dir.write("graph.json", json.as_bytes());
+    // The stack of the CLI: making the directories recurses.
+    assert!(on_worker_stack(|| okf_from_json(&json, &dir.join("okf"))).is_err());
+    let plan = fs::metadata(dir.join("okf/.graphify_okf_manifest.json")).map_or(0, |m| m.len());
+    assert!(plan < 1 << 20, "a 6 KB path was planned as {plan} bytes");
 }
