@@ -103,14 +103,19 @@ fn cut_before<'s>(s: &'s str, sep: &str) -> &'s str {
     s.split_once(sep).map_or(s, |(a, _)| a)
 }
 
-/// The children of `n`.
+/// The children of `n`, read once: `child(i)` scans from the first one.
 fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
+    let mut all = Vec::new();
+    n.children(&mut all);
+    all.into_iter()
 }
 
-/// The named children of `n`.
+/// The named children of `n`, as `kids`.
 fn named<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
+    let mut all = Vec::new();
+    n.named_children(&mut all);
+    all.truncate(n.named_child_count() as usize);
+    all.into_iter()
 }
 
 /// The five type declaration kinds `csharp.go` handles alike.
@@ -3010,6 +3015,10 @@ fn cs_if_groups(src: &[u8]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// The depth down to which a `#if` in a `#if` is a group: one further down is part of the branch
+/// around it. `pp_settle` reads the text of a branch once per group around it.
+const PP_DEPTH: usize = 32;
+
 /// D-095: a copy of `src` with every preprocessor line blanked, and each later `#elif`/`#else`
 /// branch too when its braces or parentheses do not balance or it re-declares a member (name and
 /// arity) of a kept branch: tree-sitter reads both sides of `#if A {` / `#else {` as one stream
@@ -3033,6 +3042,8 @@ fn cs_blank_directives(src: &[u8]) -> Option<Vec<u8>> {
     // Group the lines by their directives.
     let mut root: Vec<PpItem> = Vec::new();
     let mut stack: Vec<Vec<PpBranch>> = Vec::new();
+    // The open groups inside a group at `PP_DEPTH`.
+    let mut deeper = 0usize;
     fn push(stack: &mut [Vec<PpBranch>], root: &mut Vec<PpItem>, item: PpItem) {
         match stack.last_mut().and_then(|g| g.last_mut()) {
             Some(b) => b.items.push(item),
@@ -3054,6 +3065,9 @@ fn cs_blank_directives(src: &[u8]) -> Option<Vec<u8>> {
             .copied()
             .collect();
         match word.as_slice() {
+            b"if" if stack.len() == PP_DEPTH => deeper += 1,
+            b"elif" | b"else" if deeper > 0 => {}
+            b"endif" if deeper > 0 => deeper -= 1,
             b"if" => stack.push(vec![PpBranch { items: Vec::new() }]),
             b"elif" | b"else" => {
                 if let Some(g) = stack.last_mut() {
@@ -3184,6 +3198,7 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
         b"this",
     ];
     let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'@';
+    let ends = cs_ends(text);
     let mut sigs = Vec::new();
     let (mut depth, mut p) = (0i32, 0);
     while p < text.len() {
@@ -3221,20 +3236,8 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
             q += 1;
         }
         if text.get(q) == Some(&b'<') {
-            let mut d = 0;
-            while let Some(c) = text.get(q) {
-                match c {
-                    b'<' => d += 1,
-                    b'>' => d -= 1,
-                    b'(' | b')' | b'{' | b'}' | b';' => break,
-                    _ => {}
-                }
-                q += 1;
-                if d == 0 {
-                    break;
-                }
-            }
-            if d != 0 {
+            q = ends[q];
+            if q == 0 {
                 continue;
             }
             while text.get(q).is_some_and(u8::is_ascii_whitespace) {
@@ -3245,27 +3248,47 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
             Some(b'{') => sigs.push((name.to_vec(), -1)),
             Some(b'=') if text.get(q + 1) == Some(&b'>') => sigs.push((name.to_vec(), -1)),
             Some(b'(') => {
-                let mut depth = 0i32;
-                let mut commas = 0;
-                let mut empty = true;
-                for c in &text[q + 1..] {
-                    match c {
-                        b'(' | b'[' | b'{' | b'<' => depth += 1,
-                        b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
-                        b')' => break,
-                        b',' if depth == 0 => commas += 1,
-                        _ => {}
-                    }
-                    if !c.is_ascii_whitespace() {
-                        empty = false;
-                    }
-                }
-                sigs.push((name.to_vec(), if empty { 0 } else { commas + 1 }));
+                let first = text[q + 1..].iter().find(|c| !c.is_ascii_whitespace());
+                let empty = first.is_none_or(|c| *c == b')');
+                sigs.push((name.to_vec(), if empty { 0 } else { ends[q] as i32 + 1 }));
             }
             _ => {}
         }
     }
     sigs
+}
+
+/// For each `<` of `text` the index after the `>` that closes it, 0 when a bracket or `;` comes
+/// first; for each `(` the number of commas at its level before the `)` that ends the list. In one
+/// pass from the end: a pass for each bracket is quadratic in a run of unclosed ones.
+fn cs_ends(text: &[u8]) -> Vec<usize> {
+    let mut ends = vec![0; text.len()];
+    // The `>` that no `<` has taken yet.
+    let mut angles = Vec::new();
+    // The commas from here to the end of the list around, then those of the lists around that.
+    let (mut commas, mut outer) = (0, Vec::new());
+    for (i, c) in text.iter().enumerate().rev() {
+        match c {
+            b'>' => angles.push(i + 1),
+            b'<' => ends[i] = angles.pop().unwrap_or(0),
+            b'(' | b')' | b'{' | b'}' | b';' => angles.clear(),
+            _ => {}
+        }
+        match c {
+            b'(' | b'[' | b'{' | b'<' => {
+                if *c == b'(' {
+                    ends[i] = commas;
+                }
+                commas = outer.pop().unwrap_or(0);
+            }
+            b')' => outer.push(std::mem::take(&mut commas)),
+            // One with no open bracket in the list does not end it.
+            b']' | b'}' | b'>' => outer.push(commas),
+            b',' => commas += 1,
+            _ => {}
+        }
+    }
+    ends
 }
 
 /// A copy of `src` with comments, strings and character literals blanked (newlines kept), and
@@ -3319,11 +3342,13 @@ fn cs_mask(src: &[u8]) -> (Vec<u8>, Vec<bool>) {
                 i += 1;
             }
             St::Raw(q) => {
-                if c == b'"' && quotes(i) >= q {
+                if c == b'"' {
                     let run = quotes(i);
                     (i..i + run).for_each(|k| blank(&mut m, k));
                     i += run;
-                    st = St::Code;
+                    if run >= q {
+                        st = St::Code;
+                    }
                 } else {
                     blank(&mut m, i);
                     i += 1;
