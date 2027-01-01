@@ -4,7 +4,8 @@
 FROM rust:1.99.1-bookworm AS toolchain
 RUN rustup component add rustfmt clippy && rustup target add aarch64-unknown-linux-gnu
 # ripgrep: the `callers` cross-check tests (cli_lookup, cli_lookup_review) run it.
-RUN apt-get update && apt-get install -y --no-install-recommends ripgrep && rm -rf /var/lib/apt/lists/*
+# sqlite3: cli_history checks the `history export-sqlite` file with it.
+RUN apt-get update && apt-get install -y --no-install-recommends ripgrep sqlite3 && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
 # cargo-deny has its own stage: only `ci` runs it, so the other stages do not compile it. No

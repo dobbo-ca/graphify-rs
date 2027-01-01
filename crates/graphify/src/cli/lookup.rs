@@ -430,10 +430,6 @@ impl<'a> View<'a> {
 
     /// The lines of `file` (cached); empty when unreadable.
     fn lines(&self, file: &str) -> Rc<Vec<String>> {
-        // The path comes from graph.json: keep it inside the root.
-        if file.is_empty() || is_abs(file) || file.split(['/', '\\']).any(|c| c == "..") {
-            return Rc::default();
-        }
         self.files
             .borrow_mut()
             .entry(file.to_string())
@@ -441,27 +437,8 @@ impl<'a> View<'a> {
             .clone()
     }
 
-    /// The lines of a source file: through git with `--ref`, else under the root. A path that
-    /// resolves outside the root (a symlink in the tree) and a binary file (a NUL in the first
-    /// 8000 bytes, as git decides) read as empty.
     fn read_lines(&self, file: &str) -> Vec<String> {
-        let bytes = match &self.rev {
-            Some(r) => super::gitref::show(r, file),
-            None => {
-                let path = join(&[&self.root, file]);
-                match (fs::canonicalize(&path), fs::canonicalize(&self.root)) {
-                    (Ok(p), Ok(r)) if p.starts_with(&r) => fs::read(&path).ok(),
-                    _ => None,
-                }
-            }
-        };
-        let Some(b) = bytes else {
-            return Vec::new();
-        };
-        if b[..b.len().min(8000)].contains(&0) {
-            return Vec::new();
-        }
-        go_lossy(&b).lines().map(str::to_string).collect()
+        source_lines(&self.root, self.rev.as_ref(), file).unwrap_or_default()
     }
 
     /// The trimmed text of `file` at the 1-based `line`; `""` when unreadable.
@@ -473,6 +450,30 @@ impl<'a> View<'a> {
             .get(line as usize - 1)
             .map_or_else(String::new, |l| l.trim().to_string())
     }
+}
+
+/// The lines of a source file: through git with a revision, else under `root`. `file` comes
+/// from graph.json or history.json, so an absolute path, a `..`, a path that resolves outside
+/// the root (a symlink in the tree) and a binary file (a NUL in the first 8000 bytes, as git
+/// decides) read as `None`.
+pub(super) fn source_lines(root: &str, rev: Option<&Rev>, file: &str) -> Option<Vec<String>> {
+    if file.is_empty() || is_abs(file) || file.split(['/', '\\']).any(|c| c == "..") {
+        return None;
+    }
+    let b = match rev {
+        Some(r) => super::gitref::show(r, file),
+        None => {
+            let path = join(&[root, file]);
+            match (fs::canonicalize(&path), fs::canonicalize(root)) {
+                (Ok(p), Ok(r)) if p.starts_with(&r) => fs::read(&path).ok(),
+                _ => None,
+            }
+        }
+    }?;
+    if b[..b.len().min(8000)].contains(&0) {
+        return None;
+    }
+    Some(go_lossy(&b).lines().map(str::to_string).collect())
 }
 
 /// `"L15"` to 15.

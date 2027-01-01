@@ -15,6 +15,7 @@ mod fasthash;
 pub mod fsutil;
 pub mod goerr;
 pub mod graph;
+mod history;
 pub mod idutil;
 pub mod langfamily;
 pub mod model;
