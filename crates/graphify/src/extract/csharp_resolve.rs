@@ -29,6 +29,9 @@ struct CsTwin {
     bases: Vec<String>,
 }
 
+/// D-1370: the bases of a type, however far up, that one call reads: past them it binds nothing.
+const CS_BASES: usize = 256;
+
 /// A twin: an index into `CsIndex::twin_store` (Go `*csTwin`).
 type Twin = Option<usize>;
 
@@ -313,7 +316,8 @@ pub(crate) fn new_cs_index<'a>(
                 x.shared.insert(id.to_string());
             }
             let mut n = ns;
-            while !n.is_empty() {
+            // The ones around a known one are known.
+            while !n.is_empty() && !x.namespaces.contains(n) {
                 x.namespaces.insert(n.to_string());
                 n = n.rfind('.').map_or("", |i| &n[..i]);
             }
@@ -1139,6 +1143,10 @@ impl CsIndex<'_> {
             if !seen.insert(id) {
                 continue;
             }
+            // The rest can have one.
+            if seen.len() > CS_BASES {
+                return true;
+            }
             if self.nested.contains(&format!("{id}\0{name}"))
                 || value && !list(&self.fields, &format!("{id}\0{name}")).is_empty()
             {
@@ -1375,7 +1383,7 @@ impl CsIndex<'_> {
                 continue;
             }
             let at = format!("{id}\0{key}");
-            if !list(&self.mkey, &at).is_empty() {
+            if !list(&self.mkey, &at).is_empty() || seen.len() > CS_BASES {
                 return String::new();
             }
             let Some(bs) = self.bases(&id, None) else {
@@ -1418,6 +1426,9 @@ impl CsIndex<'_> {
         let mut seen: HashSet<(String, Twin)> = HashSet::default();
         let mut q: Vec<(String, Twin)> = vec![(t.to_string(), d)];
         while let Some((id, mut d)) = q.pop() {
+            if seen.len() > CS_BASES {
+                return String::new();
+            }
             if d.is_none() {
                 d = self.twin_of(&id, "");
             }

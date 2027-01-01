@@ -11,7 +11,8 @@ use arborist::Node;
 
 use super::bound_calls::Bound;
 use super::builder::{
-    Builder, Climber, climb, full_recv_text, line, node_text, parse_root, short_text, walk_kinds,
+    Builder, Climber, climb, full_recv_text, kids, line, named_kids, node_text, parse_root,
+    short_text, walk_kinds,
 };
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::golang::field_text;
@@ -125,8 +126,7 @@ impl Builder {
     /// Sink`) is found too. D-202: the methods of such a type, and a companion `fun`, carry
     /// upstream's own `.name()` label, so the node is a label match and no `labels differ`.
     fn kt_top(&mut self, parent: Node<'_>, err: bool, src: &[u8]) {
-        for i in 0..parent.child_count() {
-            let Some(n) = parent.child(i) else { continue };
+        for n in kids(parent) {
             match n.kind() {
                 "function_declaration" => self.kt_func(n, src),
                 "class_declaration" | "object_declaration" => self.kt_type(n, err, None, src),
@@ -173,7 +173,9 @@ impl Builder {
             return;
         }
         if let Some(o) = outer.filter(|o| o.depth >= KT_DEEP) {
-            return self.kt_deep_init(o.id, n, src);
+            let mut of = HashSet::default();
+            kt_init_types(n, &mut of);
+            return self.kt_deep_init(o.id, n, &of, src);
         }
         let first = self.res.defs.len();
         let type_id = match outer {
@@ -261,13 +263,11 @@ impl Builder {
         src: &[u8],
     ) {
         let (type_id, skip) = (scope.id, &*scope.skip);
-        for i in 0..n.child_count() {
-            let Some(body) = n.child(i) else { continue };
+        for body in kids(n) {
             if body.kind() != "class_body" && body.kind() != "enum_class_body" {
                 continue;
             }
-            for j in 0..body.child_count() {
-                let Some(m) = body.child(j) else { continue };
+            for m in kids(body) {
                 match m.kind() {
                     "function_declaration" => {
                         self.kt_member(type_id, if err { "" } else { name }, m, scope, src);
@@ -345,11 +345,11 @@ impl Builder {
 
     /// D-110: a type nested in `owner_id` deeper than [`KT_DEEP`] gets a node only when its
     /// `init {}` blocks or property initializers (or those of a type nested in it) hold a call: it
-    /// is the caller of them.
-    fn kt_deep_init(&mut self, owner_id: &str, n: Node<'_>, src: &[u8]) {
+    /// is the caller of them. `of` has the start bytes of those types.
+    fn kt_deep_init(&mut self, owner_id: &str, n: Node<'_>, of: &HashSet<u32>, src: &[u8]) {
         let name = field_text(n, "name", src);
-        let Some(body) = kt_class_body(n).filter(|_| kt_has_init_calls(n) && !name.is_empty())
-        else {
+        let has = of.contains(&n.start_byte()) && !name.is_empty();
+        let Some(body) = kt_class_body(n).filter(|_| has) else {
             return;
         };
         let id = self.child_id(owner_id, &name);
@@ -369,7 +369,7 @@ impl Builder {
                 "property_declaration" | "anonymous_initializer" => {
                     self.kt_calls_in(m, Some(m), &id, bare, None, src);
                 }
-                "class_declaration" | "object_declaration" => self.kt_deep_init(&id, m, src),
+                "class_declaration" | "object_declaration" => self.kt_deep_init(&id, m, of, src),
                 _ => {}
             }
         }
@@ -1074,11 +1074,9 @@ impl Builder {
                     continue;
                 }
             }
-            for i in (0..n.named_child_count()).rev() {
-                if let Some(c) = n.named_child(i) {
-                    stack.push(c);
-                }
-            }
+            let at = stack.len();
+            stack.extend(named_kids(n));
+            stack[at..].reverse();
         }
     }
 
@@ -1320,26 +1318,31 @@ pub(super) fn kt_nav_name(n: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// graphify-rs-0gc.43: whether a type's `init {}` blocks or property initializers, or those of a
-/// type nested in it, hold a call.
-fn kt_has_init_calls(n: Node<'_>) -> bool {
+/// type nested in it, hold a call. The start bytes of all such types go to `of`.
+fn kt_init_types(n: Node<'_>, of: &mut HashSet<u32>) -> bool {
     let mask = *KT_CALL_KINDS
         .get()
         .expect("kinds::register_kinds not called before extract_kotlin");
     let Some(body) = kt_class_body(n) else {
         return false;
     };
-    kt_members(body).into_iter().any(|m| match m.kind() {
-        "property_declaration" | "anonymous_initializer" => {
-            let mut hit = false;
-            walk_kinds(Some(m), mask, |_| {
-                hit = true;
-                false
-            });
-            hit
+    let mut hit = false;
+    for m in kt_members(body) {
+        match m.kind() {
+            "property_declaration" | "anonymous_initializer" => {
+                walk_kinds(Some(m), mask, |_| {
+                    hit = true;
+                    false
+                });
+            }
+            "class_declaration" | "object_declaration" => hit |= kt_init_types(m, of),
+            _ => {}
         }
-        "class_declaration" | "object_declaration" => kt_has_init_calls(m),
-        _ => false,
-    })
+    }
+    if hit {
+        of.insert(n.start_byte());
+    }
+    hit
 }
 
 /// The `class_body` or `enum_class_body` of a type.
@@ -1350,10 +1353,10 @@ fn kt_class_body(n: Node<'_>) -> Option<Node<'_>> {
 /// The members of a type body, a `companion object` being transparent as upstream treats it.
 fn kt_members(body: Node<'_>) -> Vec<Node<'_>> {
     let mut out = Vec::new();
-    for m in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
+    for m in named_kids(body) {
         if m.kind() == "companion_object" {
             if let Some(cb) = kt_first(m, "class_body") {
-                out.extend((0..cb.named_child_count()).filter_map(|i| cb.named_child(i)));
+                out.extend(named_kids(cb));
             }
         } else {
             out.push(m);
@@ -1365,10 +1368,7 @@ fn kt_members(body: Node<'_>) -> Vec<Node<'_>> {
 /// Go `ktNestedTypes` adds the names of the types nested in `n` to `out`. No ref to one
 /// is made (D-394), so none may bind to a namesake elsewhere.
 fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
-    for i in 0..n.named_child_count() {
-        let Some(body) = n.named_child(i) else {
-            continue;
-        };
+    for body in named_kids(n) {
         if !matches!(
             body.kind(),
             "class_body" | "enum_class_body" | "companion_object"
@@ -1376,10 +1376,8 @@ fn kt_nested_types(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
             continue;
         }
         kt_nested_types(body, src, out);
-        for j in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(j)
-                && (c.kind() == "class_declaration" || c.kind() == "object_declaration")
-            {
+        for c in named_kids(body) {
+            if c.kind() == "class_declaration" || c.kind() == "object_declaration" {
                 out.insert(field_text(c, "name", src));
                 kt_nested_types(c, src, out);
             }
@@ -1433,9 +1431,7 @@ pub(super) fn kt_children<'t>(n: Node<'t>) -> Vec<Node<'t>> {
 
 /// Go `ktFirst`: the first named child of `n` of the given kind.
 pub(super) fn kt_first<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    (0..n.named_child_count())
-        .filter_map(|i| n.named_child(i))
-        .find(|c| c.kind() == kind)
+    named_kids(n).find(|c| c.kind() == kind)
 }
 
 /// Go `listTypeParams` (`csharp.go:1031`; private copy until graphify-rs-ihc.28 ports it):

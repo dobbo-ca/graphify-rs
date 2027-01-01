@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{Builder, kids, line, node_text, parse_root, recv_text, walk, walk_kinds};
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::first_named;
@@ -29,8 +29,7 @@ pub(crate) fn extract_c(rel: &str, src: &[u8]) -> Option<Result> {
 /// Go `cItems`: handles each item directly under n, and the items behind a preprocessor
 /// conditional or inside an `extern "C"` block.
 fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
-    for i in 0..root.child_count() {
-        let Some(n) = root.child(i) else { continue };
+    for n in kids(root) {
         match n.kind() {
             "preproc_if"
             | "preproc_ifdef"
@@ -167,8 +166,7 @@ fn c_type(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let type_id = b.id(&[&name]);
     b.def(&type_id, &name, &name, line(n));
 
-    for i in 0..body.child_count() {
-        let Some(f) = body.child(i) else { continue };
+    for f in kids(body) {
         if f.kind() != "field_declaration" {
             continue;
         }

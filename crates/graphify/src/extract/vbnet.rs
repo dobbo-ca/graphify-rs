@@ -28,6 +28,10 @@ const MAX_NEST: usize = 32;
 /// target again.
 const LONG_TARGET: usize = 1024;
 
+/// D-1370: a namespace is read by the first of its names that fit in this many bytes, and a longer
+/// type of a variable not at all: each type in the namespace and each call holds a copy.
+const LONG_NAME: usize = 1024;
+
 /// A type with more bases than this, direct and inherited, resolves nothing through them.
 const MAX_BASES: usize = 256;
 
@@ -384,6 +388,13 @@ impl<'t> Walk<'t, '_> {
                     let id = make_id(&[&self.b.stem, "namespace", &fold(&full)]);
                     self.b.add_node(&id, &local, line(node));
                     self.edge(&parent, &id, Relation::CONTAINS, line(node));
+                    let full = match full.as_bytes().get(..=LONG_NAME) {
+                        Some(head) => {
+                            let end = head.iter().rposition(|c| *c == b'.').unwrap_or(0);
+                            full[..end].to_string()
+                        }
+                        None => full,
+                    };
                     for child in named(node).into_iter().rev() {
                         if !child.equals(name_node) {
                             stack.push((child, id.clone(), full.clone(), depth));
@@ -601,11 +612,13 @@ impl<'t> Walk<'t, '_> {
     /// none when it has none or is declared twice.
     fn locals(&self, body: Node<'t>) -> HashMap<String, Option<String>> {
         let mut table: HashMap<String, Option<String>> = HashMap::new();
-        let mut declare = |id: Node<'t>, clause: Option<Node<'t>>, init: Option<Node<'t>>| {
-            let key = fold(&text(id, self.src));
+        let typed = |clause: Option<Node<'t>>, init: Option<Node<'t>>| {
             let clause = clause.map(|c| node_text(c, self.src));
             let init = init.map(|c| node_text(c, self.src));
-            let declared = declared_type(clause.as_deref(), init.as_deref());
+            declared_type(clause.as_deref(), init.as_deref()).filter(|t| t.len() <= LONG_NAME)
+        };
+        let mut declare = |id: Node<'t>, declared: Option<String>| {
+            let key = fold(&text(id, self.src));
             table
                 .entry(key)
                 .and_modify(|t| *t = None)
@@ -616,7 +629,7 @@ impl<'t> Walk<'t, '_> {
             if p.kind() == "parameter"
                 && let Some(id) = first(p, "identifier")
             {
-                declare(id, first(p, "as_clause"), None);
+                declare(id, typed(first(p, "as_clause"), None));
             }
         }
         let mut pending = vec![body];
@@ -631,22 +644,21 @@ impl<'t> Walk<'t, '_> {
             }
             match node.kind() {
                 "dim_statement" => {
-                    let init = first(node, "expression");
-                    let clause = first(node, "as_clause");
+                    let declared = typed(first(node, "as_clause"), first(node, "expression"));
                     for id in named(node) {
                         if id.kind() == "identifier" {
-                            declare(id, clause, init);
+                            declare(id, declared.clone());
                         }
                     }
                 }
                 "for_each_statement" | "for_statement" | "using_statement" => {
                     if let Some(id) = first(node, "identifier") {
-                        declare(id, first(node, "as_clause"), None);
+                        declare(id, typed(first(node, "as_clause"), None));
                     }
                 }
                 "catch_block" => {
                     if let Some(id) = first(node, "identifier") {
-                        declare(id, None, None);
+                        declare(id, None);
                     }
                 }
                 _ => {}

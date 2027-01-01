@@ -12,8 +12,8 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::builder::{
-    Builder, Climber, full_recv_text, line, node_text, parse_root, recv_text, short_text, walk,
-    walk_kinds,
+    Builder, Climber, full_recv_text, kids, line, named_kids, node_text, parse_root, recv_text,
+    short_text, walk, walk_kinds,
 };
 use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{
@@ -364,8 +364,7 @@ impl Cpp {
         if kind != "template_declaration" && !kind.starts_with("preproc_") {
             self.alias_scope = matches!(kind, "translation_unit" | "declaration_list");
         }
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for (i, c) in (0..).zip(kids(n)) {
             // D-254: `J\ttag` for `struct tag {` whose body the parse left in pieces.
             if n.kind() == "ERROR"
                 && matches!(c.kind(), "struct" | "union" | "enum")
@@ -382,7 +381,10 @@ impl Cpp {
                     self.cpp_type(c, src)
                 }
                 "declaration" => {
-                    self.cpp_globals(c, src);
+                    // A declaration that the parser recovered inside an ERROR names junk.
+                    if !n.is_error() {
+                        self.cpp_globals(c, src);
+                    }
                     self.cpp_global_names(c, src);
                     self.cpp_static_decls(c, src);
                     self.cpp_elaborated(c, src);
@@ -404,11 +406,14 @@ impl Cpp {
                                     .map(str::to_string),
                             );
                         }
+                        cpp_ns_fit(&mut self.nsp);
                         // `S\tpath`: a namespace declared in this file; `I\tpath` if inline.
                         let path = self.nsp.join("::");
-                        self.b.res.cpp_types.push(format!("S\t{path}"));
-                        if node_text(c, src).starts_with("inline ") {
-                            self.b.res.cpp_types.push(format!("I\t{path}"));
+                        if !path.is_empty() {
+                            self.b.res.cpp_types.push(format!("S\t{path}"));
+                            if node_text(c, src).starts_with("inline ") {
+                                self.b.res.cpp_types.push(format!("I\t{path}"));
+                            }
                         }
                         if !name.is_empty() {
                             self.ns.extend(
@@ -416,6 +421,7 @@ impl Cpp {
                                     .split("::")
                                     .map(str::to_string),
                             );
+                            cpp_ns_fit(&mut self.ns);
                         }
                         self.cpp_items(body, src);
                         self.ns.truncate(depth);
@@ -629,8 +635,8 @@ impl Cpp {
     /// registers no definition; a declaration with a syntax error gives none. The node is
     /// emitted once the whole file is read (`cpp_flush_globals`).
     fn cpp_globals(&mut self, n: Node<'_>, src: &[u8]) {
-        // A damaged declaration (or one the parser recovered inside an ERROR) names junk.
-        if n.has_error() || n.parent().is_some_and(|p| p.is_error()) {
+        // A damaged declaration names junk.
+        if n.has_error() {
             return;
         }
         for i in 0..n.child_count() {
@@ -1254,8 +1260,7 @@ impl Cpp {
     /// Go `cppMembers`: records the inline methods directly under body, and those behind a
     /// preprocessor conditional in it.
     fn cpp_members(&mut self, body: Node<'_>, type_id: &str, name: &str, src: &[u8]) {
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
+        for m in kids(body) {
             if m.kind().starts_with("preproc_") {
                 self.cpp_members(m, type_id, name, src);
                 continue;
@@ -1475,19 +1480,14 @@ impl Cpp {
                 "parameter_declaration" => {
                     // Only the parameter list of a lambda or `catch` declares names in the body:
                     // a function type, a function pointer or a local class's method does not.
-                    let list = n.parent();
-                    let up = list.and_then(|l| l.parent());
-                    let kinds = (
-                        up.map(|o| o.kind()),
-                        up.and_then(|o| o.parent()).map(|o| o.kind()),
-                    );
                     if !matches!(
-                        kinds,
-                        (Some("catch_clause" | "lambda_expression"), _)
-                            | (
-                                Some("abstract_function_declarator" | "lambda_declarator"),
-                                Some("lambda_expression")
-                            )
+                        local.ups,
+                        [_, "catch_clause" | "lambda_expression", _]
+                            | [
+                                _,
+                                "abstract_function_declarator" | "lambda_declarator",
+                                "lambda_expression"
+                            ]
                     ) {
                         continue;
                     }
@@ -1575,10 +1575,7 @@ impl Cpp {
     /// A node per enumerator of an `enum` / `enum class`, with a `case_of` edge from the enum.
     /// Upstream 0.9.127 `engine.py:8200-8249`.
     fn cpp_enumerators(&mut self, body: Node<'_>, enum_id: &str, src: &[u8]) {
-        for i in 0..body.named_child_count() {
-            let Some(e) = body.named_child(i) else {
-                continue;
-            };
+        for e in named_kids(body) {
             if e.kind() != "enumerator" {
                 continue;
             }
@@ -1783,8 +1780,7 @@ impl Cpp {
         let mut decls = Vec::new();
         let mut stack = vec![body];
         while let Some(b) = stack.pop() {
-            for i in 0..b.named_child_count() {
-                let Some(f) = b.named_child(i) else { continue };
+            for f in named_kids(b) {
                 if f.kind() == "field_declaration" {
                     decls.push(f);
                 } else if f.kind().starts_with("preproc_") {
@@ -1861,8 +1857,18 @@ impl Cpp {
 
     /// Reads the nested types once the file is read (one may hold another).
     fn cpp_flush_nested(&mut self, root: Node<'_>, src: &[u8]) {
+        if self.late_nested.is_empty() {
+            return;
+        }
+        // One walk for all: to go down from the root for each reads its siblings again.
+        let mut specs: HashMap<(u32, u32), Node<'_>> = HashMap::default();
+        let mask = *CPP_TYPE_KINDS.get().expect("register_kinds");
+        walk_kinds(Some(root), mask, |n| {
+            specs.entry((n.start_byte(), n.end_byte())).or_insert(n);
+            true
+        });
         while let Some(ln) = self.late_nested.pop_front() {
-            let Some(spec) = cpp_node_at(root, ln.start, ln.end) else {
+            let Some(&spec) = specs.get(&(ln.start, ln.end)) else {
                 continue;
             };
             let t = std::mem::replace(&mut self.t_params, ln.t_params);
@@ -1974,8 +1980,7 @@ impl Cpp {
         ) {
             return;
         }
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() == "identifier" || c.kind() == "qualified_identifier" {
                 let name = node_text(c, src);
                 self.b.imp(&name, line(n));
@@ -2017,6 +2022,7 @@ impl Cpp {
                         _ => {}
                     }
                 }
+                cpp_ns_fit(&mut path);
                 Some(path.join("::"))
             });
             true
@@ -2112,11 +2118,10 @@ impl Cpp {
                     }
                 }
                 "parameter_declaration"
-                    if n.parent()
-                        .and_then(|l| l.parent())
-                        .filter(|o| o.kind() == "abstract_function_declarator")
-                        .and_then(|o| o.parent())
-                        .is_some_and(|o| o.kind() == "lambda_expression") =>
+                    if matches!(
+                        local.ups,
+                        [_, "abstract_function_declarator", "lambda_expression"]
+                    ) =>
                 {
                     let (from, to) = local.scope().map_or(whole, bytes);
                     if let Some(d) = n.child_by_field_name("declarator") {
@@ -2313,6 +2318,8 @@ type CppPart<'t> = (Node<'t>, Vec<CppLocal<'t>>);
 /// A node that declares names in a function body.
 struct CppLocal<'t> {
     node: Node<'t>,
+    /// The kinds of the three nodes around a `parameter_declaration`, the nearest first.
+    ups: [&'static str; 3],
     /// The nearest `cpp_scope_kinds` node around it that the walk of the part passed.
     around: Option<Node<'t>>,
 }
@@ -2346,6 +2353,7 @@ fn cpp_locals(part: Node<'_>) -> Vec<CppLocal<'_>> {
     // The scope nodes around the node the walk is at.
     let mut open: Vec<Node<'_>> = Vec::new();
     let mask = *CPP_DECL_KINDS.get().expect("register_kinds");
+    let mut climber = Climber::new(part, Vec::new());
     walk_kinds(Some(part), mask, |n| {
         while open.last().is_some_and(|s| n.start_byte() >= s.end_byte()) {
             open.pop();
@@ -2360,8 +2368,14 @@ fn cpp_locals(part: Node<'_>) -> Vec<CppLocal<'_>> {
         ) {
             let kinds = cpp_scope_kinds(kind);
             let around = open.iter().rev().find(|s| kinds.contains(&s.kind()));
+            let mut ups = [""; 3];
+            if kind == "parameter_declaration" && around.is_some() {
+                let above = climber.climb(n);
+                ups.iter_mut().zip(above).for_each(|(at, p)| *at = p.kind());
+            }
             out.push(CppLocal {
                 node: n,
+                ups,
                 around: around.copied(),
             });
         }
@@ -2373,21 +2387,16 @@ fn cpp_locals(part: Node<'_>) -> Vec<CppLocal<'_>> {
     out
 }
 
-/// The class, struct, union or enum specifier that spans bytes `start..end` under `n`.
-fn cpp_node_at<'t>(n: Node<'t>, start: u32, end: u32) -> Option<Node<'t>> {
-    if n.start_byte() == start
-        && n.end_byte() == end
-        && matches!(
-            n.kind(),
-            "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier"
-        )
-    {
-        return Some(n);
-    }
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.start_byte() <= start && end <= c.end_byte())
-        .and_then(|c| cpp_node_at(c, start, end))
+/// D-1370: cuts a namespace path to the names that fit in `CPP_QUALIFIER_MAX` bytes: each function
+/// and type in it holds a copy.
+fn cpp_ns_fit(path: &mut Vec<String>) {
+    let mut len = 0;
+    let fit = path.iter().take_while(|name| {
+        len += name.len() + 2;
+        len <= CPP_QUALIFIER_MAX
+    });
+    let fit = fit.count();
+    path.truncate(fit);
 }
 
 /// The nodes that open a block scope in a function body.
@@ -2864,6 +2873,7 @@ static CPP_LOCAL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_DECL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_ALIAS_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_IF_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_TYPE_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `trimDelims`: strips a single leading open and trailing close delimiter if both are
 /// present (e.g. `"foo.h"` -> foo.h, `<vector>` -> vector).
@@ -2911,6 +2921,12 @@ pub(super) fn register_kinds() {
         "preproc_else",
         "preproc_elif",
         "preproc_elifdef",
+    ]));
+    let _ = CPP_TYPE_KINDS.set(arborist_grammars::cpp::language().kind_mask(&[
+        "class_specifier",
+        "struct_specifier",
+        "union_specifier",
+        "enum_specifier",
     ]));
 }
 

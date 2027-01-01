@@ -51,6 +51,8 @@ pub(crate) struct Builder {
     pub(crate) go_generic: HashSet<String>,
     /// The names of the nested Java types in scope.
     pub(crate) java_nested: HashSet<String>,
+    /// The anonymous Java classes around the current one.
+    pub(super) java_anon: usize,
     /// #938: the nested types and type references of a Scala file.
     pub(super) scala: super::scala::ScalaRefs,
     /// D-263: the type parameters of each Go method that has its own, by its start byte.
@@ -150,6 +152,7 @@ impl Builder {
             go_imps: HashMap::default(),
             go_generic: HashSet::default(),
             java_nested: HashSet::default(),
+            java_anon: 0,
             scala: super::scala::ScalaRefs::default(),
             go_method_tparams: HashMap::default(),
             go_late: false,

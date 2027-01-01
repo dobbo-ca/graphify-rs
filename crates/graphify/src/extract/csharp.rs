@@ -13,7 +13,9 @@ use arborist::Node;
 use gostd::strings::trim_space;
 use gostd::unicode::is_upper;
 
-use super::builder::{Builder, line, nested_path, node_text, parse_root, walk_kinds};
+use super::builder::{
+    Builder, kids, line, named_kids as named, nested_path, node_text, parse_root, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use crate::idutil::make_id;
@@ -23,6 +25,11 @@ use crate::model::{Confidence, Edge, Loc, Relation, rel};
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `csInterfaceKinds`, named by [`register_kinds`].
 static INTERFACE_KINDS: OnceLock<u32> = OnceLock::new();
+
+/// D-1370: the `using`s of a scope that are read at most, and their bytes: each type of it holds a
+/// copy.
+const CS_USINGS: usize = 256;
+const CS_USING_BYTES: usize = 16 << 10;
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`):
 /// `csCallKinds` (`csharp.go:433`), then `csInterfaceKinds` (`csharp.go:956`).
@@ -101,21 +108,6 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
 /// Go `strings.Cut(s, sep)`'s first result: `s` before the first `sep`, all of `s` without one.
 fn cut_before<'s>(s: &'s str, sep: &str) -> &'s str {
     s.split_once(sep).map_or(s, |(a, _)| a)
-}
-
-/// The children of `n`, read once: `child(i)` scans from the first one.
-fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    let mut all = Vec::new();
-    n.children(&mut all);
-    all.into_iter()
-}
-
-/// The named children of `n`, as `kids`.
-fn named<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    let mut all = Vec::new();
-    n.named_children(&mut all);
-    all.truncate(n.named_child_count() as usize);
-    all.into_iter()
 }
 
 /// The five type declaration kinds `csharp.go` handles alike.
@@ -334,7 +326,8 @@ impl Ex<'_> {
         let mut seen: HashSet<(&str, &str)> = HashSet::default();
         let mut queue: Vec<(&str, &str)> = vec![(ns, name)];
         let mut i = 0;
-        while i < queue.len() {
+        // D-1370: the 64 nearest.
+        while i < queue.len() && seen.len() < 64 {
             let (ns, q) = queue[i];
             i += 1;
             if !seen.insert((ns, q)) {
@@ -470,7 +463,9 @@ impl Ex<'_> {
                         let odd = |c| matches!(c, '/' | '\\') || gostd::unicode::is_space(c);
                         self.unsure |= in_if || a.contains(odd);
                     }
-                    if !u.is_empty() {
+                    let bytes: usize = uses.iter().map(String::len).sum();
+                    let room = uses.len() < CS_USINGS && bytes + u.len() <= CS_USING_BYTES;
+                    if !u.is_empty() && room {
                         // #674: the namespace that the `using`s after it are in.
                         // Its length only: every type of the namespace holds a copy.
                         let at = super::resolve::cs_plain(&ns).len();
@@ -905,9 +900,6 @@ impl Ex<'_> {
         };
         let (low, arity, variadic) = cs_shape(fn_node.child_by_field_name("parameters"), src);
         let own_nested = &self.own_nested;
-        // Made only for a generic call: a type with many members can nest many types.
-        let skip: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
-        let skip = || skip.get_or_init(|| tps.union(own_nested).cloned().collect());
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_csharp");
@@ -955,7 +947,7 @@ impl Ex<'_> {
                         b.call_recv(caller_id, &callee, &argc, line(c));
                     }
                 }
-                "generic_name" => cs_targs(b, caller_id, f, skip(), src),
+                "generic_name" => cs_targs(b, caller_id, f, tps, own_nested, src),
                 "member_access_expression" => {
                     name = f.child_by_field_name("name");
                     recv = f.child_by_field_name("expression");
@@ -973,7 +965,7 @@ impl Ex<'_> {
             };
             let mut callee = node_text(name, src).into_owned();
             if name.kind() == "generic_name" {
-                cs_targs(b, caller_id, name, skip(), src);
+                cs_targs(b, caller_id, name, tps, own_nested, src);
                 if let Some(id) = named(name).find(|id| id.kind() == "identifier") {
                     callee = node_text(id, src).into_owned();
                 }
@@ -1467,13 +1459,24 @@ fn node_text_opt(n: Option<Node<'_>>, src: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Go `targs` in `csCalls`: the type arguments of the generic_name `g`, as `Arg` refs.
-fn cs_targs(b: &mut Builder, caller_id: &str, g: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
+/// Go `targs` in `csCalls`: the type arguments of the generic_name `g`, as `Arg` refs, but for the
+/// names in `skip` and `nested`. A type with many members can nest many types: no copy of them here.
+fn cs_targs(
+    b: &mut Builder,
+    caller_id: &str,
+    g: Node<'_>,
+    skip: &HashSet<String>,
+    nested: &HashSet<String>,
+    src: &[u8],
+) {
     let n = b.res.type_refs.len();
     cs_type_args(b, caller_id, g, skip, src);
-    for t in &mut b.res.type_refs[n..] {
+    let mut args = b.res.type_refs.split_off(n);
+    args.retain(|t| !nested.contains(&*t.name));
+    for t in &mut args {
         t.arg = true;
     }
+    b.res.type_refs.extend(args);
 }
 
 /// Go `csField`: adds a field or property declaration `m` to the table: name -> type,
@@ -1550,7 +1553,8 @@ fn cs_arity_key(name: &str, arity: usize) -> String {
     format!("{name}`{arity}")
 }
 
-/// Go `csNamespace`: the namespace `n` declares inside `ns`.
+/// Go `csNamespace`: the namespace `n` declares inside `ns`. D-1370: of a name over `CS_PATH` bytes,
+/// which the resolver does not read, no more than shows that: each type of it holds a copy.
 fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
     let mut name = field_text(n, "name", src);
     if name.contains('/') {
@@ -1560,10 +1564,12 @@ fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
     }
     // Spaces split CsTypes codes.
     let name = name.replace(' ', "\t");
-    if ns.is_empty() {
-        return name;
-    }
-    format!("{ns}.{name}")
+    let mut full = match ns {
+        "" => name,
+        _ => format!("{ns}.{name}"),
+    };
+    full.truncate(full.ceil_char_boundary(super::resolve::CS_PATH + 1));
+    full
 }
 
 /// Go `csUseCode`: the CsTypes code of a using directive: `+A.B` for a namespace, `&X=A.B` for

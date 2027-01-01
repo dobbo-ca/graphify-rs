@@ -14,7 +14,7 @@ use arborist::Node;
 use arborist_grammars::lua;
 use gostd::unicode::is_space;
 
-use super::builder::{Builder, line, node_text, parse_root, short_text, walk, walk_kinds};
+use super::builder::{Builder, kids, line, node_text, parse_root, short_text, walk, walk_kinds};
 use super::extract::Result;
 use super::markdown::MAX_PATH;
 use crate::idutil::normalize_id;
@@ -310,9 +310,7 @@ fn lua_require_spec(c: Node<'_>, src: &[u8]) -> String {
 
 /// Go `childByKind` (`lua.go:223`): the first direct child of `n` with the given kind.
 pub(crate) fn child_by_kind<'t>(n: arborist::Node<'t>, kind: &str) -> Option<arborist::Node<'t>> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.kind() == kind)
+    kids(n).find(|c| c.kind() == kind)
 }
 
 /// Go `firstNamed` (`lua.go:233`): the first named child of `n`.

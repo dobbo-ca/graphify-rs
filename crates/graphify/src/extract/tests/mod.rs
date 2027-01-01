@@ -64,6 +64,7 @@ mod liquid_digest;
 mod liquid_edges;
 mod local_imports;
 mod lombok_getter;
+mod name_limits;
 mod namesake_calls;
 mod namesakes;
 mod native_gaps;
