@@ -51,10 +51,12 @@ struct Scan {
     protocols: HashSet<String>,
     classes: HashSet<String>,
     types: HashMap<String, String>,
+    generics: Generics,
 }
 
 fn pre_scan(root: Node<'_>, src: &[u8]) -> Scan {
     let mut s = Scan::default();
+    let generics = Generics::new(root, src);
     root.preorder(|n| {
         match n.kind() {
             "protocol_declaration" => {
@@ -82,7 +84,7 @@ fn pre_scan(root: Node<'_>, src: &[u8]) -> Scan {
             "parameter" => {
                 let ty = n.child_by_field_name("type");
                 let t = ty.and_then(|t| recv_type(t, src)).or_else(|| {
-                    type_refs(ty, src)
+                    type_refs(ty, &generics, src)
                         .into_iter()
                         .find(|(_, generic)| !generic)
                         .map(|(t, _)| t)
@@ -95,7 +97,7 @@ fn pre_scan(root: Node<'_>, src: &[u8]) -> Scan {
             // typed by its annotation, a constructor call `Type()` or a `Type.shared` access.
             // ponytail: one table for the file, as upstream's; a name bound twice keeps the last.
             "property_declaration" => {
-                if let (Some(name), Some(t)) = (prop_name(n, src), prop_type(n, src)) {
+                if let (Some(name), Some(t)) = (prop_name(n, src), prop_type(n, &generics, src)) {
                     s.types.insert(name, t);
                 }
             }
@@ -103,6 +105,7 @@ fn pre_scan(root: Node<'_>, src: &[u8]) -> Scan {
         }
         true
     });
+    s.generics = generics;
     s
 }
 
@@ -225,7 +228,7 @@ impl Builder {
             if t.kind() == "user_type" {
                 for args in kids(t).filter(|c| c.kind() == "type_arguments") {
                     for a in kids(args).filter(|a| a.is_named()) {
-                        for (r, _) in type_refs(Some(a), src) {
+                        for (r, _) in type_refs(Some(a), &s.generics, src) {
                             self.ref_(&id, &r, "references", false, loc);
                         }
                     }
@@ -251,7 +254,7 @@ impl Builder {
                 k if FUNC_KINDS.contains(&k) => self.sw_member(&id, &name, m, s, src),
                 "property_declaration" => self.sw_property(&id, &name, m, s, src),
                 "class_declaration" | "protocol_declaration" => self.sw_type(m, Some(&id), s, src),
-                "enum_entry" => self.sw_case(&id, &name, m, src),
+                "enum_entry" => self.sw_case(&id, &name, m, s, src),
                 _ => {}
             }
         }
@@ -311,9 +314,13 @@ impl Builder {
             .collect();
         let mut refs = Vec::new();
         for p in kids(f).filter(|p| p.kind() == "parameter") {
-            refs.extend(type_refs(p.child_by_field_name("type"), src));
+            refs.extend(type_refs(p.child_by_field_name("type"), &s.generics, src));
         }
-        refs.extend(type_refs(f.child_by_field_name("return_type"), src));
+        refs.extend(type_refs(
+            f.child_by_field_name("return_type"),
+            &s.generics,
+            src,
+        ));
         for (r, _) in refs {
             if r != owner && !called.contains(&r) {
                 self.ref_(fid, &r, "references", false, line(f));
@@ -326,7 +333,7 @@ impl Builder {
     /// and a computed or observed property's node `.name` with the calls of its body.
     fn sw_property(&mut self, owner_id: &str, owner: &str, p: Node<'_>, s: &Scan, src: &[u8]) {
         let loc = line(p);
-        for (r, _) in type_refs(first_kind(p, &["type_annotation"]), src) {
+        for (r, _) in type_refs(first_kind(p, &["type_annotation"]), &s.generics, src) {
             // The enclosing type itself draws no edge.
             if r != owner {
                 self.ref_(owner_id, &r, "references", false, loc);
@@ -361,7 +368,7 @@ impl Builder {
 
     /// `_swift_extra_walk` (`engine.py:7837`): a node per case of an `enum_entry`, a `case_of`
     /// edge from the enum, and a reference from the enum to each associated-value type.
-    fn sw_case(&mut self, enum_id: &str, enum_name: &str, e: Node<'_>, src: &[u8]) {
+    fn sw_case(&mut self, enum_id: &str, enum_name: &str, e: Node<'_>, s: &Scan, src: &[u8]) {
         let loc = line(e);
         for c in kids(e).filter(|c| c.kind() == "simple_identifier") {
             let name = node_text(c, src).into_owned();
@@ -369,7 +376,7 @@ impl Builder {
         }
         for c in kids(e).filter(|c| c.kind() == "enum_type_parameters") {
             for g in kids(c).filter(|g| g.is_named()) {
-                for (r, _) in type_refs(Some(g), src) {
+                for (r, _) in type_refs(Some(g), &s.generics, src) {
                     if r != enum_name {
                         self.ref_(enum_id, &r, "references", false, loc);
                     }
@@ -494,10 +501,10 @@ fn prop_name(p: Node<'_>, src: &[u8]) -> Option<String> {
 }
 
 /// The type a property's annotation or initializer names (`engine.py:11303-11345`).
-fn prop_type(p: Node<'_>, src: &[u8]) -> Option<String> {
+fn prop_type(p: Node<'_>, g: &Generics, src: &[u8]) -> Option<String> {
     if let Some(a) = first_kind(p, &["type_annotation"]) {
         return recv_type(a, src).or_else(|| {
-            type_refs(Some(a), src)
+            type_refs(Some(a), g, src)
                 .into_iter()
                 .find(|(_, generic)| !generic)
                 .map(|(t, _)| t)
@@ -608,42 +615,63 @@ fn operand_tail(mut n: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
-/// `_swift_type_parameters_in_scope`: the generic parameters of `n` and every declaration
-/// around it, which name no corpus type.
-fn type_params_in_scope(n: Node<'_>, src: &[u8]) -> HashSet<String> {
-    let mut out = HashSet::default();
-    let mut scope = Some(n);
-    while let Some(s) = scope {
-        for tp in kids(s).filter(|c| c.kind() == "type_parameters") {
-            for p in kids(tp).filter(|c| c.kind() == "type_parameter") {
-                if let Some(t) = first_kind(p, &["type_identifier"]) {
-                    let t = node_text(t, src);
-                    if !t.is_empty() {
-                        out.insert(t.into_owned());
+/// `_swift_type_parameters_in_scope`: the generic parameters of the file, which name no corpus
+/// type in the declaration that has them. Each name with the start of its declarations, in order,
+/// and the last end of these so far: declarations nest, so the last one that starts before a node
+/// tells whether one is around it. Upstream reads the declarations around each reference again.
+#[derive(Default)]
+struct Generics(HashMap<String, Vec<(u32, u32)>>);
+
+impl Generics {
+    fn new(root: Node<'_>, src: &[u8]) -> Generics {
+        let mut out: HashMap<String, Vec<(u32, u32)>> = HashMap::default();
+        root.preorder(|n| {
+            if n.kind() == "type_parameters"
+                && let Some(scope) = n.parent()
+            {
+                for p in kids(n).filter(|c| c.kind() == "type_parameter") {
+                    if let Some(t) = first_kind(p, &["type_identifier"]) {
+                        let spans = out.entry(node_text(t, src).into_owned()).or_default();
+                        spans.push((scope.start_byte(), scope.end_byte()));
                     }
                 }
             }
+            true
+        });
+        for spans in out.values_mut() {
+            spans.sort_by_key(|s| s.0);
+            let mut last = 0;
+            for s in spans {
+                last = last.max(s.1);
+                s.1 = last;
+            }
         }
-        scope = s.parent();
+        Generics(out)
     }
-    out
+
+    /// Whether `name` is a generic parameter at `n`.
+    fn has(&self, name: &str, n: Node<'_>) -> bool {
+        self.0.get(name).is_some_and(|spans| {
+            let i = spans.partition_point(|s| s.0 <= n.start_byte());
+            i > 0 && spans[i - 1].1 >= n.end_byte()
+        })
+    }
 }
 
 /// `_swift_collect_type_refs`: the type names of a type expression in source order, each with
 /// whether it is a generic argument. `Self` and generic parameters in scope are none. A
 /// qualified `A.B` gives its head, as upstream's. An explicit stack keeps deep nesting off the
 /// call stack.
-fn type_refs(n: Option<Node<'_>>, src: &[u8]) -> Vec<(String, bool)> {
+fn type_refs(n: Option<Node<'_>>, g: &Generics, src: &[u8]) -> Vec<(String, bool)> {
     let mut out = Vec::new();
-    let Some(n) = n else { return out };
-    let skip = type_params_in_scope(n, src);
+    let Some(top) = n else { return out };
     let push = |t: Node<'_>, generic: bool, out: &mut Vec<(String, bool)>| {
         let text = node_text(t, src);
-        if !text.is_empty() && text != "Self" && !skip.contains(&*text) {
+        if !text.is_empty() && text != "Self" && !g.has(&text, top) {
             out.push((text.into_owned(), generic));
         }
     };
-    let mut stack = vec![(n, false)];
+    let mut stack = vec![(top, false)];
     while let Some((n, generic)) = stack.pop() {
         let mut next: Vec<(Node<'_>, bool)> = Vec::new();
         match n.kind() {

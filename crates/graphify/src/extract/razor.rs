@@ -183,7 +183,8 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
         }
     }
 
-    let nl = |end: usize| text[..end].matches('\n').count() as i64 + 1;
+    let breaks: Vec<usize> = text.match_indices('\n').map(|(i, _)| i).collect();
+    let nl = |end: usize| breaks.partition_point(|&i| i < end) as i64 + 1;
     for m in COMPONENT.find_all_submatch_index(text.as_bytes(), -1) {
         let (Some((start, _)), Some((s, e))) = (m[0], m[1]) else {
             continue;
@@ -194,25 +195,31 @@ pub(crate) fn extract_razor(rel: &str, src: &[u8]) -> Result {
         }
     }
 
-    for m in CODE_BLOCK.find_all_string_index(text, -1) {
-        let start = m.1;
-        let mut depth = 1;
-        let mut pos = start;
-        for &c in &text.as_bytes()[start..] {
-            if depth == 0 {
-                break;
-            }
-            match c {
-                b'{' => depth += 1,
-                b'}' => depth -= 1,
-                _ => {}
-            }
-            pos += 1;
+    let blocks = CODE_BLOCK.find_all_string_index(text, -1);
+    // The end of each block.
+    let mut ends = vec![None; blocks.len()];
+    // The open braces, each with the block it opens, and the next block.
+    let (mut open, mut next) = (Vec::new(), 0);
+    let from = blocks.first().map_or(text.len(), |b| b.0);
+    for (i, &c) in text.as_bytes().iter().enumerate().skip(from) {
+        if c == b'{' {
+            let opens = blocks.get(next).is_some_and(|b| b.1 == i + 1);
+            open.push(opens.then_some(next));
+            next += usize::from(opens);
+        } else if c == b'}'
+            && let Some(Some(block)) = open.pop()
+        {
+            ends[block] = Some(i);
         }
-        if depth != 0 {
+    }
+    let mut read = 0;
+    for (&(_, start), end) in blocks.iter().zip(ends) {
+        // A block in one that was read has no method more.
+        let Some(end) = end.filter(|&end| end > read) else {
             continue;
-        }
-        let block = &text[start..pos - 1];
+        };
+        read = end;
+        let block = &text[start..end];
         for mm in METHOD.find_all_submatch_index(block.as_bytes(), -1) {
             let (Some((ms, _)), Some((s, e))) = (mm[0], mm[1]) else {
                 continue;

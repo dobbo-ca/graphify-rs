@@ -116,3 +116,37 @@ fn sql_name_of_many_links() {
         &format!("CREATE PROCEDURE p AS BEGIN UPDATE \"{name}\" SET a=1 %%% END"),
     );
 }
+
+#[test]
+fn razor_nested_code_blocks() {
+    let src = "@code{\n".repeat(8000) + &"}".repeat(8000);
+    read("a.razor", &src);
+    // None closes.
+    read("a.razor", &"@code{\n".repeat(20_000));
+
+    let src = "@code{\n@code{\nvoid No() {}\npublic void A() {}\n@code{\npublic void B() {}\n}\n\
+               }\n@functions {\npublic void C() {}\n}\n";
+    let r = read("a.razor", src);
+    let methods: Vec<String> = (r.nodes.iter().skip(1))
+        .map(|n| format!("{}@{}", n.label, n.source_location))
+        .collect();
+    assert_eq!(methods, ["A@L4", "B@L6", "C@L10"]);
+}
+
+#[test]
+fn swift_many_members_of_one_class() {
+    let props = each(6000, |i| format!("  var a{i}: T{i}\n"));
+    read("a.swift", &format!("class A {{\n{props}}}\n"));
+    let params = each(3000, |i| format!("a{i}: T{i}, "));
+    read("a.swift", &format!("func f({params} b: B) {{}}\n"));
+}
+
+/// A generic parameter names no type in its declaration, and a type outside it.
+#[test]
+fn swift_generic_parameters_end_with_their_declaration() {
+    let src = "class T {}\nclass U {}\nclass A<T> {\n  func f<U>(a: U, b: T) {}\n  var c: U\n}\n\
+               class B {\n  var a: T\n  func g<V>(a: V, u: U) {}\n}\n";
+    let r = read("a.swift", src);
+    let refs = r.type_refs.iter().map(|t| format!("{}@{}", t.name, t.loc));
+    assert_eq!(refs.collect::<Vec<_>>(), ["U@L5", "T@L8", "U@L9"]);
+}
