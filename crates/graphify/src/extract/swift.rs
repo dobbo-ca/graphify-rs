@@ -8,7 +8,7 @@ use crate::fasthash::{HashMap, HashSet};
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text};
+use super::builder::{Builder, kids, line, node_text, parse_root, recv_text};
 use super::extract::{Def, Result};
 use super::resolve::MD_BUILTIN_GLOBALS;
 use crate::idutil::make_id;
@@ -443,11 +443,6 @@ impl Builder {
             _ => {}
         }
     }
-}
-
-/// The children of `n`.
-fn kids(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
 }
 
 /// The first child of `n` of one of `kinds`.

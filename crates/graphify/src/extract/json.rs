@@ -8,7 +8,7 @@ use crate::fasthash::HashSet;
 use arborist::Node;
 use arborist_grammars::json::language;
 
-use super::builder::{line, node_text, parse_root};
+use super::builder::{kids, line, node_text, parse_root};
 use super::extract::Result;
 use crate::idutil::{make_id, normalize_id};
 use crate::model::{Confidence, Edge, Loc, file_of, rel as model_rel};
@@ -154,8 +154,7 @@ impl Out {
         }
         let stem = self.rel.clone();
         let file_id = make_id(&[&stem]);
-        for i in 0..obj.child_count() {
-            let Some(child) = obj.child(i) else { continue };
+        for child in kids(obj) {
             if child.kind() != "pair" {
                 continue;
             }
@@ -283,8 +282,7 @@ pub(crate) fn extract_json(rel: &str, src: &[u8]) -> Option<Result> {
 /// form of [`Result::json_refs`].
 fn tsconfig_facts(doc: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     fn value_of<'t>(obj: Node<'t>, key: &str, src: &[u8]) -> Option<Node<'t>> {
-        (0..obj.child_count())
-            .filter_map(|i| obj.child(i))
+        kids(obj)
             .filter(|c| c.kind() == "pair" && json_key_text(*c, src) == key)
             .find_map(|c| c.child_by_field_name("value"))
     }
@@ -306,7 +304,7 @@ fn tsconfig_facts(doc: Node<'_>, src: &[u8], out: &mut Vec<String>) {
     let Some(paths) = value_of(opts, "paths", src) else {
         return;
     };
-    for pair in (0..paths.child_count()).filter_map(|i| paths.child(i)) {
+    for pair in kids(paths) {
         let targets = pair
             .child_by_field_name("value")
             .filter(|v| pair.kind() == "pair" && v.kind() == "array");
@@ -339,10 +337,8 @@ fn is_config_json(rel: &str, obj: Node<'_>, src: &[u8]) -> bool {
         return true;
     }
     let mut root_keys = HashSet::default();
-    for i in 0..obj.child_count() {
-        if let Some(child) = obj.child(i).filter(|c| c.kind() == "pair") {
-            root_keys.insert(json_key_text(child, src));
-        }
+    for child in kids(obj).filter(|c| c.kind() == "pair") {
+        root_keys.insert(json_key_text(child, src));
     }
     let has = |k: &str| root_keys.contains(k);
     if has("$schema") && (has("$defs") || has("definitions") || has("$id")) {
@@ -362,8 +358,7 @@ fn json_key_text(pair: Node<'_>, src: &[u8]) -> String {
 
 /// The non-empty strings of an array.
 fn json_strings(array: Node<'_>, src: &[u8]) -> Vec<String> {
-    (0..array.child_count())
-        .filter_map(|i| array.child(i))
+    kids(array)
         .filter(|c| c.kind() == "string")
         .map(|c| json_string_content(c, src))
         .filter(|s| !s.is_empty())

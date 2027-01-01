@@ -1242,3 +1242,37 @@ fn test_context_in_a_call_933() {
         assert_eq!(got, want, "{value}");
     }
 }
+
+/// Each `=` with no operand is a `variable_expr` of no bytes, and each one climbed from the root;
+/// each level of a list read the text of the lists in it; each child was found by a scan from the
+/// first one.
+#[test]
+fn deep_expressions_stay_fast() {
+    let equals = format!("module \"app\" {{\n  source {}\n}}\n", "=".repeat(1_000));
+    let lists = format!(
+        "locals {{\n  a = {}1{}\n}}\n",
+        "[var.x, ".repeat(1_500),
+        "]".repeat(1_500)
+    );
+    let comments = format!("locals {{\n{}  a = var.x\n}}\n", "  # c\n".repeat(40_000));
+    for (src, edges) in [(equals, 1), (lists, 1_501), (comments, 2)] {
+        let r = crate::extract::tests::util::extract_fast("main.tf", &src);
+        assert_eq!(r.edges.len(), edges);
+    }
+}
+
+/// D-1400: a list keeps the lists in it down to 32 of them.
+#[test]
+fn deep_lists_are_dropped_from_an_attribute() {
+    let list = |n: usize| {
+        let src = format!(
+            "variable \"v\" {{\n  default = {}\"x\"{}\n}}\n",
+            "[".repeat(n),
+            "]".repeat(n)
+        );
+        let r = crate::extract::file_from_bytes("main.tf", src.as_bytes());
+        r.nodes[1].attributes.get("default").map(|v| v.to_string())
+    };
+    assert_eq!(list(32).as_deref(), Some("x"));
+    assert_eq!(list(33), None);
+}

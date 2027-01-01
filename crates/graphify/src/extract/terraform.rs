@@ -10,7 +10,7 @@ use arborist_grammars::hcl;
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
-use super::builder::{line, node_text, parse_root, walk, walk_kinds};
+use super::builder::{kids, line, named_kids, node_text, parse_root, walk, walk_kinds};
 use super::extract::{LabelInputs, ModInvoke, ModRef, NullLabelRef, Result, SegVal};
 use super::nulllabel::{
     SegState, classify_list, classify_scalar, compose_id, expr_var_name, null_label_inputs,
@@ -22,13 +22,10 @@ use crate::security::sanitize_label;
 
 /// Go `tfAttrKinds` (`terraform.go:18`): the mask of `attribute`.
 static TF_ATTR_KINDS: OnceLock<u32> = OnceLock::new();
-/// Go `tfVarKinds` (`terraform.go:19`): the mask of `variable_expr`.
-static TF_VAR_KINDS: OnceLock<u32> = OnceLock::new();
 
-/// Names this language's kinds in Go's init order and stores its masks (see `kinds`).
+/// Names this language's kinds in Go's init order and stores its mask (see `kinds`).
 pub(super) fn register_kinds() {
     TF_ATTR_KINDS.get_or_init(|| hcl::language().kind_mask(&["attribute"]));
-    TF_VAR_KINDS.get_or_init(|| hcl::language().kind_mask(&["variable_expr"]));
 }
 
 fn mask(m: &OnceLock<u32>) -> u32 {
@@ -95,31 +92,31 @@ impl Tf<'_> {
             let context = btype == "module" && key == "context";
             let all_context =
                 context && (null_label || trim_space(&node_text(c, src)).ends_with(".context"));
-            let relation = |v: Node<'_>| match &*key {
+            let relation = |after: &[Node<'_>]| match &*key {
                 "depends_on" => Relation::DEPENDS_ON,
-                _ if all_context || context && takes_context(v, src) => {
+                _ if all_context || context && takes_context(after, src) => {
                     model::rel("inherits_context")
                 }
                 _ => Relation::REFERENCES,
             };
-            self.expr_refs(src_id, Some(c), relation, is_provider, line(c));
+            self.expr_refs(src_id, c, relation, is_provider, line(c));
             true
         });
     }
 
-    /// An edge from `src_id` to every address within the expression `node`; in the value of a
+    /// An edge from `src_id` to every address within the attribute `attr`; in the value of a
     /// `provider` attribute, to the provider it names.
     fn expr_refs(
         &mut self,
         src_id: &str,
-        node: Option<Node<'_>>,
-        relation: impl Fn(Node<'_>) -> Relation,
+        attr: Node<'_>,
+        relation: impl Fn(&[Node<'_>]) -> Relation,
         is_provider: bool,
         loc: Loc,
     ) {
         let src = self.src;
-        walk_kinds(node, mask(&TF_VAR_KINDS), |v| {
-            let mut addr = tf_ref_address(v, src);
+        var_exprs(attr, |v, after| {
+            let mut addr = tf_ref_address(v, after.iter().copied(), src);
             if is_provider {
                 if addr.is_empty() {
                     addr = first_ident(v, src).into_owned();
@@ -134,7 +131,7 @@ impl Tf<'_> {
                     self.res.edges.push(Edge {
                         source: src_id.into(),
                         target: tgt.into(),
-                        relation: relation(v),
+                        relation: relation(after),
                         confidence: Confidence::EXTRACTED,
                         source_file: self.rel_f,
                         source_location: loc,
@@ -142,7 +139,6 @@ impl Tf<'_> {
                     });
                 }
             }
-            true
         });
     }
 }
@@ -180,10 +176,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
         let Some(body) = tf_child_node(root, "body") else {
             return t.res;
         };
-        for i in 0..body.child_count() {
-            let Some(b) = body.child(i) else {
-                continue;
-            };
+        for b in kids(body) {
             if b.kind() != "block" {
                 continue;
             }
@@ -218,7 +211,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     // D-244: only a plain quoted literal is a source, and the edge is at
                     // the `source` attribute's line.
                     let source_attr = bbody.and_then(|bb| {
-                        (0..bb.child_count()).filter_map(|i| bb.child(i)).find(|a| {
+                        kids(bb).find(|a| {
                             a.kind() == "attribute" && tf_child(*a, "identifier", src) == "source"
                         })
                     });
@@ -274,10 +267,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                     let Some(bb) = bbody else {
                         continue;
                     };
-                    for j in 0..bb.child_count() {
-                        let Some(a) = bb.child(j) else {
-                            continue;
-                        };
+                    for a in kids(bb) {
                         if a.kind() != "attribute" {
                             continue;
                         }
@@ -288,7 +278,7 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
                         let k = format!("local.{key}");
                         let id = t.def(&k, &k, line(a));
                         // The name of a local (`depends_on`, `context`) is no meta-argument.
-                        t.expr_refs(&id, Some(a), |_| Relation::REFERENCES, false, line(a));
+                        t.expr_refs(&id, a, |_| Relation::REFERENCES, false, line(a));
                     }
                 }
                 _ => {}
@@ -309,6 +299,9 @@ pub(crate) fn extract_terraform(rel: &str, src: &[u8]) -> Option<Result> {
 /// items one list keeps. Value length is capped by `sanitize_label`.
 const MAX_ATTRIBUTES: usize = 100;
 const MAX_LIST_ITEMS: usize = 50;
+/// D-1400: a list below this many lists is dropped, as an object is: each level reads the text of
+/// the lists in it again.
+const MAX_LIST_DEPTH: usize = 32;
 
 /// Go `sensitiveKeyRe` (`terraform.go:197`): attribute keys whose VALUE must never reach
 /// graph.json. #330: also `pw` as a word (`DB_PW`, `--pw`).
@@ -366,16 +359,14 @@ fn block_attributes(
     };
     let mut block_sensitive = labels.iter().any(|l| SENSITIVE_KEY_RE.match_string(l));
     if !block_sensitive {
-        block_sensitive = (0..body.child_count())
-            .filter_map(|i| body.child(i))
-            .any(|a| {
-                a.kind() == "attribute"
-                    && a.named_child_count() >= 2
-                    && tf_child(a, "identifier", src) == "sensitive"
-                    && attr_value(attr_value_node(a), src) == "true"
-            });
+        block_sensitive = kids(body).any(|a| {
+            a.kind() == "attribute"
+                && a.named_child_count() >= 2
+                && tf_child(a, "identifier", src) == "sensitive"
+                && attr_value(attr_value_node(a), src, 0) == "true"
+        });
     }
-    for a in (0..body.child_count()).filter_map(|i| body.child(i)) {
+    for a in kids(body) {
         if a.kind() != "attribute" {
             continue;
         }
@@ -389,7 +380,7 @@ fn block_attributes(
         if (block_sensitive && key != "sensitive") || SENSITIVE_KEY_RE.match_string(&key) {
             attrs.insert(key.into_owned(), REDACTED_VALUE.to_string());
         } else {
-            let v = attr_value(attr_value_node(a), src);
+            let v = attr_value(attr_value_node(a), src, 0);
             if v.is_empty() {
                 continue;
             }
@@ -405,9 +396,7 @@ fn block_attributes(
 /// Go `attrValueNode`: an attribute's value expression, its first named child after the
 /// identifier that is not a comment.
 fn attr_value_node(a: Node<'_>) -> Option<Node<'_>> {
-    (1..a.named_child_count())
-        .filter_map(|i| a.named_child(i))
-        .find(|c| c.kind() != "comment")
+    named_kids(a).skip(1).find(|c| c.kind() != "comment")
 }
 
 /// Whether an attribute's value is a quoted literal and nothing more (no operator, conditional,
@@ -426,7 +415,7 @@ fn is_plain_string(a: Node<'_>) -> bool {
 /// Go `attrValue`: a literal string as its text, a literal tuple as its elements joined by
 /// ", ", an object as "" (dropped by the caller), anything else as its raw source text.
 /// Recursive on tuple nesting, as Go.
-fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
+fn attr_value(e: Option<Node<'_>>, src: &[u8], depth: usize) -> String {
     let mut cur = e;
     while let Some(c) = cur {
         if c.named_child_count() != 1 {
@@ -449,19 +438,17 @@ fn attr_value(e: Option<Node<'_>>, src: &[u8]) -> String {
             sanitize_label(&t)
         }
         "object" => String::new(),
+        "tuple" if depth >= MAX_LIST_DEPTH => String::new(),
         "tuple" => {
             let mut items: Vec<String> = Vec::new();
             // #330: the item after a flag that names a secret (`--pw`).
             let mut after_flag = false;
-            let mut i = 0;
-            while i < cur.named_child_count() && items.len() < MAX_LIST_ITEMS {
-                let el = cur.named_child(i);
-                i += 1;
-                // skips tuple_start/tuple_end
-                let Some(el) = el.filter(|el| el.kind() == "expression") else {
-                    continue;
-                };
-                let mut v = attr_value(Some(el), src);
+            // skips tuple_start/tuple_end
+            for el in named_kids(cur).filter(|el| el.kind() == "expression") {
+                if items.len() >= MAX_LIST_ITEMS {
+                    break;
+                }
+                let mut v = attr_value(Some(el), src, depth + 1);
                 if !v.is_empty() {
                     let flag = is_flag(&v) && SENSITIVE_KEY_RE.match_string(&v);
                     if after_flag || secret_like(&v) {
@@ -504,10 +491,7 @@ fn module_args(
     let Some(body) = body else {
         return (args, var_refs);
     };
-    for i in 0..body.named_child_count() {
-        let Some(a) = body.named_child(i) else {
-            continue;
-        };
+    for a in named_kids(body) {
         if a.kind() != "attribute" {
             continue;
         }
@@ -568,7 +552,7 @@ fn tf_block<'t>(n: Node<'t>, src: &[u8]) -> (String, Vec<String>, Option<Node<'t
     let mut btype = String::new();
     let mut labels = Vec::new();
     let mut body = None;
-    for c in (0..n.child_count()).filter_map(|i| n.child(i)) {
+    for c in kids(n) {
         match c.kind() {
             "identifier" if btype.is_empty() => btype = node_text(c, src).into_owned(),
             "string_lit" => labels.push(node_text(c, src).trim_matches('"').to_string()),
@@ -585,7 +569,7 @@ fn tf_attr_string(body: Option<Node<'_>>, key: &str, src: &[u8]) -> String {
     let Some(body) = body else {
         return String::new();
     };
-    for a in (0..body.child_count()).filter_map(|i| body.child(i)) {
+    for a in kids(body) {
         if a.kind() != "attribute" || tf_child(a, "identifier", src) != key {
             continue;
         }
@@ -605,27 +589,39 @@ fn tf_attr_string(body: Option<Node<'_>>, key: &str, src: &[u8]) -> String {
     String::new()
 }
 
-/// Go `tfRefAddress`: a variable_expr (plus its trailing get_attr chain) as a canonical block
-/// address, or "" for meta references (var/each/count/etc.).
-pub(super) fn tf_ref_address(var_expr: Node<'_>, src: &[u8]) -> String {
-    let mut parts = vec![first_ident(var_expr, src)];
-    if let Some(parent) = var_expr.parent() {
-        let mut after = false;
-        for c in (0..parent.child_count()).filter_map(|i| parent.child(i)) {
-            if c.equals(var_expr) {
-                after = true;
-                continue;
-            }
-            if !after {
-                continue;
-            }
-            if c.kind() == "get_attr" {
-                parts.push(first_ident(c, src));
-            } else {
-                break;
-            }
+/// Calls `f` for each variable_expr below `top`, in order, with the siblings after it. Not
+/// `Node::parent` in a walk: it starts at the root, which is quadratic for a long `a + b + ..`.
+fn var_exprs<'t>(top: Node<'t>, mut f: impl FnMut(Node<'t>, &[Node<'t>])) {
+    let mut kids = Vec::new();
+    top.children(&mut kids);
+    // Of each open node: where its children start in `kids`, and the next one.
+    let mut open = vec![(0, 0)];
+    while let Some((start, next)) = open.last_mut() {
+        let Some(&n) = kids.get(*next) else {
+            kids.truncate(*start);
+            open.pop();
+            continue;
+        };
+        *next += 1;
+        if n.kind() == "variable_expr" {
+            f(n, &kids[*next..]);
         }
+        let start = kids.len();
+        n.children(&mut kids);
+        open.push((start, start));
     }
+}
+
+/// Go `tfRefAddress`: a variable_expr (plus its trailing get_attr chain, the first of `after`) as
+/// a canonical block address, or "" for meta references (var/each/count/etc.).
+pub(super) fn tf_ref_address<'t>(
+    var_expr: Node<'t>,
+    after: impl IntoIterator<Item = Node<'t>>,
+    src: &[u8],
+) -> String {
+    let mut parts = vec![first_ident(var_expr, src)];
+    let chain = after.into_iter().take_while(|c| c.kind() == "get_attr");
+    parts.extend(chain.take(2).map(|c| first_ident(c, src)));
     if parts[0].is_empty() {
         return String::new();
     }
@@ -641,18 +637,11 @@ pub(super) fn tf_ref_address(var_expr: Node<'_>, src: &[u8]) -> String {
     }
 }
 
-/// Whether the reference `var_expr` ends in `.context`: `module.x.context`, `module.x[*].context`.
-fn takes_context(var_expr: Node<'_>, src: &[u8]) -> bool {
-    let Some(parent) = var_expr.parent() else {
-        return false;
-    };
-    (0..parent.child_count())
-        .filter_map(|i| parent.child(i))
-        .skip_while(|c| !c.equals(var_expr))
-        .skip(1)
-        .take_while(|c| matches!(c.kind(), "get_attr" | "index" | "splat"))
-        .last()
-        .is_some_and(|c| node_text(c, src).ends_with(".context"))
+/// Whether a reference with the siblings `after` it ends in `.context`: `module.x.context`, `module.x[*].context`.
+fn takes_context(after: &[Node<'_>], src: &[u8]) -> bool {
+    let ends = |c: &&Node<'_>| matches!(c.kind(), "get_attr" | "index" | "splat");
+    let last = after.iter().take_while(ends).last();
+    last.is_some_and(|c| node_text(*c, src).ends_with(".context"))
 }
 
 /// Go `firstIdent`.
@@ -667,9 +656,7 @@ pub(super) fn tf_child<'s>(n: Node<'_>, kind: &str, src: &'s [u8]) -> Cow<'s, st
 
 /// Go `tfChildNode`.
 fn tf_child_node<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.kind() == kind)
+    kids(n).find(|c| c.kind() == kind)
 }
 
 /// Go `dirScope`: the file's full directory path (Go `filepath.ToSlash(filepath.Dir(rel))`;

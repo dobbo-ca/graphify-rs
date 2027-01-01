@@ -640,3 +640,14 @@ fn test_zig_imported_nested_type_path_has_no_edge_1004() {
         assert!(got.is_empty(), "{user}: {got:?}");
     }
 }
+
+/// Each child was found by a scan from the first one.
+#[test]
+fn many_comments_stay_fast() {
+    let src = format!(
+        "const A = struct {{\n{}a: u8,\n}};\n",
+        "// c\n".repeat(40_000)
+    );
+    let r = crate::extract::tests::util::extract_fast("a.zig", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "A"));
+}

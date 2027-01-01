@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use arborist::Node;
 use gostd::strings::{to_lower, to_upper};
 
-use super::builder::node_text;
+use super::builder::{kids, named_kids, node_text};
 use super::extract::{LabelInputs, SegVal};
 use super::terraform::{tf_child, tf_ref_address};
 
@@ -61,7 +61,7 @@ fn seg(state: SegState) -> SegVal {
 pub(super) fn null_label_inputs(body: Option<Node<'_>>, src: &[u8]) -> LabelInputs {
     let mut exprs = BTreeMap::new();
     if let Some(body) = body {
-        for a in (0..body.named_child_count()).filter_map(|i| body.named_child(i)) {
+        for a in named_kids(body) {
             if a.kind() != "attribute" {
                 continue;
             }
@@ -294,7 +294,7 @@ pub(super) fn classify_list(expr: Node<'_>, src: &[u8]) -> (Vec<String>, SegStat
         return (Vec::new(), SegState::Unknown);
     };
     let mut out = Vec::new();
-    for el in (0..tup.named_child_count()).filter_map(|i| tup.named_child(i)) {
+    for el in named_kids(tup) {
         if el.kind() != "expression" {
             continue;
         }
@@ -313,7 +313,7 @@ pub(super) fn classify_list(expr: Node<'_>, src: &[u8]) -> (Vec<String>, SegStat
 /// concatenated); "" for an empty string "".
 pub(super) fn string_lit_text(sl: Node<'_>, src: &[u8]) -> String {
     let mut b = String::new();
-    for c in (0..sl.named_child_count()).filter_map(|i| sl.named_child(i)) {
+    for c in named_kids(sl) {
         if c.kind() == "template_literal" {
             b.push_str(&node_text(c, src));
         }
@@ -325,7 +325,10 @@ pub(super) fn string_lit_text(sl: Node<'_>, src: &[u8]) -> String {
 /// single reference (`var.context` -> "var.context", `module.x.context` -> "module.x"), or "".
 fn expr_ref_address(expr: Node<'_>, src: &[u8]) -> String {
     match tf_named_child(expr, "variable_expr") {
-        Some(ve) => tf_ref_address(ve, src),
+        Some(ve) => {
+            let after = kids(expr).skip_while(|c| !c.equals(ve)).skip(1);
+            tf_ref_address(ve, after, src)
+        }
         None => String::new(),
     }
 }
@@ -341,9 +344,7 @@ pub(super) fn expr_var_name(expr: Node<'_>, src: &[u8]) -> String {
 
 /// Go `tfNamedChild`: `n`'s first named child of the given kind.
 fn tf_named_child<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    (0..n.named_child_count())
-        .filter_map(|i| n.named_child(i))
-        .find(|c| c.kind() == kind)
+    named_kids(n).find(|c| c.kind() == kind)
 }
 
 #[cfg(test)]

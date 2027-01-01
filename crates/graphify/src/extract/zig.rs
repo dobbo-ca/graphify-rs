@@ -672,10 +672,7 @@ impl<'a, 't> Types<'a, 't> {
             }
             "catch_expression" => self.resolve(first?, scope, depth),
             "struct_initializer" => self.decl(first?, true, scope, depth),
-            "binary_expression"
-                if (0..n.child_count())
-                    .any(|i| n.child(i).is_some_and(|c| c.kind() == "orelse")) =>
-            {
+            "binary_expression" if kids(n).any(|c| c.kind() == "orelse") => {
                 self.resolve(first?, scope, depth)
             }
             "field_expression" => {

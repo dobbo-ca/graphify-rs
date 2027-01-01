@@ -354,3 +354,15 @@ fn test_verilog_package_imports_d227() {
         .expect("imports_from");
     assert_eq!(e.confidence, crate::model::Confidence::EXTRACTED);
 }
+
+/// Each child was found by a scan from the first one, and each field of a class read the class
+/// from its start for its line and its references.
+#[test]
+fn many_children_and_fields_stay_fast() {
+    let comments = format!("module m;\n{}endmodule\n", "// c\n".repeat(40_000));
+    let fields = format!("class A;\n{}endclass\n", "  B b;\n".repeat(6_000));
+    for (src, edges) in [(comments, 1), (fields, 6_001)] {
+        let r = crate::extract::tests::util::extract_fast("a.sv", &src);
+        assert_eq!(r.edges.len(), edges);
+    }
+}

@@ -7,7 +7,7 @@ use arborist::Node;
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
 
-use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
+use super::builder::{Builder, kids, line, named_kids, node_text, parse_root, walk, walk_kinds};
 use super::extract::{Def, Result};
 use crate::model::{Confidence, Edge, Relation, line as model_line, rel};
 
@@ -41,8 +41,7 @@ impl Builder {
     /// body, or a wrapper node), unwrapping package/item wrappers so the declarations
     /// they hold still surface.
     fn verilog_items(&mut self, n: Node<'_>, src: &[u8]) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             match c.kind() {
                 "module_declaration" | "program_declaration" | "interface_declaration" => {
                     self.verilog_module(c, src)
@@ -148,10 +147,8 @@ impl Builder {
                     } else {
                         module.clone()
                     };
-                    for i in 0..n.named_child_count() {
-                        if let Some(item) = n.named_child(i)
-                            && item.kind() == "package_import_item"
-                        {
+                    for item in named_kids(n) {
+                        if item.kind() == "package_import_item" {
                             let text = node_text(item, src);
                             let pkg = trim_space(text.split("::").next().unwrap_or_default());
                             self.ref_(&from, pkg, "imports_from", false, line(n));
@@ -161,11 +158,9 @@ impl Builder {
                 }
                 _ => {}
             }
-            for i in (0..n.child_count()).rev() {
-                if let Some(c) = n.child(i) {
-                    stack.push((c, module.clone()));
-                }
-            }
+            let at = stack.len();
+            stack.extend(kids(n).map(|c| (c, module.clone())));
+            stack[at..].reverse();
         }
     }
 
@@ -244,8 +239,7 @@ impl Builder {
     /// import. The quotes are stripped so the spec is a plain path (an external
     /// dependency, since it is not a relative ./ path).
     fn verilog_include(&mut self, n: Node<'_>, src: &[u8]) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() == "double_quoted_string" {
                 let spec = node_text(c, src).trim_matches('"').to_string();
                 self.imp(&spec, line(n));
@@ -302,8 +296,7 @@ fn sub_label(n: Node<'_>, name: &str) -> String {
 /// Go `headerName` returns the first simple_identifier inside the *_header child of a
 /// module/program/interface declaration (its declared name).
 fn header_name(n: Node<'_>, src: &[u8]) -> String {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind().ends_with("_header") {
             return first_simple_ident(Some(c), src);
         }
@@ -332,24 +325,20 @@ fn subroutine_name(n: Node<'_>, src: &[u8]) -> String {
 /// #933: the class and the method of an out-of-class body, `function int Base::size();`. The
 /// grammar takes the class for the name and leaves `::size` in an ERROR node.
 fn method_body(n: Node<'_>, src: &[u8]) -> Option<(String, String)> {
-    let body = (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.kind().ends_with("_body_declaration"))?;
-    let kids: Vec<_> = (0..body.child_count())
-        .filter_map(|i| body.child(i))
-        .collect();
-    let at = kids
+    let body = kids(n).find(|c| c.kind().ends_with("_body_declaration"))?;
+    let parts: Vec<_> = kids(body).collect();
+    let at = parts
         .iter()
         .position(|c| matches!(c.kind(), "function_identifier" | "task_identifier"))?;
-    let rest = kids.get(at + 1).filter(|c| c.kind() == "ERROR")?;
+    let rest = parts.get(at + 1).filter(|c| c.kind() == "ERROR")?;
     let sep = child_of_kind(*rest, "::")?;
     let mut method = String::new();
-    for c in (0..rest.child_count()).filter_map(|i| rest.child(i)) {
+    for c in kids(*rest) {
         if c.start_byte() > sep.start_byte() && method.is_empty() {
             method = first_simple_ident(Some(c), src);
         }
     }
-    Some((first_simple_ident(Some(kids[at]), src), method))
+    Some((first_simple_ident(Some(parts[at]), src), method))
 }
 
 /// Go `firstIdentIn` returns the simple_identifier text of the first descendant of n
@@ -391,8 +380,7 @@ fn first_simple_ident(n: Option<Node<'_>>, src: &[u8]) -> String {
 /// Go `firstChildIdent` returns the text of the first direct simple_identifier child
 /// of n (the callee name of a tf_call, before its argument list).
 fn first_child_ident(n: Node<'_>, src: &[u8]) -> String {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind() == "simple_identifier" {
             return node_text(c, src).into_owned();
         }
@@ -402,14 +390,7 @@ fn first_child_ident(n: Node<'_>, src: &[u8]) -> String {
 
 /// Go `childOfKind` returns the first direct child of n with the given kind, or None.
 fn child_of_kind<'t>(n: Node<'t>, kind: &str) -> Option<Node<'t>> {
-    for i in 0..n.child_count() {
-        if let Some(c) = n.child(i)
-            && c.kind() == kind
-        {
-            return Some(c);
-        }
-    }
-    None
+    kids(n).find(|c| c.kind() == kind)
 }
 
 const PARENS_INNER: &str = r"(?:[^()]|\([^()]*\))*";
@@ -598,16 +579,24 @@ impl Sv<'_> {
         for (name, generic) in collect_type_refs(ty, false, skip) {
             let before = self.b.res.edges.len();
             self.edge_to(src, &name, Relation::REFERENCES, ln);
-            let Some(new) = self.b.res.edges.get(before) else {
-                continue;
-            };
-            let (target, context) = (new.target, if generic { "generic_arg" } else { ctx });
-            // the pair takes the last context, as upstream overwrites it
-            let own = self.b.res.edges.iter_mut().rev();
-            for e in own.take_while(|e| e.source == src) {
-                if e.target == target {
-                    e.context = context;
-                }
+            if let Some(new) = self.b.res.edges.get_mut(before) {
+                new.context = if generic { "generic_arg" } else { ctx };
+            }
+        }
+    }
+
+    /// The `references` edges from `start` on between the same two nodes, in a run of edges of
+    /// one source, take the last context, as upstream overwrites it.
+    fn last_contexts(&mut self, start: usize) {
+        let mut last = HashMap::default();
+        let mut src = None;
+        for e in self.b.res.edges[start..].iter_mut().rev() {
+            if src != Some(e.source) {
+                last.clear();
+                src = Some(e.source);
+            }
+            if e.relation == Relation::REFERENCES {
+                e.context = last.entry(e.target).or_insert(e.context);
             }
         }
     }
@@ -640,12 +629,14 @@ impl Builder {
             .map(|n| (n.label.to_string(), n.id.to_string()))
             .collect();
         let file_id = self.file_id.clone();
+        let start = self.res.edges.len();
         let mut sv = Sv {
             b: self,
             labels,
             supers: HashSet::default(),
         };
         let nl = |s: &str| s.bytes().filter(|&c| c == b'\n').count() as i64;
+        let newlines = |s: &str| -> Vec<usize> { s.match_indices('\n').map(|(i, _)| i).collect() };
         // Matches come in order, so the char offset and raw line count advance incrementally.
         let (mut t_byte, mut t_chars, mut r_byte, mut r_chars, mut r_lines) = (0, 0, 0, 0, 0);
         for m in CLASS_RE.find_all_submatch_index(text.as_bytes(), -1) {
@@ -662,6 +653,7 @@ impl Builder {
             r_chars += raw[r_byte..r_end].chars().count();
             r_byte = r_end;
             let ln = 1 + r_lines;
+            let line_at = |breaks: &[usize], at| ln + breaks.partition_point(|&i| i < at) as i64;
             let type_params: Vec<String> = TYPE_PARAM_RE
                 .find_all_string_submatch(header, -1)
                 .iter()
@@ -686,14 +678,16 @@ impl Builder {
             let blank = |s: &str| "\n".repeat(nl(s) as usize);
             let no_fns = FUNC_BODY_RE.replace_all_string_func(body, blank);
             let no_methods = TASK_BODY_RE.replace_all_string_func(&no_fns, blank);
+            let breaks = newlines(&no_methods);
             for f in FIELD_RE.find_all_submatch_index(no_methods.as_bytes(), -1) {
                 let Some((a, z)) = f[1] else { continue };
-                let fl = ln + nl(&no_methods[..a]);
+                let fl = line_at(&breaks, a);
                 sv.refs(&class_id, &no_methods[a..z], "field", &type_params, fl);
             }
+            let breaks = newlines(body);
             for f in FUNC_RE.find_all_submatch_index(body.as_bytes(), -1) {
                 let g = |i: usize| f[i].map_or("", |(a, z)| &body[a..z]);
-                let fl = ln + nl(&body[..f[0].map_or(0, |x| x.0)]);
+                let fl = line_at(&breaks, f[0].map_or(0, |x| x.0));
                 let id = sv.b.id(&[&class_id, g(2)]);
                 sv.add_node(&id, g(2), fl);
                 sv.edge(&class_id, &id, Relation::METHOD, fl);
@@ -703,7 +697,7 @@ impl Builder {
             }
             for t in TASK_RE.find_all_submatch_index(body.as_bytes(), -1) {
                 let g = |i: usize| t[i].map_or("", |(a, z)| &body[a..z]);
-                let tl = ln + nl(&body[..t[0].map_or(0, |x| x.0)]);
+                let tl = line_at(&breaks, t[0].map_or(0, |x| x.0));
                 let id = sv.b.id(&[&class_id, g(1)]);
                 sv.add_node(&id, g(1), tl);
                 sv.edge(&class_id, &id, Relation::METHOD, tl);
@@ -711,6 +705,7 @@ impl Builder {
                 sv.params(&id, g(2), &type_params, tl);
             }
         }
+        sv.last_contexts(start);
     }
 }
 
