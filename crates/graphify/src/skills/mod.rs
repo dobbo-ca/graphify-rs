@@ -5,10 +5,13 @@
 /// every platform (D-495).
 pub const GRAPHIFY: &str = include_str!("graphify/SKILL.md");
 
-/// Each SKILL.md text a release installed before [`GRAPHIFY`] (v0.1.0 to v0.6.0): still ours, so
+/// Each SKILL.md text installed before [`GRAPHIFY`] (v0.1.0 to v0.6.0, then `main` up to #1060): still ours, so
 /// install replaces it with no backup and uninstall removes it (D-1111). Add the outgoing text
 /// here (in `released/`) when a released one changes; the same for the constants below.
-pub const OLD_GRAPHIFY: &[&str] = &[include_str!("released/SKILL.md")];
+pub const OLD_GRAPHIFY: &[&str] = &[
+    include_str!("released/SKILL.md"),
+    include_str!("released/SKILL-pre-1060.md"),
+];
 
 /// The `## graphify` sections of v0.4.0 to v0.6.0.
 pub const OLD_SECTIONS: &[&str] = &[include_str!("released/section.md")];

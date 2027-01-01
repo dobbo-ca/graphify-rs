@@ -9,6 +9,7 @@ use super::cypher::{py_str, text};
 use super::export::Error;
 use super::obsidian::COLORS;
 use super::view::View;
+use crate::detect::graphify_out_name;
 use crate::fsutil::write_file_atomic;
 use crate::reflect::{Lesson, load_overlay, py_float};
 use crate::security::sanitize_label;
@@ -88,9 +89,10 @@ pub(super) fn escape(s: &str) -> String {
 /// The path from the output folder on, so the page does not hold the host's directories.
 pub(super) fn title(out: &Path) -> String {
     let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
+    let name = graphify_out_name();
     let from = parts
         .iter()
-        .position(|p| p.starts_with("graphify-out"))
+        .rposition(|p| *p == name || p.starts_with("graphify-out"))
         .unwrap_or(parts.len().saturating_sub(1));
     parts[from..].join("/")
 }

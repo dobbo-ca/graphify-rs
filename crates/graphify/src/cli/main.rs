@@ -3039,6 +3039,11 @@ pub fn cmd_extract(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resul
 pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = strs(args);
     let format = args[0].as_str();
+    // D-1330: a help flag where an option can stand prints usage and runs nothing.
+    let help = |a: &str| matches!(a, "--help" | "-h" | "-?");
+    if help(format) {
+        return super::usage(stdout);
+    }
     // An option before the format would make its value the folder, which is printed back.
     if format.starts_with('-') {
         let name = format.split('=').next().unwrap_or_default();
@@ -3052,6 +3057,9 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
     let mut flow = export::CallflowOptions::default();
     let mut rest = args[1..].iter();
     while let Some(a) = rest.next() {
+        if help(a) {
+            return super::usage(stdout);
+        }
         if format == "callflow-html" && callflow_flag(&mut flow, a, &mut rest)? {
             continue;
         }
@@ -3211,12 +3219,23 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             let vault = vault.unwrap_or_else(|| join(&[&out_dir, "obsidian"]));
             let done =
                 export::obsidian_from_json(jp, labels, Path::new(&vault), named).map_err(msg)?;
-            if !done.skipped.is_empty() {
+            if done.pruned > 0 {
                 w!(
                     stderr,
-                    "[graphify] WARNING: skipped {} file(s) graphify did not create: {}\n",
-                    done.skipped.len(),
-                    done.skipped[..done.skipped.len().min(5)].join(", ")
+                    "[graphify] pruned {} note(s) for nodes no longer in the graph\n",
+                    done.pruned
+                )?;
+            }
+            let n = done.skipped.len();
+            if n > 0 {
+                let more = match n.saturating_sub(5) {
+                    0 => String::new(),
+                    m => format!(" (+{m} more)"),
+                };
+                w!(
+                    stderr,
+                    "[graphify] WARNING: skipped {n} pre-existing file(s) graphify did not create, to avoid overwriting your notes: {}{more}. Export into an empty directory (or the default graphify-out/obsidian) to get the full vault.\n",
+                    done.skipped[..n.min(5)].join(", ")
                 )?;
             }
             w!(
@@ -3264,6 +3283,12 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         "callflow-html" => {
             let done =
                 export::callflow_from_json(jp, labels, Path::new(&out_dir), &flow).map_err(msg)?;
+            if done.nodes >= 5000 {
+                w!(
+                    stderr,
+                    "WARNING: Large graph -- Mermaid rendering may be slow. Consider --max-sections 5.\n"
+                )?;
+            }
             let out = done.path.display();
             w!(
                 stdout,

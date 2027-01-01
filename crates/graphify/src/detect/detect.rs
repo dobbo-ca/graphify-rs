@@ -378,6 +378,21 @@ pub(crate) fn graphify_out_env() -> Option<OsString> {
     }
     Some(v)
 }
+/// Upstream `GRAPHIFY_OUT_NAME`: the folder name of the output dir.
+pub(crate) fn graphify_out_name() -> String {
+    graphify_out_env()
+        .and_then(|v| {
+            let clean = gostd::filepath::clean(&v.to_string_lossy());
+            Some(
+                Path::new(&clean)
+                    .file_name()?
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .unwrap_or_else(|| GRAPHIFY_OUT.to_string())
+}
+
 /// Go `memoryDir`: under `graphify-out`, the Q&A docs `graphify save-result` writes back.
 const MEMORY_DIR: &str = "graphify-out/memory";
 

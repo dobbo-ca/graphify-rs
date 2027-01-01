@@ -17,7 +17,7 @@ use super::export::{Error, path_err};
 use super::formats::read_object;
 use super::html::escape;
 use crate::cli::save_result::civil_from_days;
-use crate::detect::go_lossy;
+use crate::detect::{go_lossy, graphify_out_env};
 use crate::fsutil::write_file_atomic;
 use crate::query::is_construction;
 
@@ -1402,13 +1402,19 @@ fn hyperedge_cards(hyperedges: &[&Row]) -> String {
     out
 }
 
-/// The name of the folder that holds `graphify-out`, else of graph.json's folder.
+/// The name of the folder that holds the output folder (`graphify-out`, or a relative
+/// `GRAPHIFY_OUT`, D-1331), else of graph.json's folder.
 fn project_name(json_path: &Path) -> String {
     let path = fs::canonicalize(json_path).unwrap_or_else(|_| json_path.to_path_buf());
     let dir = path.parent();
-    let dir = match dir {
-        Some(d) if d.file_name().is_some_and(|n| n == "graphify-out") => d.parent(),
-        d => d,
+    // An absolute `GRAPHIFY_OUT` says nothing about where its project is.
+    let out = graphify_out_env()
+        .map(|v| PathBuf::from(gostd::filepath::clean(&v.to_string_lossy())))
+        .filter(|p| p.is_relative());
+    let dir = match (dir, out) {
+        (Some(d), Some(out)) if d.ends_with(&out) => d.ancestors().nth(out.components().count()),
+        (Some(d), _) if d.file_name().is_some_and(|n| n == "graphify-out") => d.parent(),
+        (d, _) => d,
     };
     dir.and_then(Path::file_name).map_or_else(
         || "Project".to_string(),
