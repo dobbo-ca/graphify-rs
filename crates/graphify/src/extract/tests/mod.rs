@@ -58,6 +58,7 @@ mod json;
 mod jvm_fqn;
 mod jvm_receivers;
 mod kinds;
+mod limits;
 mod liquid_digest;
 mod liquid_edges;
 mod local_imports;

@@ -304,6 +304,8 @@ impl Corpus {
 
 /// A Go `[2]string` map key.
 type Key2 = [String; 2];
+/// See [`Py::followed`].
+type Followed = Mutex<HashMap<(Key2, bool), (String, bool)>>;
 
 /// Go `callSite`: caller, callee, location.
 type CallSite = (String, String, Loc);
@@ -5317,10 +5319,14 @@ impl RsCrates {
 
     /// The crate roots whose `mod` declarations lead to `file`.
     fn roots(&self, file: &str, corpus: &Corpus) -> HashSet<String> {
-        self.chains(file, corpus)
-            .into_iter()
-            .filter_map(|c| c.into_iter().next())
-            .collect()
+        let mut roots = HashSet::default();
+        self.climb(file, corpus, |f, ups| {
+            if ups.is_none() {
+                roots.insert(f.to_string());
+            }
+            false
+        });
+        roots
     }
 
     /// Reads the mounts and bindings of one file ([`Result::rs_mods`]).
@@ -5400,11 +5406,11 @@ impl RsCrates {
         holds_path(&self.paths, file)
     }
 
-    /// Each way that `mod` declarations lead from `lib.rs` or `main.rs` to `file`: the files
-    /// from the crate root down to `file`.
-    fn chains(&self, file: &str, corpus: &Corpus) -> Vec<Vec<String>> {
+    /// The files whose `mod` declarations lead to `file`; `None` for a `lib.rs` or `main.rs`, where
+    /// they start.
+    fn ups(&self, file: &str, corpus: &Corpus) -> Option<Vec<String>> {
         if self.path_mounted(file) || self.odd.contains(file) {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let base = path::base(&native_name(file));
         if matches!(base.as_str(), "lib.rs" | "main.rs")
@@ -5412,22 +5418,34 @@ impl RsCrates {
                 .iter()
                 .any(|f| f == file)
         {
-            return vec![vec![file.to_string()]];
+            return None;
         }
-        let name = match base.as_str() {
-            "mod.rs" => path::base(&path::dir(file)),
-            b => b.trim_end_matches(".rs").to_string(),
-        };
-        let mut out = Vec::new();
-        for p in rs_module_files(file, "super", corpus) {
-            if self.decls.get(&p).is_some_and(|d| d.contains(&name)) {
-                for mut chain in self.chains(&p, corpus) {
-                    chain.push(file.to_string());
-                    out.push(chain);
-                }
+        let name = rs_mod_name(file);
+        let mut ups = rs_module_files(file, "super", corpus);
+        ups.retain(|p| self.decls.get(p).is_some_and(|d| d.contains(&name)));
+        Some(ups)
+    }
+
+    /// Calls `f` for `file` and for each file on a way up from it, with the files above that one,
+    /// until `f` is true: whether it was. Two files can each lead to two more, so the ways up are
+    /// not followed one by one.
+    fn climb(
+        &self,
+        file: &str,
+        corpus: &Corpus,
+        mut f: impl FnMut(&str, Option<&[String]>) -> bool,
+    ) -> bool {
+        let mut seen = HashSet::from_iter([file.to_string()]);
+        let mut todo = vec![file.to_string()];
+        while let Some(at) = todo.pop() {
+            let ups = self.ups(&at, corpus);
+            if f(&at, ups.as_deref()) {
+                return true;
             }
+            let new = ups.into_iter().flatten();
+            todo.extend(new.filter(|p| seen.insert(p.clone())));
         }
-        out
+        false
     }
 
     /// The file whose module `path` (only `crate`, `self`, `super`) names, seen from `from`.
@@ -5442,21 +5460,22 @@ impl RsCrates {
         if !in_crate && ups == 0 {
             return Some(from.to_string());
         }
-        let mut found: Vec<String> = self
-            .chains(from, corpus)
-            .into_iter()
-            .filter_map(|c| {
-                let at = if in_crate {
-                    0
-                } else {
-                    c.len().checked_sub(ups + 1)?
-                };
-                c.into_iter().nth(at)
-            })
-            .collect();
-        found.sort();
-        found.dedup();
-        (found.len() == 1).then(|| found.remove(0))
+        let found = if in_crate {
+            self.roots(from, corpus)
+        } else {
+            let mut level = HashSet::from_iter([from.to_string()]);
+            for _ in 0..ups {
+                let above = level.iter().filter_map(|f| self.ups(f, corpus)).flatten();
+                level = above.collect();
+                if level.is_empty() {
+                    break;
+                }
+            }
+            level.retain(|f| !self.roots(f, corpus).is_empty());
+            level
+        };
+        let mut found = found.into_iter();
+        found.next().filter(|_| found.next().is_none())
     }
 
     /// #932: the file and the name of what the file-level `use path::name` of `from` binds, for a
@@ -5633,16 +5652,12 @@ impl RsCrates {
 
     /// Whether a `mod` under `cfg` leads to `file`.
     fn under_cfg(&self, file: &str, corpus: &Corpus) -> bool {
-        self.chains(file, corpus).iter().any(|c| {
-            c.iter().any(|f| self.inner_cfg.contains(f))
-                || c.windows(2).any(|w| {
-                    let base = path::base(&native_name(&w[1]));
-                    let name = match base.as_str() {
-                        "mod.rs" => path::base(&path::dir(&w[1])),
-                        b => b.trim_end_matches(".rs").to_string(),
-                    };
-                    self.cfg_mods.contains(&(w[0].clone(), name))
-                })
+        let rooted = |f: &str| !self.roots(f, corpus).is_empty();
+        self.climb(file, corpus, |f, ups| {
+            let name = rs_mod_name(f);
+            self.inner_cfg.contains(f) && rooted(f)
+                || (ups.into_iter().flatten())
+                    .any(|p| self.cfg_mods.contains(&(p.clone(), name.clone())) && rooted(p))
         })
     }
 
@@ -5894,6 +5909,14 @@ fn rs_spec(from: &str, spec: &str, corpus: &Corpus) -> String {
         return format!("self::{spec}");
     }
     spec.to_string()
+}
+
+/// The name of the module that the Rust file `file` is.
+fn rs_mod_name(file: &str) -> String {
+    match path::base(&native_name(file)).as_str() {
+        "mod.rs" => path::base(&path::dir(file)),
+        b => b.trim_end_matches(".rs").to_string(),
+    }
 }
 
 /// The files that can declare the items of the module that a `use` path of `from` names
@@ -10628,10 +10651,6 @@ fn no_ext(file: &str) -> &str {
     file.strip_suffix(path::ext(file)).unwrap_or(file)
 }
 
-/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
-/// the method of that name on `cls`, else on the nearest ancestor reached over resolved
-/// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
-/// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
 /// #491 (upstream `_resolve_typescript_member_calls` `_field_type`): the type of `field` (`k`:
 /// `i` instance, `s` static) in the bases of `cls`, depth first, at most 8 levels, and the class
 /// that declares it. As upstream, the walk goes only through bases that type some field.
@@ -10642,33 +10661,33 @@ fn ts_base_field<'m>(
     k: &str,
     field: &str,
 ) -> Option<(&'m str, &'m str)> {
-    fn walk<'m>(
-        fields: &'m HashMap<String, String>,
-        supers: &'m HashMap<String, Vec<String>>,
-        cls: &str,
-        k: &str,
-        field: &str,
-        depth: u32,
-    ) -> Option<(&'m str, &'m str)> {
-        if depth >= 8 {
-            return None;
+    // A base read once at a depth has nothing the second time: many ways can lead to it.
+    let mut seen = HashSet::default();
+    let bases = |c: &str, depth: u32| {
+        ids(supers, c)
+            .iter()
+            .rev()
+            .map(move |b| (b.as_str(), depth))
+    };
+    let mut todo: Vec<(&str, u32)> = bases(cls, 1).collect();
+    while let Some((b, depth)) = todo.pop() {
+        if !seen.insert((b, depth)) || !fields.contains_key(&format!("{b}\0{k}")) {
+            continue;
         }
-        for b in ids(supers, cls) {
-            if !fields.contains_key(&format!("{b}\0{k}")) {
-                continue;
-            }
-            if let Some(t) = fields.get(&format!("{b}\0{k}\0{field}")) {
-                return Some((t, b));
-            }
-            if let Some(hit) = walk(fields, supers, b, k, field, depth + 1) {
-                return Some(hit);
-            }
+        if let Some(t) = fields.get(&format!("{b}\0{k}\0{field}")) {
+            return Some((t, b));
         }
-        None
+        if depth < 8 {
+            todo.extend(bases(b, depth + 1));
+        }
     }
-    walk(fields, supers, cls, k, field, 0)
+    None
 }
 
+/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
+/// the method of that name on `cls`, else on the nearest ancestor reached over resolved
+/// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
+/// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
 pub(crate) fn self_target(
     cls: &str,
     name: &str,
@@ -11125,8 +11144,9 @@ struct Py<'a> {
     objects: &'a HashSet<Key2>,
     /// D-366: see [`Py::root_names`].
     root_names: &'a OnceLock<HashSet<String>>,
-    /// D-366: file, name, whether for a type -> what [`Py::left_bound`] found.
-    followed: &'a Mutex<HashMap<(Key2, bool), String>>,
+    /// D-366: file, name, whether for a type -> what [`Py::follow`] found, and whether that is what it
+    /// finds on the way from any other name too: no cycle leads back to the name.
+    followed: &'a Followed,
 }
 
 impl Py<'_> {
@@ -11140,7 +11160,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, true, mods, &mut HashSet::default())
+        self.follow(from, spec, name, true, mods, &mut HashMap::default())
     }
 
     /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
@@ -11151,9 +11171,21 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, false, mods, &mut HashSet::default())
+        self.follow(from, spec, name, false, mods, &mut HashMap::default())
     }
 
+    /// The file of the module `spec` that `from` imports, or "", with the memo `mods`.
+    fn py_file(&self, from: &str, spec: &str, mods: &mut HashMap<Key2, String>) -> String {
+        let key = k2(from, spec);
+        if let Some(f) = mods.get(&key) {
+            return f.clone();
+        }
+        let f = resolve_py_module(from, spec, self.corpus);
+        mods.insert(key, f.clone());
+        f
+    }
+
+    /// `seen` holds the names on the way here, and whether the way came back to them.
     fn follow(
         &self,
         from: &str,
@@ -11161,33 +11193,78 @@ impl Py<'_> {
         name: &str,
         types: bool,
         mods: &mut HashMap<Key2, String>,
-        seen: &mut HashSet<Key2>,
+        seen: &mut HashMap<Key2, bool>,
     ) -> String {
-        let key = k2(from, spec);
-        let f = match mods.get(&key) {
-            Some(f) => f.clone(),
-            None => {
-                let f = resolve_py_module(from, spec, self.corpus);
-                mods.insert(key, f.clone());
-                f
-            }
-        };
+        let f = self.py_file(from, spec, mods);
         if f.is_empty() {
             return String::new();
         }
-        let key = k2(&f, name);
-        if !seen.is_empty() || !self.reexports.contains_key(&key) {
+        if !seen.is_empty() {
             return self.left_bound(&f, name, types, mods, seen);
         }
-        // Many calls of a name that many branches import follow the imports once.
+        // Many calls of a name that many branches import follow the imports once. A name that one
+        // import binds is followed here, not by a call in a call: a chain of them can be long.
         let memo = || (self.followed.lock()).unwrap_or_else(PoisonError::into_inner);
-        let key = (key, types);
-        let known = memo().get(&key).cloned();
-        known.unwrap_or_else(|| {
-            let id = self.left_bound(&f, name, types, mods, seen);
-            memo().insert(key, id.clone());
-            id
-        })
+        // Each name on the way, with what it is when the rest of the way leads to nothing.
+        let mut way: Vec<(Key2, String)> = Vec::new();
+        let mut key = k2(&f, name);
+        let mut id = loop {
+            if let Some(hit) = seen.get_mut(&key) {
+                *hit = true;
+                break self.own_def(&key).unwrap_or_default();
+            }
+            let known = memo().get(&(key.clone(), types)).cloned();
+            if let Some((id, _)) = known.filter(|(_, anywhere)| *anywhere || way.is_empty()) {
+                break id;
+            }
+            let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+            let own = self.own_def(&key);
+            let a = match aliases {
+                [a] if a.lost == 0 => a,
+                [a] if own.is_none()
+                    && (a.lost == PY_FALLBACK || types && a.lost == PY_TYPE_ONLY) =>
+                {
+                    a
+                }
+                [] | [_] => break own.unwrap_or_default(),
+                _ => {
+                    let id = self.left_bound(&key[0], &key[1], types, mods, seen);
+                    way.push((key, String::new()));
+                    break id;
+                }
+            };
+            let f = self.py_file(&key[0], &a.spec, mods);
+            seen.insert(key.clone(), false);
+            way.push((key, own.unwrap_or_default()));
+            if f.is_empty() {
+                break String::new();
+            }
+            key = k2(&f, &a.imported);
+        };
+        // From the name that the way comes back to, each name is another thing when the search
+        // starts elsewhere, unless all are nothing.
+        let hit = way.iter().position(|(k, _)| seen.get(k) == Some(&true));
+        let hit =
+            hit.filter(|&i| !id.is_empty() || way[i..].iter().any(|(_, own)| !own.is_empty()));
+        for (i, (key, own)) in way.into_iter().enumerate().rev() {
+            if id.is_empty() {
+                id = own;
+            }
+            let anywhere = hit.is_none_or(|h| i < h);
+            if anywhere || hit == Some(i) {
+                memo().insert((key, types), (id.clone(), anywhere));
+            }
+        }
+        id
+    }
+
+    /// The one top-level definition of its own that a file has for a name; empty for two.
+    fn own_def(&self, [f, name]: &Key2) -> Option<String> {
+        // A method or a nested type of that name is not what the import binds.
+        let own = ids2(self.local, f, name).iter();
+        let mut own = own.filter(|id| text(self.owner, id).is_empty());
+        let id = own.next()?;
+        Some(own.next().map_or_else(|| id.to_string(), |_| String::new()))
     }
 
     /// D-366: what the file `f` leaves `name` bound to, for [`Self::follow`].
@@ -11197,12 +11274,15 @@ impl Py<'_> {
         name: &str,
         types: bool,
         mods: &mut HashMap<Key2, String>,
-        seen: &mut HashSet<Key2>,
+        seen: &mut HashMap<Key2, bool>,
     ) -> String {
         let key = k2(f, name);
+        let own = self.own_def(&key);
         let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
         // A cycle of re-exports names nothing.
-        let aliases = if seen.insert(key) { aliases } else { &[] };
+        let again = seen.contains_key(&key);
+        let aliases = if again { &[] } else { aliases };
+        seen.insert(key, again);
         // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
         let mut bound = |lost: u32| -> Option<String> {
             let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
@@ -11218,19 +11298,8 @@ impl Py<'_> {
             Some(id) if id.is_empty() => {}
             hit => return hit.unwrap_or_default(),
         }
-        // A method or a nested type of that name is not what the import binds.
-        let (mut hit, mut n) = ("", 0);
-        for id in ids2(self.local, f, name) {
-            if text(self.owner, id).is_empty() {
-                (hit, n) = (id, n + 1);
-            }
-        }
-        if n > 0 {
-            return if n > 1 {
-                String::new()
-            } else {
-                hit.to_string()
-            };
+        if let Some(own) = own {
+            return own;
         }
         let mut id = bound(PY_FALLBACK).unwrap_or_default();
         if id.is_empty() && types {

@@ -93,20 +93,26 @@ pub(super) fn members(root: &Path, files: &[String]) -> Vec<String> {
             .filter_map(|g| g.strip_prefix('!'))
             .map(|g| path::join(&[ws, g]))
             .collect();
-        for glob in globs.iter().filter(|g| !g.starts_with('!')) {
+        // One line for each package, where its last glob is: of two packages of one name the last
+        // line counts.
+        let mut members = Vec::new();
+        let mut seen = BTreeSet::new();
+        for glob in globs.iter().rev().filter(|g| !g.starts_with('!')) {
             let glob = path::join(&[ws, glob]);
             let glob: Vec<&str> = glob.split('/').collect();
-            for (dir, name, text) in &pkgs {
+            for (dir, name, text) in pkgs.iter().rev() {
                 let segs: Vec<&str> = dir.split('/').collect();
                 if glob_dir(&glob, &segs)
                     && !not
                         .iter()
                         .any(|g| glob_dir(&g.split('/').collect::<Vec<_>>(), &segs))
+                    && seen.insert(dir)
                 {
-                    out.push(format!("{ws}\t{dir}\t{name}\t{text}"));
+                    members.push(format!("{ws}\t{dir}\t{name}\t{text}"));
                 }
             }
         }
+        out.extend(members.into_iter().rev());
     }
     out.extend(projects.iter().map(|dir| format!("\t\t{dir}")));
     out.extend(imports.iter().map(|(dir, f)| format!("\t\t\t{dir}{f}")));
@@ -322,14 +328,32 @@ fn pnpm_globs(text: &str) -> Vec<String> {
     }
 }
 
-/// Whether the directory segments match the glob segments; `**` spans any number of them.
+/// Whether the directory segments match the glob segments; `**` spans any number of them. On a
+/// mismatch only the last `**` takes one more segment: what an earlier one could take, it can too.
 fn glob_dir(glob: &[&str], dir: &[&str]) -> bool {
-    match glob.split_first() {
-        None => dir.is_empty(),
-        Some((&"**", rest)) => (0..=dir.len()).any(|i| glob_dir(rest, &dir[i..])),
-        Some((g, rest)) => dir
-            .split_first()
-            .is_some_and(|(d, ds)| match_pattern(g, d).unwrap_or(false) && glob_dir(rest, ds)),
+    let (mut g, mut d) = (0, 0);
+    let mut last = None; // after the last `**`, and the first segment it does not span
+    loop {
+        match glob.get(g) {
+            Some(&"**") => {
+                g += 1;
+                last = Some((g, d));
+                continue;
+            }
+            Some(p) if d < dir.len() && match_pattern(p, dir[d]).unwrap_or(false) => {
+                (g, d) = (g + 1, d + 1);
+                continue;
+            }
+            None if d == dir.len() => return true,
+            _ => {}
+        }
+        match last {
+            Some((after, from)) if from < dir.len() => {
+                last = Some((after, from + 1));
+                (g, d) = (after, from + 1);
+            }
+            _ => return false,
+        }
     }
 }
 
