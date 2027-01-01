@@ -3,6 +3,8 @@
 
 use std::time::Instant;
 
+use crate::extract::pascal::tokens;
+use crate::extract::pascal_forms::{mask, py_regex};
 use crate::extract::{Result, file_from_bytes, kinds};
 
 /// The facts of `src`, which took minutes where the time is far over linear.
@@ -149,4 +151,65 @@ fn swift_generic_parameters_end_with_their_declaration() {
     let r = read("a.swift", src);
     let refs = r.type_refs.iter().map(|t| format!("{}@{}", t.name, t.loc));
     assert_eq!(refs.collect::<Vec<_>>(), ["U@L5", "T@L8", "U@L9"]);
+}
+
+#[test]
+fn pascal_openers_that_nothing_closes() {
+    let unit = "unit a;\ninterface\n";
+    let types = each(3000, |i| format!("T{i}=class x "));
+    read("a.pas", &format!("{unit}type\n{types}"));
+    read(
+        "a.pas",
+        &format!("{unit}type\n{}", "x< b=class; ".repeat(5000)),
+    );
+    read("a.pas", &format!("{unit}{}", "{''".repeat(12_000)));
+    read("a.pas", &format!("{unit}{}", "(*''".repeat(12_000)));
+    read("a.pas", &format!("{unit}{}", "x'''\n".repeat(12_000)));
+    let heads = "procedure a( procedure b; ".repeat(3000);
+    read("a.pas", &format!("{unit}implementation\n{heads}"));
+}
+
+#[test]
+fn pascal_routines_before_one_body() {
+    let head = "unit a;\ninterface\nimplementation\n";
+    let routines = |n: usize| each(n, |i| format!("procedure a{i};\n"));
+    let body = "x:=1;\n".repeat(3000);
+    read(
+        "a.pas",
+        &format!("{head}{}begin\n{body}end;\nend.\n", routines(3000)),
+    );
+    read("a.pas", &format!("{head}{}", routines(3000)));
+
+    // Each takes the next body, as upstream; past the limit only the nearest.
+    let body = format!("f;{}\n", " ".repeat(97)).repeat(1000);
+    let r = read(
+        "a.pas",
+        &format!("{head}{}begin\n{body}end;\nend.\n", routines(50)),
+    );
+    let calls = |of: &str| r.pas.iter().filter(|p| p.contains(of)).count();
+    assert_eq!(calls("a49\t"), 1000);
+    assert_eq!(calls("a0\t"), 0);
+    assert!(calls("c\t") <= 12_000, "{}", calls("c\t"));
+}
+
+/// [`tokens`] finds what upstream's `_PAS_TOKEN_RE` does.
+#[test]
+fn pascal_tokens_are_those_of_the_regexp() {
+    let re = py_regex(
+        r"(?s)'''[^\S\n]*\n.*?\n[^\S\n]*'''|'(?:''|[^'\n])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*",
+    );
+    let parts = [
+        "'", "'", "''", "'''", "'''\n", "\n'''", "\n", " ", "\u{b}", "\u{a0}", "{", "}", "(*",
+        "*)", "(", "*", ")", "/", "//", "x", "é",
+    ];
+    let mut seed = 1u32;
+    for _ in 0..30_000 {
+        let mut text = String::new();
+        for _ in 0..12 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            text += parts[(seed >> 16) as usize % parts.len()];
+        }
+        let want = re.find_all_string_index(&text, -1);
+        assert_eq!(tokens(&mask(&text)), want, "{text:?}");
+    }
 }

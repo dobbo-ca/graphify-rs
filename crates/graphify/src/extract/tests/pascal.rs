@@ -1510,3 +1510,17 @@ fn test_a_type_body_ends_before_the_next_type() {
         assert!(pairs(&r, "contains").contains("U->Helper()"), "{body}");
     }
 }
+
+/// A header that runs past the word `implementation`, as in a file half written.
+#[test]
+fn test_a_type_header_ends_before_the_implementation() {
+    for src in [
+        "unit a;\ninterface\ntype\n  TFoo = class(\nimplementation\nfunction F(a: Integer): Boolean;\nbegin\nend;\nend.\n",
+        "interface TFoo=class(implementation)x",
+    ] {
+        let r = file_from_bytes("a.pas", src.as_bytes());
+        let found = |label: &str| r.nodes.iter().any(|n| n.label == label);
+        assert!(found("a.pas") && found("TFoo"), "{src}");
+        assert_eq!(found("F()"), src.contains("F("), "{src}");
+    }
+}

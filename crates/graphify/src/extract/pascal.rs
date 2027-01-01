@@ -10,6 +10,7 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::cell::RefCell;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 use gostd::strings::{to_lower as lower, trim_space};
@@ -20,20 +21,15 @@ use super::pascal_forms::{PyRe, mask, py_regex};
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line};
 
-/// `_PAS_TOKEN_RE`: a string (first the Delphi 12 multiline one), a `{}` or `(* *)` comment, a `//`
-/// comment.
-static TOKEN: LazyLock<PyRe> = LazyLock::new(|| {
-    py_regex(r"(?s)'''[^\S\n]*\n.*?\n[^\S\n]*'''|'(?:''|[^'\n])*'|\{[^}]*\}|\(\*.*?\*\)|//[^\n]*")
-});
 static MODULE: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
 static USES: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
 /// `_PAS_TYPE_HEADER_RE`: the name (1), the kind (2) and the bases (3).
-const TYPE_HEADER_PAT: &str = r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*([^)]*)\s*\))?";
+const TYPE_HEADER_PAT: &str = r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^<>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*([^()]*)\s*\))?";
 static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| py_regex(TYPE_HEADER_PAT));
 /// `_PAS_NO_TYPE_BODY_RE`: a forward or one-line declaration, or `class of T` (1).
 static NO_TYPE_BODY: LazyLock<PyRe> =
-    LazyLock::new(|| py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^>]+>)?\s*)?;"));
+    LazyLock::new(|| py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^<>]+>)?\s*)?;"));
 /// `_PAS_END_SEMI_RE`, and the hint directives and the `align` of a record, which upstream misses.
 static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
@@ -47,12 +43,12 @@ static CONSTRAINT: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"^\s*[>,]"));
 static TYPE_BODY: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(&format!(
         "{TYPE_HEADER_PAT}{}",
-        r"|\brecord\b|[:=]\s*(?:packed\s+)?object\b|\b(end)\b|\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
+        r"|\brecord\b|[:=]\s*(?:packed\s+)?object\b|\b(end)\b|\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^()]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
     ))
 });
 static IMPL_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
-        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>]+>)?(?:\s*\([^)]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
+        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^<>]+>)?(?:\s*\([^()]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
 static BEGIN_END: LazyLock<PyRe> =
@@ -148,11 +144,79 @@ const KEYWORDS: &[&str] = &[
     "destroy",
 ];
 
+/// The spans of `_PAS_TOKEN_RE` in the masked `text`: a string (first the Delphi 12 multiline
+/// one), a `{}` or `(* *)` comment, a `//` comment. By hand: the regexp reads to the end of the
+/// file again for each opener that nothing closes.
+pub(super) fn tokens(text: &str) -> Vec<(usize, usize)> {
+    let b = text.as_bytes();
+    // `'''` after the blanks at `i`: its end.
+    let quotes = |i: usize| {
+        let blanks = b[i..].iter().take_while(|c| b" \t\r\x0c".contains(c));
+        let end = i + blanks.count() + 3;
+        (b.get(end - 3..end) == Some(b"'''")).then_some(end)
+    };
+    // The line breaks before the `'''` that closes a multiline string, and the ends of these.
+    let mut closers: Vec<(usize, usize)> = Vec::new();
+    if text.contains("'''") {
+        let breaks = text.match_indices('\n');
+        closers.extend(breaks.filter_map(|(i, _)| Some((i, quotes(i + 1)?))));
+    }
+    let multiline = |i: usize| {
+        let rest = text[i..].strip_prefix("'''")?.as_bytes();
+        let open = text.len() - rest.len();
+        let open = open + rest.iter().take_while(|c| b" \t\r\x0c".contains(c)).count();
+        let after = closers.partition_point(|c| c.0 <= open);
+        closers.get(after).filter(|_| b.get(open) == Some(&b'\n'))
+    };
+    // A string ends on its line; with a `''` left open, at the last of these.
+    let string = |i: usize| {
+        let (mut j, mut pair) = (i + 1, None);
+        loop {
+            match b.get(j) {
+                Some(b'\'') if b.get(j + 1) == Some(&b'\'') => {
+                    pair = Some(j + 1);
+                    j += 2;
+                }
+                Some(b'\'') => return Some(j + 1),
+                Some(b'\n') | None => return pair,
+                _ => j += 1,
+            }
+        }
+    };
+    let mut out = Vec::new();
+    // No `}` or no `*)` is left.
+    let (mut no_brace, mut no_star) = (false, false);
+    let close = |from: usize, close: &str, none: &mut bool| {
+        let end = (!*none).then(|| text[from..].find(close)).flatten();
+        *none = end.is_none();
+        end.map(|p| from + p + close.len())
+    };
+    let mut i = 0;
+    while let Some(at) = text[i..].find(['\'', '{', '(', '/']) {
+        i += at;
+        let rest = &text[i..];
+        let end = if rest.starts_with('\'') {
+            multiline(i).map(|c| c.1).or_else(|| string(i))
+        } else if rest.starts_with('{') {
+            close(i, "}", &mut no_brace)
+        } else if rest.starts_with("(*") {
+            close(i + 2, "*)", &mut no_star)
+        } else if rest.starts_with("//") {
+            Some(i + rest.find('\n').unwrap_or(rest.len()))
+        } else {
+            None
+        };
+        out.extend(end.map(|end| (i, end)));
+        i = end.unwrap_or(i + 1);
+    }
+    out
+}
+
 /// `_pascal_strip_comments`: comments and string contents blanked; newlines and the quotes kept.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
-    for (s, e) in TOKEN.find_all_string_index(text, -1) {
+    for (s, e) in tokens(&mask(text)) {
         out.push_str(&text[last..s]);
         let tok = &text[s..e];
         let blank = |t: &str, out: &mut String| {
@@ -251,13 +315,13 @@ fn split_bases(s: &str) -> Vec<String> {
 }
 
 /// The end of a type body, and the offset and the name's range of each method.
-type TypeBody = (usize, Vec<(usize, std::ops::Range<usize>)>);
+type TypeBody = (usize, Vec<(usize, Range<usize>)>);
 
 /// `_pascal_type_body`: the end of the type body that starts at `start` of the masked `text`, and
 /// the offset and the name's range of each method it declares, not those of a type nested in it.
-/// `None` for a body with no `end;` in the text, and for one with a second header of `name`: the
-/// two branches of an `$IFDEF` share the body after them.
-fn type_body(text: &str, start: usize, name: &str) -> Option<TypeBody> {
+/// `Err` with the bytes read for a body with no `end;` in the text, and for one with a second
+/// header of `name`: the two branches of an `$IFDEF` share the body after them.
+fn type_body(text: &str, start: usize, name: &str) -> std::result::Result<TypeBody, usize> {
     let mut depth = 1;
     let mut methods = Vec::new();
     let mut pos = start;
@@ -274,52 +338,80 @@ fn type_body(text: &str, start: usize, name: &str) -> Option<TypeBody> {
         } else if m[4].is_some() {
             depth -= 1;
             if depth == 0 {
-                let (_, e) = END_SEMI.raw().find_string_index(&text[s..])?;
-                return Some((s + e, methods));
+                return match END_SEMI.raw().find_string_index(&text[s..]) {
+                    Some((_, e)) => Ok((s + e, methods)),
+                    None => Err(text[s..].find(';').map_or(text.len(), |e| s + e) - start),
+                };
             }
         } else if m[1].is_some_and(|(a, b)| text[at + a..at + b].eq_ignore_ascii_case(name)) {
-            return None;
+            return Err(pos - start);
         } else if !NO_TYPE_BODY.raw().match_string(&text[pos..])
             && !CONSTRAINT.raw().match_string(&text[pos..])
         {
             depth += 1;
         }
     }
-    None
+    Err(text.len() - start)
 }
 
-/// `_pascal_find_body`: the balanced `begin ... end` after `start`, `(0, 0)` without a `begin`.
-fn find_body(text: &str, start: usize) -> (usize, usize) {
-    // `text` is masked; slices keep the start-of-text context of the old per-call slices.
-    let Some((_, e)) = BEGIN.raw().find_string_index(&text[start..]) else {
-        return (0, 0);
-    };
-    let body_start = start + e;
-    let sub = &text[body_start..];
-    let mut depth = 1;
-    let mut pos = 0;
-    // Lazily, as Python's `finditer`: stop at the matching `end`.
-    while let Some((s, e)) = BEGIN_END.raw().find_string_index_at(sub, pos) {
-        if gostd::strings::to_lower(&sub[s..e]) == "end" {
-            depth -= 1;
-            if depth == 0 {
-                return (body_start, body_start + s);
+/// The `begin` after which [`Blocks::body`] starts a body, and the place of its `end`.
+struct Blocks(Vec<(usize, usize)>);
+
+impl Blocks {
+    /// The blocks of the masked `text`, in order; one with no `end` reaches the end of the text.
+    fn new(text: &str) -> Blocks {
+        let mut blocks = Vec::new();
+        // The open blocks; `None` for one that no `begin` opens.
+        let mut open: Vec<Option<usize>> = Vec::new();
+        for (s, e) in BEGIN_END.raw().find_all_string_index(text, -1) {
+            let word = &text[s..e];
+            if word.eq_ignore_ascii_case("end") {
+                if let Some(Some(i)) = open.pop() {
+                    let (_, end): &mut (usize, usize) = &mut blocks[i];
+                    *end = s;
+                }
+            } else if word.eq_ignore_ascii_case("begin") {
+                open.push(Some(blocks.len()));
+                blocks.push((e, text.len()));
+            } else {
+                open.push(None);
             }
-        } else {
-            depth += 1;
         }
-        pos = e;
+        Blocks(blocks)
     }
-    (body_start, text.len())
+
+    /// `_pascal_find_body`: the balanced `begin ... end` after `start`; empty without a `begin`.
+    fn body(&self, start: usize) -> Range<usize> {
+        let i = self.0.partition_point(|b| b.0 <= start);
+        self.0.get(i).map_or(0..0, |&(s, e)| s..e)
+    }
 }
 
-/// The routine of an implementation header: its node, line, body text, owner and lowercase name.
+/// The routine of an implementation header: its node, line, body, owner and lowercase name.
 struct Rec {
     id: String,
     line: i64,
-    body: String,
+    body: Range<usize>,
     container: String,
     name: String,
+}
+
+/// How much of the bodies of a file is read more than once: a header with no `begin` of its own
+/// (a `forward` one, or one around a nested routine) takes the next body, as upstream.
+const SHARED_BODIES: usize = 1 << 20;
+
+/// Empties the bodies past [`SHARED_BODIES`]. The header nearest to a body keeps it.
+fn limit_bodies(recs: &mut [Rec]) {
+    let (mut first, mut left) = (usize::MAX, SHARED_BODIES);
+    for r in recs.iter_mut().rev().filter(|r| !r.body.is_empty()) {
+        // What the headers below read of it.
+        let again = r.body.end.saturating_sub(first.max(r.body.start));
+        first = first.min(r.body.start);
+        match left.checked_sub(again) {
+            Some(n) => left = n,
+            None => r.body = 0..0,
+        }
+    }
 }
 
 /// `_resolve_pascal_callee_factory`: the routine a call from a routine to `name` binds to inside
@@ -486,13 +578,8 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let file_id = make_id(&[rel]);
     add_node(&mut res, &file_id, &gostd::filepath::base(rel), 1);
     let stripped = strip_comments(&raw);
-    let lineno = |off: usize| {
-        stripped.as_bytes()[..off]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count() as i64
-            + 1
-    };
+    let breaks: Vec<usize> = stripped.match_indices('\n').map(|(i, _)| i).collect();
+    let lineno = |off: usize| breaks.partition_point(|&i| i < off) as i64 + 1;
 
     let mut module_id = file_id.clone();
     if let Some(m) = MODULE.find_submatch_index(&stripped) {
@@ -519,10 +606,19 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     let masked = mask(&stripped);
     let mut impl_types: Vec<(usize, usize)> = Vec::new();
     let mut pos = 0;
-    while let Some(m) = TYPE_HEADER
-        .raw()
-        .find_submatch_index(masked[pos..].as_bytes())
-    {
+    // What the types with no known end read: each to the end of the section, which is quadratic.
+    let mut left = (1 << 18).max(8 * masked.len());
+    loop {
+        // A type of the interface, and its header, end before the implementation.
+        let limit = if pos < imp_off { imp_off } else { masked.len() };
+        let header = TYPE_HEADER.raw();
+        let Some(m) = header.find_submatch_index(masked[pos..limit].as_bytes()) else {
+            if limit == masked.len() {
+                break;
+            }
+            pos = limit;
+            continue;
+        };
         let at = |g: usize| grp(&stripped[pos..], &m, g);
         let (hs, he) = (pos + m[0].unwrap().0, pos + m[0].unwrap().1);
         let suffix = NO_TYPE_BODY
@@ -549,9 +645,13 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
             pos = he + s[0].unwrap().1;
             continue;
         }
-        // A type of the interface ends before the implementation.
-        let limit = if hs < imp_off { imp_off } else { masked.len() };
-        let body = type_body(&masked[..limit], he, type_name);
+        let body = if left == 0 {
+            None
+        } else {
+            let body = type_body(&masked[..limit], he, type_name);
+            body.inspect_err(|read| left = left.saturating_sub(*read))
+                .ok()
+        };
         if hs >= imp_off {
             // Of a body with no known end no line is known to be a routine header.
             let end = body.as_ref().map_or(limit, |b| b.0);
@@ -570,7 +670,7 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
     }
 
     // Implementation headers.
-    let imp_masked = mask(imp);
+    let blocks = Blocks::new(&mask(imp));
     let mut recs: Vec<Rec> = Vec::new();
     for m in IMPL_HEADER.find_all_submatch_index(imp, -1) {
         let (s, e) = m[0].unwrap();
@@ -604,15 +704,10 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
         let id = make_id(&[rel, qual]);
         add_node(&mut res, &id, &label, n);
         add_edge(&mut res, &container, &id, rel_kind, n);
-        let (bs, be) = find_body(&imp_masked, e);
         recs.push(Rec {
             id,
             line: n,
-            body: if bs > 0 {
-                imp[bs..be].to_string()
-            } else {
-                String::new()
-            },
+            body: blocks.body(e),
             container,
             name,
         });
@@ -620,20 +715,19 @@ pub(crate) fn extract_pascal(rel: &str, src: &[u8]) -> Result {
 
     // Calls inside the file; a name it cannot place goes to `pascal_resolve` (`raw_calls`).
     let callees = Callees::new(&recs, &res.edges, &module_id);
+    limit_bodies(&mut recs);
     let mut seen_calls: HashSet<(String, String)> = HashSet::default();
     for r in &recs {
-        for m in CALL.find_all_submatch_index(&r.body, -1) {
+        let body = &imp[r.body.clone()];
+        let first = lineno(imp_off + r.body.start);
+        for m in CALL.find_all_submatch_index(body, -1) {
             let s = m[0].unwrap().0;
-            let name = grp(&r.body, &m, 1);
+            let name = grp(body, &m, 1);
             let name = lower(name.rsplit('.').next().unwrap_or(name));
             if KEYWORDS.contains(&name.as_str()) {
                 continue;
             }
-            let n = r.line
-                + r.body.as_bytes()[..s]
-                    .iter()
-                    .filter(|&&b| b == b'\n')
-                    .count() as i64;
+            let n = r.line + lineno(imp_off + r.body.start + s) - first;
             match callees.resolve(&r.id, &name) {
                 Some(t) if t == r.id => {}
                 Some(t) => {
