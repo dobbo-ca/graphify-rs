@@ -3409,11 +3409,12 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> R
     )
 }
 
-/// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`).
+/// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`), a name that git
+/// C-quoted (`core.quotePath`) as it is.
 pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
     r.split(b'\n')
         .map_while(Result::ok)
-        .map(|line| trim_space(&go_lossy(&line)).to_string())
+        .map(|line| super::prs::unquote(trim_space(&go_lossy(&line))))
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -3494,7 +3495,8 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
                     .to_string(),
             ));
         }
-        w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
+        let listed = super::prs::clean(&files.join(", "));
+        w!(stdout, "changed files (from git): {listed}\n")?;
     }
     let opts = query::AffectedOptions { depth, relations };
     let report = affected_text(&g, &files, &seeds, &opts);
@@ -3657,6 +3659,8 @@ fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     cmd.args(off).args([
         "diff",
         "--name-only",
+        // not C-quoted
+        "-z",
         "--no-ext-diff",
         "--ignore-submodules=dirty",
         "HEAD",
@@ -3670,10 +3674,10 @@ fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    trim_space(&go_lossy(&out.stdout))
-        .split('\n')
+    out.stdout
+        .split(|&b| b == 0)
         .filter(|l| !l.is_empty())
-        .map(str::to_string)
+        .map(go_lossy)
         .collect()
 }
 
