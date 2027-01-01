@@ -1,7 +1,7 @@
 //! Upstream `export.py` `backup_if_protected`: a dated copy of a graph that cost model calls or
 //! hand work, before a run replaces it (#1028, D-1291).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -11,7 +11,7 @@ use gostd::json::Value;
 use super::save_result::civil_from_days;
 use super::semantic::has_layer;
 use super::{Error, Out};
-use crate::fsutil::write_atomic;
+use crate::fsutil::write_file_atomic;
 
 /// Upstream `_BACKUP_ARTIFACTS`.
 const ARTIFACTS: [&str; 7] = [
@@ -77,9 +77,7 @@ fn copy(out: &Path, to: &Path) -> io::Result<(usize, Vec<&'static str>)> {
             continue;
         }
         // Through a rename: a link at the destination is replaced, not written through.
-        let done = File::open(&src).and_then(|mut f| {
-            write_atomic(&to.join(name), 0o644, |w| io::copy(&mut f, w).map(|_| ()))
-        });
+        let done = fs::read(&src).and_then(|data| write_file_atomic(&to.join(name), &data, 0o644));
         match done {
             Ok(()) => copied += 1,
             Err(_) => failed.push(name),

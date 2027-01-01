@@ -1,5 +1,7 @@
 //! #1028 (D-1291): the dated copy of a semantic or curated graph before it is replaced.
 
+#![allow(clippy::disallowed_methods)] // one directory, in any order
+
 mod common;
 
 use std::fs;
