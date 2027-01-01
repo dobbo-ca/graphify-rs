@@ -388,3 +388,13 @@ fn test_julia_method_of_an_imported_base_name_d402() {
         assert!(calls.is_empty(), "{import}: {calls:?}");
     }
 }
+
+/// Each statement read the rest of its line when that held a `.:`.
+#[test]
+fn test_julia_import_operator_ends_at_the_statement() {
+    let (labels, _) = one("using A, B; using C; import Base.:+; x = 1\n");
+    assert_eq!(labels, ["A", "B", "Base.:+", "C", "t.jl"], "{labels:?}");
+    let src = format!("{} .:\n", "using a,b;".repeat(300));
+    let r = crate::extract::file_from_bytes("t.jl", src.as_bytes());
+    assert_eq!(r.edges.len(), 600);
+}

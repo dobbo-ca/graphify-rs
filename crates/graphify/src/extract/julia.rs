@@ -29,6 +29,7 @@ pub(crate) fn extract_julia(rel: &str, src: &[u8]) -> Option<Result> {
             b: &mut b,
             src,
             bodies: Vec::new(),
+            import_text: (0, 0, false),
         };
         let file_id = j.b.file_id.clone();
         j.walk(root, &file_id);
@@ -61,6 +62,8 @@ struct Julia<'a, 't> {
     src: &'a [u8],
     /// (definition id, body node, body is a short function's right side).
     bodies: Vec<(String, Node<'t>, bool)>,
+    /// Where the text [`Julia::imports`] read last starts and ends, and whether it holds `.:`.
+    import_text: (usize, usize, bool),
 }
 
 impl<'t> Julia<'_, 't> {
@@ -400,17 +403,27 @@ impl<'t> Julia<'_, 't> {
         let loc = line(n);
         // A quoted operator (`Base.:+`, `Base.:(==)`) parses as one `scoped_identifier` upstream,
         // but this grammar leaves it as ERROR nodes whose shape depends on what follows, so a
-        // statement whose line holds `.:` is read from its text instead.
+        // statement with `.:` before the next `;` or the end of the line is read from its text
+        // instead. That text is read once: a second statement in it has no names of its own.
         let start = n.start_byte() as usize;
-        let end = self.src[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(self.src.len(), |i| start + i);
-        let text = std::str::from_utf8(&self.src[start..end]).unwrap_or_default();
-        if text.contains(".:") {
-            for name in op_import_names(text) {
-                self.import_node(scope, &name, loc);
+        let (from, to, mut op) = self.import_text;
+        if !(from..to).contains(&start) {
+            let mut depth = 0i32;
+            let end = self.src[start..].iter().position(|&b| {
+                depth += i32::from(b == b'(') - i32::from(b == b')');
+                b == b'\n' || (b == b';' && depth <= 0)
+            });
+            let end = end.map_or(self.src.len(), |i| start + i);
+            let text = std::str::from_utf8(&self.src[start..end]).unwrap_or_default();
+            op = text.contains(".:");
+            self.import_text = (start, end, op);
+            if op {
+                for name in op_import_names(text) {
+                    self.import_node(scope, &name, loc);
+                }
             }
+        }
+        if op {
             return;
         }
         // The grammar here has no `scoped_identifier`: `Base.Threads` is an `import_path` like
