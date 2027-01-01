@@ -1,4 +1,5 @@
-//! D-523: `update` and `cluster-only` refresh the pages graphify made (#375).
+//! D-523, D-1320: the pages follow graph.json, and `graph.html` is written when missing (#375,
+//! #1059).
 
 mod common;
 
@@ -24,10 +25,8 @@ fn update_and_cluster_only_refresh_only_our_pages() {
     let own = out.join("own-callflow.html");
     let read = |p: &std::path::Path| fs::read_to_string(p).expect("page");
 
-    // None is created.
-    write(&t.join("e.py"), "def first_added():\n    pass\n");
-    run(&["update", "."]);
-    assert!(!html.exists() && !flow.exists());
+    // `graph.html` is written when missing; a call-flow page never.
+    assert!(html.exists() && !flow.exists());
 
     run(&["export", "html", "."]);
     run(&[
@@ -225,4 +224,103 @@ fn cluster_only_takes_no_hulls() {
     assert_ne!(on, off);
     assert_eq!(run(&["cluster-only", "."]), on);
     assert_eq!(run(&["cluster-only", ".", "--no-hulls"]), off);
+}
+
+/// D-1320, D-1322: which runs write a missing `graph.html`, and what `--no-viz` and the limit do.
+#[test]
+fn a_missing_graph_page_is_written_unless_turned_off() {
+    let t = TempDir::new();
+    write(&t.join("a.py"), "def a():\n    b()\n\ndef b():\n    a()\n");
+    write(&t.join("c.py"), "def c():\n    d()\n\ndef d():\n    c()\n");
+    let run = |args: &[&str], limit: &str| {
+        let env = [
+            ("GRAPHIFY_VIZ_NODE_LIMIT", limit),
+            ("GRAPHIFY_MTIME_GRANULARITY_MS", "0"),
+        ];
+        let r = run_in(t.path(), args, &env);
+        assert_eq!(r.code, Some(0), "{args:?}: {}", r.stderr);
+        r
+    };
+    let html = t.join("graphify-out/graph.html");
+    run(&["build", ".", "--no-viz"], "");
+    assert!(!html.exists());
+    run(&["update", ".", "--no-viz"], "");
+    assert!(!html.exists());
+    // Nothing changed: the page is written all the same.
+    run(&["update", "."], "");
+    assert!(html.exists());
+    run(&["update", "."], "0");
+    assert!(!html.exists());
+    run(&["build", "."], "0");
+    run(&["cluster-only", "."], "-1");
+    assert!(!html.exists());
+    run(&["cluster-only", "."], "x");
+    assert!(html.exists());
+    run(&["build", ".", "--no-viz"], "");
+    assert!(!html.exists());
+    // A limit below the graph shows communities.
+    run(&["build", "."], "2");
+    assert!(
+        common::read(&html).contains("AGGREGATED") || common::read(&html).contains("member_count")
+    );
+
+    // A user's own page stays, whatever the run.
+    fs::write(&html, "mine").expect("own");
+    for limit in ["", "0"] {
+        run(&["build", "."], limit);
+        run(&["update", "."], limit);
+        run(&["cluster-only", ".", "--no-viz"], limit);
+        assert_eq!(common::read(&html), "mine");
+    }
+    // A link with no target is not written through.
+    #[cfg(unix)]
+    {
+        fs::remove_file(&html).expect("unlink");
+        std::os::unix::fs::symlink(t.join("gone.html"), &html).expect("symlink");
+        run(&["build", "."], "");
+        assert!(html.is_symlink() && !t.join("gone.html").exists());
+    }
+    // A page that cannot be written does not fail the run.
+    fs::remove_file(&html).expect("unlink");
+    write(&t.join("graphify-out/.graphify_labels.json"), "not json");
+    let r = run(&["build", "."], "");
+    assert!(r.stderr.contains("graph.html not written"), "{}", r.stderr);
+    assert!(!html.exists());
+}
+
+/// D-1321: a refresh keeps the limit of a Canvas page.
+#[test]
+fn a_refresh_keeps_the_limit_of_a_canvas_page() {
+    let t = TempDir::new();
+    // Two files, so two communities at least: one community has no page at the default limit.
+    for file in ["a.py", "b.py"] {
+        let funcs: String = (0..2600)
+            .map(|i| format!("def f{i}():\n    pass\n"))
+            .collect();
+        write(&t.join(file), &funcs);
+    }
+    let run = |args: &[&str], limit: &str| {
+        let env = [
+            ("GRAPHIFY_VIZ_NODE_LIMIT", limit),
+            ("GRAPHIFY_MTIME_GRANULARITY_MS", "0"),
+        ];
+        let r = run_in(t.path(), args, &env);
+        assert_eq!(r.code, Some(0), "{args:?}: {}", r.stderr);
+    };
+    let html = t.join("graphify-out/graph.html");
+    let large = || common::read(&html).contains(r#"data-graphify-node-limit="20000""#);
+    run(&["build", "."], "");
+    assert!(common::read(&html).contains("vis-network"));
+    // Nothing changed, a higher limit: the Canvas page.
+    run(&["update", "."], "20000");
+    assert!(large());
+    // A change with no variable set keeps it.
+    write(&t.join("e.py"), "def later_added():\n    pass\n");
+    run(&["update", "."], "");
+    assert!(large());
+    run(&["cluster-only", "."], "");
+    assert!(large());
+    // A run that changes nothing leaves it as it is.
+    run(&["update", "."], "");
+    assert!(large());
 }

@@ -109,3 +109,59 @@ fn html_hulls_toggle_and_legend_groups() {
     assert!(html.contains("enableLegendGrouping(legendEl, toggleAllCommunities);"));
     assert!(html.contains(r"label.split(/\s+/, 2)"));
 }
+
+/// D-1321: over 5000 nodes within a higher limit the page is the Canvas one. No string of the
+/// graph is markup in it, and its script asks nothing of a network and parses no HTML.
+#[test]
+fn a_large_graph_within_the_limit_is_a_canvas_page() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let bad = "</script><img src=x onerror=alert(1)><!--@@payload@@";
+    let mut nodes: Vec<String> = (0..5000)
+        .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}","community":{}}}"#, i % 3))
+        .collect();
+    nodes.push(format!(
+        r#"{{"id":"{bad}","label":"{bad}","community":0,"community_name":"{bad}","source_file":"{bad}","file_type":"{bad}"}}"#
+    ));
+    fs::write(
+        p("graph.json"),
+        format!(
+            r#"{{"nodes":[{}],"links":[{{"source":"{bad}","target":"n1","relation":"{bad}","confidence":"{bad}"}}],
+            "hyperedges":[{{"id":"h","label":"{bad}","nodes":["{bad}","n1"]}}]}}"#,
+            nodes.join(",")
+        ),
+    )
+    .unwrap();
+    let out = p("graph.html");
+    let page = |limit| {
+        let done = html_from_json(&p("graph.json"), &p("none"), &out, limit, None).unwrap();
+        (done, fs::read_to_string(&out).unwrap())
+    };
+    let (done, html) = page(6000);
+    assert_eq!(done, Html::Full);
+    assert!(html.contains(r#"data-graphify-node-limit="6000""#));
+    assert!(html.contains("5,001 nodes &middot; 1 edges &middot; 3 communities"));
+    assert!(!html.contains("<img") && !html.contains("<!--"));
+    assert_eq!(html.matches("</script>").count(), 4);
+    assert!(html.contains(r"\u003c/script\u003e"));
+    for no in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacent",
+        "document.write",
+        "eval(",
+        "fetch(",
+        "XMLHttpRequest",
+        "WebSocket",
+        "sendBeacon",
+        "http://",
+        "https://",
+    ] {
+        assert!(!crate::export::HTML_LARGE_PAGE.contains(no), "{no}");
+    }
+
+    // The same graph at the default limit shows communities.
+    let (done, html) = page(5000);
+    assert!(matches!(done, Html::Aggregated { nodes: 3, .. }));
+    assert!(html.contains("vis-network"));
+}

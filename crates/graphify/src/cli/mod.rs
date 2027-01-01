@@ -250,8 +250,8 @@ fn usage(stdout: Out<'_>) -> Result<(), Error> {
         r#"graphify - code knowledge graph
 
 usage:
-  graphify build [path] [--cargo] [--force] [--no-cluster]   build graph.json + report under <path>/graphify-out (--cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection; --no-dedup keeps semantic concepts that name one entity apart; --max-concurrency N, with --semantic, sends up to N notes at once, default 4; --google-workspace, with --semantic, exports .gdoc/.gsheet/.gslides shortcuts with the gws CLI, also GRAPHIFY_GOOGLE_WORKSPACE=1)
-  graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
+  graphify build [path] [--cargo] [--force] [--no-cluster] [--no-viz]  build graph.json, report and graph.html under <path>/graphify-out (--no-viz skips graph.html and removes ours, as does GRAPHIFY_VIZ_NODE_LIMIT=0; --cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection; --no-dedup keeps semantic concepts that name one entity apart; --max-concurrency N, with --semantic, sends up to N notes at once, default 4; --google-workspace, with --semantic, exports .gdoc/.gsheet/.gslides shortcuts with the gws CLI, also GRAPHIFY_GOOGLE_WORKSPACE=1)
+  graphify update [path] [--cargo] [--force] [--no-cluster] [--no-viz]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
   (update --history also adds the new graph to graphify-out/history.json)
   graphify history <stats|timeline|as-of|at-commit|cite|neighbors|export-sqlite|ingest>  query the graph's history (`graphify history` lists the options)
   (build and update take [--no-dedup] [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
@@ -259,7 +259,7 @@ usage:
   (graphify <dir> and graphify extract <dir> are build with the same options; --code-only calls no model and keeps the semantic layer)
   (before build, update, watch or cluster-only replaces a semantic graph or one with named communities, they copy it to graphify-out/<YYYY-MM-DD>/; GRAPHIFY_NO_BACKUP=1 turns this off)
   graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P] [--no-viz] [--no-hulls]  cluster graph.json again, keeping the community ids
-  graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)
+  graphify watch [path] [--no-viz]  rebuild incrementally as files change (Ctrl-C to stop)
   graphify hook <install|uninstall|status> [path]  manage git hooks that update the graph after commits
   graphify hook-guard search   Claude Code PreToolUse hook: reads the tool call on stdin and points a code search at the graph; always exits 0
   graphify install [--uninstall] [--platform P]  copy the graphify skill into ~/.claude/skills (Claude Code; $CLAUDE_CONFIG_DIR/skills when set), or where agent P (codex, opencode, copilot, aider, ...; --help lists all) reads skills

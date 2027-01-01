@@ -203,7 +203,7 @@ fn hook_script_quotes_exe_path() {
     // D-320: one single-quoted `sh` word, so `$`, backticks and quotes in the path stay text.
     let exe = "/tmp/a $(b) `c` 'd'/é/graphify";
     for h in MANAGED_GIT_HOOKS {
-        let got = hook_script(h, exe, "");
+        let got = hook_script(h, exe, "", None);
         let want = r#"graphify-hook '/tmp/a $(b) `c` '\''d'\''/é/graphify' "$PWD""#;
         assert!(got.contains(want), "{h}: {got}");
     }
@@ -399,7 +399,7 @@ fn hook_root(repo: &TempDir, hook: &Path, cwd: &Path, git_dir: &Path) -> String 
     let stub = repo.join("stub.sh");
     write_exec(&stub, b"#!/bin/sh\nprintf %s \"$2\" > \"$0.out\"\n");
     let exe = stub.to_str().unwrap_or_else(|| panic!("utf8 path"));
-    let block = hook_script("post-commit", exe, "");
+    let block = hook_script("post-commit", exe, "", None);
     write_exec(hook, format!("#!/bin/sh\n{block}").as_bytes());
     let _ = std::fs::remove_file(repo.join("stub.sh.out"));
     let st = std::process::Command::new("/bin/sh")

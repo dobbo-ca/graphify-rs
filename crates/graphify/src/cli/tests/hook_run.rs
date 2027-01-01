@@ -40,7 +40,7 @@ impl Repo {
         let stub = self.tmp.join("stub.sh");
         write_exec(&stub, b"#!/bin/sh\necho \"$1 $2\" >>\"$0.out\"\n");
         for h in which {
-            let block = hook_script(h, stub.to_str().unwrap(), sub);
+            let block = hook_script(h, stub.to_str().unwrap(), sub, None);
             write_exec(
                 &self.root.join(".git/hooks").join(h),
                 format!("#!/bin/sh\n{block}").as_bytes(),
@@ -180,7 +180,7 @@ fn the_commit_does_not_wait_and_a_busy_rebuild_runs_again() {
         &stub,
         b"#!/bin/sh\necho \"$1\" >>\"$0.out\"\nwhile [ ! -e \"${0%/*}/go\" ]; do sleep 0.02; done\n",
     );
-    let block = hook_script("post-commit", stub.to_str().unwrap(), "");
+    let block = hook_script("post-commit", stub.to_str().unwrap(), "", None);
     write_exec(
         &r.root.join(".git/hooks/post-commit"),
         format!("#!/bin/sh\n{block}").as_bytes(),
@@ -385,7 +385,7 @@ fn hooks_that_cannot_take_a_shell_block_are_left_alone() {
         write_exec(&hooks.join(h), body.as_bytes());
     }
     // The end line removed: a later `update ... || true` of the user's must not end the block.
-    let cut = hook_script("post-commit", "x", "").replace(&format!("{HOOK_END}\n"), "");
+    let cut = hook_script("post-commit", "x", "", None).replace(&format!("{HOOK_END}\n"), "");
     assert_eq!(
         block_span(format!("#!/bin/sh\n{cut}npm update x || true\n").as_bytes()),
         None
@@ -493,7 +493,7 @@ fn a_moved_graphify_is_looked_up_on_path() {
     let r = Repo::new();
     r.graph_dir(&r.root);
     let gone = r.tmp.join("gone/graphify");
-    let block = hook_script("post-commit", gone.to_str().unwrap(), "");
+    let block = hook_script("post-commit", gone.to_str().unwrap(), "", None);
     write_exec(
         &r.root.join(".git/hooks/post-commit"),
         format!("#!/bin/sh\n{block}").as_bytes(),
@@ -542,7 +542,7 @@ fn the_rebuild_is_niced_limited_and_frees_its_lock() {
         &stub,
         b"#!/bin/sh\necho \"$GRAPHIFY_REBUILD_TIMEOUT\" >>\"$0.out\"\nexit 1\n",
     );
-    let block = hook_script("post-commit", stub.to_str().unwrap(), "");
+    let block = hook_script("post-commit", stub.to_str().unwrap(), "", None);
     write_exec(
         &r.root.join(".git/hooks/post-commit"),
         format!("#!/bin/sh\n{block}").as_bytes(),

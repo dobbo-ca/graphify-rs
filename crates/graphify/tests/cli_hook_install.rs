@@ -133,3 +133,45 @@ fn the_merge_line_reads_graphify_out_as_build_does() {
         );
     }
 }
+
+/// D-1323: `viz_node_limit` of `.graphifyrc` reaches the hooks, and `hook status` sees a change.
+#[test]
+fn hook_install_puts_the_viz_limit_of_the_rc_in_the_hooks() {
+    let d = TempDir::new();
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["config", "core.hooksPath", ".git/hooks"]);
+    let hook = || common::read(&d.join(".git/hooks/post-commit"));
+    let run = |verb: &str| {
+        let r = run_in(d.path(), &["hook", verb], &[]);
+        assert_eq!(r.code, Some(0), "{verb}: {}", r.stderr);
+        r
+    };
+    let stale = |limit: &str| {
+        let out = run("status").stdout;
+        assert!(
+            out.contains(&format!(
+                "post-commit: installed (out of date: hook has limit {limit}"
+            )),
+            "{out}"
+        );
+    };
+    run("install");
+    assert!(!hook().contains("GRAPHIFY_VIZ_NODE_LIMIT"));
+    d.write(".graphifyrc", "viz_node_limit = 0\n");
+    stale("unset");
+    run("install");
+    assert!(
+        hook().contains(r#"export GRAPHIFY_VIZ_NODE_LIMIT="${GRAPHIFY_VIZ_NODE_LIMIT:-0}""#),
+        "{}",
+        hook()
+    );
+    assert!(run("status").stdout.contains("post-commit: installed\n"));
+    d.write(".graphifyrc", "viz_node_limit = 9000\n");
+    stale("0");
+    // With no key, as upstream, the line in the hook is not a difference.
+    d.write(".graphifyrc", "");
+    assert!(run("status").stdout.contains("post-commit: installed\n"));
+    d.write(".graphifyrc", "viz_node_limit = -1\n");
+    assert!(run("install").stderr.contains("non-negative integer"));
+    assert!(!hook().contains("GRAPHIFY_VIZ_NODE_LIMIT"));
+}

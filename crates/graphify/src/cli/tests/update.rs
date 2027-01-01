@@ -235,6 +235,7 @@ fn test_refused_shrink_aborts_all_outputs() {
             &SemanticOpts::default(),
             force,
             false,
+            false,
             Default::default(),
             false,
             "",
