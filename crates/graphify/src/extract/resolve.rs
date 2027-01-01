@@ -1342,19 +1342,31 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     drop(targets);
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
-    let mut in_body: HashSet<Key2> = HashSet::default();
+    let mut in_body: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
     let mut py_imps: HashMap<&str, &[Imp]> = HashMap::default();
+    let mut py_plain: HashMap<(&str, &str), Vec<&Imp>> = HashMap::default();
     let mut classes: HashSet<&str> = HashSet::default();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
                 reexports.entry(k2(&r.file, &a.local)).or_default().push(a);
             } else {
-                in_body.insert(k2(&r.file, &a.local));
+                let all = in_body.entry(k2(&r.file, &a.local)).or_default();
+                // Each test function of a file can have the same import.
+                let same = |b: &&ImportAlias| b.spec == a.spec && b.imported == a.imported;
+                if all.len() < MAX_NAMESAKES && !all.iter().any(same) {
+                    all.push(a);
+                }
             }
         }
         if has_ext(&r.file, ".py") {
             py_imps.insert(&r.file, &r.imps);
+            for im in r.imps.iter().filter(|im| !im.from_import) {
+                let root = im.spec.split('.').next().filter(|_| im.binds.is_empty());
+                for name in root.into_iter().chain(im.binds.iter().map(String::as_str)) {
+                    py_plain.entry((&r.file, name)).or_default().push(im);
+                }
+            }
             let not_fn = r.nodes.iter().filter(|n| !n.label.ends_with(')'));
             classes.extend(not_fn.map(|n| n.id.as_str()));
         }
@@ -1402,6 +1414,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         nested: &nested,
         classes: &classes,
         imps: &py_imps,
+        plain: &py_plain,
         objects: &py_objects,
         root_names: &OnceLock::new(),
         followed: &Mutex::default(),
@@ -1766,6 +1779,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         let mut py_outside: HashMap<(Text, Text, bool), bool> = HashMap::default();
         // The modules that the imports of a name are from, unless one can pass any class on.
         let mut py_stems: HashMap<String, Option<HashSet<&str>>> = HashMap::default();
+        // The classes that the imports of a `uses` reference bind.
+        let mut py_used: HashMap<Text, Vec<String>> = HashMap::default();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::default();
@@ -1818,16 +1833,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             }
             // D-248: the one imported class or constant of another file; never a stub.
             if t.relation == "uses" && has_ext(&t.file, ".py") {
-                let mut hits: Vec<String> = (t.qual.split(' '))
-                    .filter_map(|from| from.split_once(':'))
-                    .filter(|(_, name)| !name.starts_with('_'))
-                    .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
-                    .filter(|id| {
-                        classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
-                    })
-                    .collect();
-                hits.sort_by(Ord::cmp);
-                hits.dedup();
+                let hits = py_used.entry(t.qual).or_insert_with(|| {
+                    let mut hits: Vec<String> = (t.qual.split(' '))
+                        .filter_map(|from| from.split_once(':'))
+                        .filter(|(_, name)| !name.starts_with('_'))
+                        .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
+                        .filter(|id| {
+                            classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
+                        })
+                        .collect();
+                    hits.sort_by(Ord::cmp);
+                    hits.dedup();
+                    hits
+                });
                 if let [tgt] = hits.as_slice() {
                     out.py_uses.push(Edge {
                         source: t.from_id,
@@ -2979,6 +2997,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         anon: &anon,
         arities: &arities,
         py_fixtures: &py_fixtures,
+        py_passed: Mutex::default(),
         py_props: &py_props,
         py_rebound: &py_rebound,
         abs_go: &abs_go,
@@ -4973,7 +4992,7 @@ impl RsCrates {
         let rank = |on: char| order.find(on).unwrap_or(3);
         let m = label.split_once('.').map_or("", |(_, m)| m);
         if let Some(last) = inherent.iter().map(|on| rank(*on)).max()
-            && self.default_impls(ty, m).any(|(tr, files)| {
+            && self.default_impls(ty, m).iter().any(|(tr, files)| {
                 self.defaults
                     .get(&(tr.to_string(), m.to_string()))
                     .is_some_and(|on| rank(*on) < last)
@@ -5001,10 +5020,8 @@ impl RsCrates {
         // one crate root must lead to both.
         if !own && caller != file {
             if inherent.is_empty()
-                && !impls.iter().any(|i| {
-                    self.in_scope(caller, file, &i.of, corpus)
-                        || self.near_scope(caller, file, &i.of, near, corpus)
-                })
+                && !rs_traits(impls.iter().copied())
+                    .any(|tr| self.trait_seen(caller, file, tr, near, corpus))
             {
                 return false;
             }
@@ -5028,13 +5045,11 @@ impl RsCrates {
         })
     }
 
-    /// The traits with a default method `m` that an `impl` gives the type name `ty`.
-    fn default_impls<'a>(
-        &'a self,
-        ty: &str,
-        m: &str,
-    ) -> impl Iterator<Item = (&'a str, &'a RsImplFiles)> {
+    /// The traits with a default method `m` that an `impl` gives the type name `ty`; none when
+    /// each call would try too many.
+    fn default_impls(&self, ty: &str, m: &str) -> Vec<(&str, &RsImplFiles)> {
         let both = self.implers.get(ty).zip(self.defaulting.get(m));
+        let both = both.filter(|(of, with)| of.len().min(with.len()) <= MAX_TRIED);
         // Whichever are fewer: one type can have thousands of traits, and `m` as well.
         let (few, by_name) = match both {
             Some((of, with)) if of.len() <= with.len() => (Some((of, with)), None),
@@ -5048,7 +5063,11 @@ impl RsCrates {
             with.iter()
                 .filter_map(|tr| Some((tr.as_str(), of.get(tr)?)))
         });
-        few.chain(by_name)
+        let mut all: Vec<_> = few.chain(by_name).take(MAX_NAMESAKES + 1).collect();
+        if all.len() > MAX_NAMESAKES {
+            all.clear();
+        }
+        all
     }
 
     /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
@@ -5265,10 +5284,9 @@ impl RsCrates {
             };
         if !same
             || self.delegates.contains(id)
-            || !impls.iter().any(|i| {
-                i.on != 'n'
-                    && (i.of.is_empty() || self.trait_seen(caller, file, &i.of, near, corpus))
-            })
+            || !impls.iter().any(|i| i.on != 'n' && i.of.is_empty())
+                && !rs_traits(impls.iter().filter(|i| i.on != 'n'))
+                    .any(|tr| self.trait_seen(caller, file, tr, near, corpus))
         {
             return String::new();
         }
@@ -5293,7 +5311,11 @@ impl RsCrates {
         }
         let mut found = HashSet::default();
         let impls = self.default_impls(ty, name);
-        for (f, tr) in impls.flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr))) {
+        if impls.iter().map(|(_, f)| f.all.len()).sum::<usize>() > MAX_TRIED {
+            return String::new();
+        }
+        for (f, tr) in (impls.iter()).flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr)))
+        {
             let key = (tr.to_string(), name.to_string());
             let Some(ids) = self.default_ids.get(&key) else {
                 continue;
@@ -5320,9 +5342,6 @@ impl RsCrates {
                     [(id, _)] => found.insert(id.clone()),
                     _ => return String::new(),
                 };
-                if found.len() > 1 {
-                    return String::new();
-                }
             }
         }
         match found.len() {
@@ -6431,6 +6450,8 @@ struct Binder<'a, 'j> {
     /// #861: see `Result::py_rebound`.
     py_rebound: &'a HashSet<&'a str>,
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
+    /// A Python file -> the `name=` fixtures whose def it imports.
+    py_passed: Mutex<HashMap<String, Arc<HashSet<&'a str>>>>,
 }
 
 impl<'a, 'j> Binder<'a, 'j> {
@@ -7087,10 +7108,11 @@ impl<'a, 'j> Binder<'a, 'j> {
         // The class and its bases, nearest first.
         let bases = |class| {
             let mut all: Vec<&str> = vec![class];
+            let mut seen: HashSet<&str> = HashSet::from_iter([class]);
             let mut i = 0;
-            while i < all.len() {
-                for p in ids(self.supers, all[i]) {
-                    if !all.contains(&p.as_str()) {
+            while i < all.len() && all.len() < MAX_TRIED {
+                for p in ids(self.supers, all[i]).iter().take(MAX_TRIED) {
+                    if seen.insert(p) {
                         all.push(p);
                     }
                 }
@@ -7118,20 +7140,13 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             // An imported fixture, by name, by star or by the def of its `name=`, is not
             // followed: it hides the farther ones.
-            let imported = self.py.imps.get(file.as_str()).is_some_and(|imps| {
-                (imps.iter()).filter(|im| im.from_import).any(|im| {
-                    self.py.module(&file, &im.spec).is_some_and(|f| {
-                        if im.names.is_empty() {
-                            return self.py_fixtures.contains_key(&k2(&f, name));
-                        }
-                        im.names.iter().any(|n| {
-                            (self.py_fixtures.get(&k2(&f, &format!("\t{n}"))))
-                                .is_some_and(|(_, fixture)| fixture == name)
-                        })
-                    })
-                })
-            });
-            if imported || self.py.reexports.contains_key(&k2(&file, name)) {
+            let stars = self.py.star_files(&file);
+            if stars
+                .iter()
+                .any(|f| self.py_fixtures.contains_key(&k2(f, name)))
+                || self.py_passed(&file).contains(name)
+                || self.py.reexports.contains_key(&k2(&file, name))
+            {
                 return String::new();
             }
             let conftest = |d: &str| match d {
@@ -7147,6 +7162,25 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             file = conftest(&dir);
         }
+    }
+
+    /// The `name=` fixtures that the Python file `file` imports by their def: read once, as each
+    /// test asks.
+    fn py_passed(&self, file: &str) -> Arc<HashSet<&'a str>> {
+        let read = || {
+            let imps = self.py.imps.get(file).into_iter().copied().flatten();
+            let mut all = HashSet::default();
+            for im in imps.filter(|im| im.from_import && !im.names.is_empty()) {
+                let Some(f) = self.py.module(file, &im.spec) else {
+                    continue;
+                };
+                let of = |n| self.py_fixtures.get(&k2(&f, &format!("\t{n}")));
+                all.extend((im.names.iter().filter_map(of)).map(|(_, name)| name.as_str()));
+            }
+            Arc::new(all)
+        };
+        let mut known = (self.py_passed.lock()).unwrap_or_else(PoisonError::into_inner);
+        (known.entry(file.to_string()).or_insert_with(read)).clone()
     }
 
     /// D-261: the method `callee` of the Go variable `name` that a call in r names: of the type
@@ -7242,6 +7276,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// See [`Self::go_method`].
     fn go_promoted(&self, typ: &str, scope: GoScope, callee: &str) -> String {
         let (typ, scope) = self.go_named(typ, scope);
+        let mut tried = 0;
         let mut level = vec![(typ, scope)];
         let mut seen: HashSet<String> = HashSet::default();
         while !level.is_empty() {
@@ -7269,6 +7304,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 hidden |= ["", "+"]
                     .iter()
                     .any(|mark| (self.go_fields).contains_key(&format!("{key}\0{mark}{callee}")));
+                tried += ty.embeds.len();
+                if tried > MAX_TRIED {
+                    continue;
+                }
                 for t in &ty.embeds {
                     let at = GoScope::Dir(path::dir(ty.file), ty.pkg.to_string());
                     let (t, at) = self.go_named(t, at);
@@ -7284,13 +7323,10 @@ impl<'a, 'j> Binder<'a, 'j> {
             if let ([hit], false) = (&hits[..], hidden) {
                 return hit.to_string();
             }
-            if !hits.is_empty() || hidden || unknown {
+            if !hits.is_empty() || hidden || unknown || tried > MAX_TRIED {
                 break;
             }
             seen.extend(count.into_keys());
-            if seen.len() > MAX_TRIED {
-                break;
-            }
             level = next;
         }
         String::new()
@@ -9665,10 +9701,23 @@ impl<'a, 'j> Binder<'a, 'j> {
     }
 }
 
+/// The traits that give a method by `impls`, as many as one call tries.
+fn rs_traits<'i>(impls: impl Iterator<Item = &'i RsImpl>) -> impl Iterator<Item = &'i str> {
+    let mut seen = HashSet::default();
+    (impls.map(|i| i.of.as_str()))
+        .filter(move |of| !of.is_empty() && seen.insert(*of))
+        .take(MAX_NAMESAKES)
+}
+
 /// ponytail: D-1390, what the search for one call passes: the types that a Go type embeds, the
 /// bases of a class, and the overloads of a Kotlin method. Past it the call has no target, or the
 /// one that its name alone gives. A table of the methods of each type if real code needs more.
-const MAX_TRIED: usize = 256;
+pub(super) const MAX_TRIED: usize = 256;
+
+/// ponytail: D-1390, the imports of one name in a Python file (the last ones, which bind it) and
+/// the traits that give a Rust type one method: each call or reference reads them all. Keep the
+/// answer for each name if real code needs more.
+const MAX_NAMESAKES: usize = 32;
 
 /// ponytail: D-1390, the methods that the PHP classes of the corpus take from traits: each is an
 /// entry per class. Past it a class takes none. Look in the traits for each call if real code
@@ -10685,7 +10734,13 @@ fn php_trait_methods<'m>(
     traits: &'m HashMap<String, Vec<String>>,
 ) -> Vec<(&'m str, &'m str, Vec<Text>)> {
     let mut add: Vec<(&str, &str, Vec<Text>)> = Vec::new();
-    for (cls, used) in traits {
+    // The classes that take the most come last: they are the ones to go without.
+    let mut users: Vec<_> = traits.iter().collect();
+    users.sort_by_cached_key(|(cls, used)| {
+        let of = used.iter().filter_map(|t| methods.get(t.as_str()));
+        (of.map(HashMap::len).sum::<usize>(), *cls)
+    });
+    for (cls, used) in users {
         if add.len() >= MAX_TRAIT_METHODS {
             break;
         }
@@ -11215,14 +11270,17 @@ struct Py<'a> {
     owner: &'a HashMap<Text, Text>,
     /// file, name -> the module-level from-imports of the name, in order
     reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
-    /// D-366: file, name -> a function or class body of the file has a from-import of the name.
-    in_body: &'a HashSet<Key2>,
+    /// D-366: file, name -> the from-imports of the name in function and class bodies of the
+    /// file, each once and at most [`MAX_NAMESAKES`].
+    in_body: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
     methods: &'a NamesIn,
     nested: &'a HashSet<Text>,
     /// D-235: the classes, by id.
     classes: &'a HashSet<&'a str>,
     /// D-235: file -> its module-level imports.
     imps: &'a HashMap<&'a str, &'a [Imp]>,
+    /// file, name -> the plain imports that bind the name
+    plain: &'a HashMap<(&'a str, &'a str), Vec<&'a Imp>>,
     /// D-368: (file, name) of each Python module-level name bound once, to an object.
     objects: &'a HashSet<Key2>,
     /// D-366: see [`Py::root_names`].
@@ -11242,8 +11300,8 @@ struct PyStep<'a> {
     /// See [`Py::own_def`].
     own: Option<String>,
     aliases: &'a [&'a ImportAlias],
-    /// The imports not followed yet, of which those marked `lost` come next.
-    rest: std::slice::Iter<'a, &'a ImportAlias>,
+    /// The imports marked `lost` that are not followed yet.
+    rest: std::vec::IntoIter<&'a ImportAlias>,
     lost: u32,
     /// What those imports bind the name to: two things when they differ.
     hits: Vec<String>,
@@ -11262,7 +11320,7 @@ impl<'a> PyStep<'a> {
     fn next(&mut self, types: bool) -> Option<&'a ImportAlias> {
         loop {
             let lost = self.lost;
-            if let Some(a) = self.rest.find(|a| a.lost == lost) {
+            if let Some(a) = self.rest.next() {
                 return Some(a);
             }
             self.lost = match lost {
@@ -11271,7 +11329,7 @@ impl<'a> PyStep<'a> {
                 _ => return None,
             };
             self.hits.clear();
-            self.rest = self.aliases.iter();
+            self.rest = marked(self.aliases, self.lost);
         }
     }
 }
@@ -11350,7 +11408,7 @@ impl Py<'_> {
                     own: self.own_def(&key),
                     key,
                     aliases,
-                    rest: aliases.iter(),
+                    rest: marked(aliases, 0),
                     lost: 0,
                     hits: Vec::new(),
                     low: NO_PLACE,
@@ -11435,7 +11493,7 @@ impl Py<'_> {
             let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
             let mut live = all.iter().filter(|a| matches!(a.lost, 0 | PY_FALLBACK));
             let Some(a) = live.next() else {
-                break !all.is_empty() || self.in_body.contains(&key);
+                break !all.is_empty() || self.in_body.contains_key(&key);
             };
             let sub = format!(
                 "{}.{}",
@@ -11480,7 +11538,11 @@ impl Py<'_> {
         }
         if def.is_some() || self.reexports.contains_key(&key) {
             // A definition and an import of one name (`except ImportError: class conn`) must agree.
-            let as_ = self.reexports.get(&key).into_iter().flatten();
+            let as_ = self
+                .reexports
+                .get(&key)
+                .map_or(&[][..], |a| last_of(a))
+                .iter();
             // D-366: a name bound again is not what the import names, but still no namesake of a
             // name from outside the corpus.
             let own = def.is_some();
@@ -11502,10 +11564,7 @@ impl Py<'_> {
         let stars = if name.starts_with('_') {
             Arc::default()
         } else {
-            let mut all = self.stars.lock().unwrap_or_else(PoisonError::into_inner);
-            (all.entry(file.to_string())
-                .or_insert_with(|| self.star_files(file)))
-            .clone()
+            self.star_files(file)
         };
         let hits: Vec<PyName> = (stars.iter())
             .map(|f| self.attr(f, name, seen))
@@ -11517,22 +11576,27 @@ impl Py<'_> {
         agreed(hits)
     }
 
-    /// The modules that the star imports of `file` are of. One can come twice: a name that a module
-    /// both defines and imports is only its definition at the second look. No later one differs.
+    /// The modules that the star imports of `file` are of, read once. One can come twice: a name
+    /// that a module both defines and imports is only its definition at the second look. No later
+    /// one differs.
     fn star_files(&self, file: &str) -> Arc<Vec<String>> {
-        let imps = self.imps.get(file).into_iter().copied().flatten();
-        let mut times: HashMap<String, u8> = HashMap::default();
-        let mut files = Vec::new();
-        for im in imps.filter(|im| im.from_import && im.names.is_empty()) {
-            if let Some(f) = self.module(file, &im.spec) {
-                let n = times.entry(f.clone()).or_default();
-                if *n < 2 {
-                    *n += 1;
-                    files.push(f);
+        let read = || {
+            let imps = self.imps.get(file).into_iter().copied().flatten();
+            let mut times: HashMap<String, u8> = HashMap::default();
+            let mut files = Vec::new();
+            for im in imps.filter(|im| im.from_import && im.names.is_empty()) {
+                if let Some(f) = self.module(file, &im.spec) {
+                    let n = times.entry(f.clone()).or_default();
+                    if *n < 2 {
+                        *n += 1;
+                        files.push(f);
+                    }
                 }
             }
-        }
-        Arc::new(files)
+            Arc::new(files)
+        };
+        let mut all = self.stars.lock().unwrap_or_else(PoisonError::into_inner);
+        (all.entry(file.to_string()).or_insert_with(read)).clone()
     }
 
     /// D-235: what the from-import `a` of the file `from` binds.
@@ -11551,15 +11615,21 @@ impl Py<'_> {
         }
     }
 
-    /// D-235: what each plain import of the file `from` that binds `segs[0]` makes of `segs`: a
-    /// module, and how many of the names it takes.
+    /// D-235: what the plain imports of the file `from` that bind `segs[0]` make of `segs`: each a
+    /// module, and how many of the names it takes. `import a.b` and `import a.c` are one `a`.
     fn plain(&self, from: &str, segs: &[&str]) -> Vec<(PyName, usize)> {
-        let imps = self.imps.get(from).into_iter().copied().flatten();
-        imps.filter(|im| !im.from_import)
-            .filter_map(|im| match im.binds.as_slice() {
-                // `import a.b` names a, `import a.b as m` names a.b.
-                [] => (im.spec.split('.').next() == Some(segs[0])).then_some(segs[0]),
-                b => contains(b, segs[0]).then_some(im.spec.as_str()),
+        let imps = self.plain.get(&(from, segs[0])).into_iter().flatten();
+        let mut root = false;
+        imps.rev()
+            .filter(|im| !im.binds.is_empty() || !std::mem::replace(&mut root, true))
+            .take(MAX_NAMESAKES)
+            // `import a.b` names a, `import a.b as m` names a.b.
+            .map(|im| {
+                if im.binds.is_empty() {
+                    segs[0]
+                } else {
+                    &im.spec
+                }
             })
             .map(|base| {
                 // The longest prefix that is a module: a namespace package has no file.
@@ -11576,9 +11646,8 @@ impl Py<'_> {
     /// agree; `None` with no such import.
     /// ponytail: which body holds an import is not recorded, so two that differ name nothing.
     fn body_import(&self, r: &Result, name: &str) -> Option<PyName> {
-        let mut found = (r.import_aliases.iter())
-            .filter(|a| a.in_func && a.local == name)
-            .map(|a| self.imported(&r.file, a, &mut HashSet::default()));
+        let all = self.in_body.get(&k2(&r.file, name))?;
+        let mut found = (all.iter()).map(|a| self.imported(&r.file, a, &mut HashSet::default()));
         let first = found.next()?;
         Some(if found.all(|n| n == first) {
             first
@@ -11714,21 +11783,26 @@ impl Py<'_> {
         };
         // The module of each import, the name it takes of it, and the dotted path that `qual` is
         // by it.
-        let body = (r.import_aliases.iter()).filter(|a| t.scoped && a.in_func && a.local == first);
-        let top = (alias.get(first).filter(|_| !t.scoped).into_iter()).flatten();
-        let from = body.chain(top.copied()).map(|a| {
-            let path = format!("{}.{}.{rest}", a.spec, a.imported);
-            (a.spec.clone(), a.imported.as_str(), path)
-        });
-        let plain = (r.imps.iter())
-            .filter(|im| !im.from_import && !t.scoped)
-            .filter_map(|im| match im.binds.as_slice() {
-                // `import a.b` binds a, `import a.b as m` binds a.b.
-                [] => (im.spec.split('.').next() == Some(first))
-                    .then(|| (im.spec.clone(), &*t.name, t.qual.to_string())),
-                b => contains(b, first)
-                    .then(|| (im.spec.clone(), &*t.name, format!("{}.{rest}", im.spec))),
+        let from = if t.scoped {
+            self.in_body.get(&k2(&r.file, first))
+        } else {
+            alias.get(first)
+        };
+        let from = last_of(from.map_or(&[][..], Vec::as_slice))
+            .iter()
+            .map(|a| {
+                let path = format!("{}.{}.{rest}", a.spec, a.imported);
+                (a.spec.clone(), a.imported.as_str(), path)
             });
+        let plain = self.plain.get(&(&*r.file, first)).filter(|_| !t.scoped);
+        let plain = (plain.into_iter().flatten().take(MAX_TRIED)).map(|im| {
+            // `import a.b` binds a, `import a.b as m` binds a.b.
+            let path = match im.binds.is_empty() {
+                true => t.qual.to_string(),
+                false => format!("{}.{rest}", im.spec),
+            };
+            (im.spec.clone(), &*t.name, path)
+        });
         let in_corpus = |m: &str| {
             let rel = m.replace('.', "/");
             self.corpus.py_modules().contains_key(&rel)
@@ -11777,6 +11851,17 @@ impl Py<'_> {
             _ => String::new(),
         }
     }
+}
+
+/// The last imports of `all` that are marked `lost`, as [`last_of`].
+fn marked<'a>(all: &[&'a ImportAlias], lost: u32) -> std::vec::IntoIter<&'a ImportAlias> {
+    let of: Vec<_> = (all.iter().copied()).filter(|a| a.lost == lost).collect();
+    last_of(&of).to_vec().into_iter()
+}
+
+/// The last [`MAX_NAMESAKES`] imports of a name: the last one binds it.
+fn last_of<T>(all: &[T]) -> &[T] {
+    &all[all.len().saturating_sub(MAX_NAMESAKES)..]
 }
 
 /// The definition of the corpus that a call of `caller` in `r` is made in: a Python def inside a

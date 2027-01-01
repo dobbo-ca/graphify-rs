@@ -5,24 +5,26 @@
 use std::time::Instant;
 
 use crate::extract::{Result, file_from_bytes, resolve};
+use crate::model::{Extraction, Relation};
 use crate::testutil::on_worker_stack;
 
 /// Resolves `files` and checks that the time is less than 10 s.
-fn fast(files: &[(&str, String)]) {
+fn fast(files: &[(&str, String)]) -> Extraction {
     on_worker_stack(|| {
         let results: Vec<_> = (files.iter())
             .map(|(f, text)| file_from_bytes(f, text.as_bytes()))
             .collect();
-        resolves_fast(&results);
-    });
+        resolves_fast(&results)
+    })
 }
 
-fn resolves_fast(results: &[Result]) {
+fn resolves_fast(results: &[Result]) -> Extraction {
     let names: Vec<String> = results.iter().map(|r| r.file.clone()).collect();
     let start = Instant::now();
-    resolve(results, &names, 1);
+    let graph = resolve(results, &names, 1);
     let took = start.elapsed();
     assert!(took.as_secs() < 10, "{took:?}");
+    graph
 }
 
 /// `f` of each number up to `n`, joined.
@@ -57,7 +59,15 @@ fn php_classes_that_use_a_large_trait() {
     let n = 1300;
     let methods = each(n, |k| format!("function m{k}(){{}}\n"));
     let classes = each(n, |k| format!("class C{k}{{use T;}}\n"));
-    fast(&[("a.php", format!("<?php\ntrait T{{\n{methods}}}\n{classes}"))]);
+    let small = each(40, |k| {
+        format!("class S{k}{{use U; function g(){{$this->u();}}}}\n")
+    });
+    let text =
+        format!("<?php\ntrait T{{\n{methods}}}\n{classes}trait U{{function u(){{}}}}\n{small}");
+    let graph = fast(&[("a.php", text)]);
+    // The limit takes nothing from the classes of a small trait.
+    let calls = (graph.edges.iter()).filter(|e| e.relation == Relation::CALLS);
+    assert_eq!(calls.count(), 40);
 }
 
 #[test]
@@ -180,7 +190,7 @@ fn python_imports_of_one_name() {
 
 #[test]
 fn pascal_calls_in_a_deep_class() {
-    let n = 1000;
+    let n = 3000;
     let types = each(n, |k| format!("TA{}=class(TA{k})\nend;\n", k + 1));
     let text = format!(
         "unit a;\ninterface\ntype\n{types}TQ=class(TA{n})\nprocedure g;\nend;\n\
@@ -189,6 +199,124 @@ fn pascal_calls_in_a_deep_class() {
     let mut r = file_from_bytes("a.pas", text.as_bytes());
     let call = r.pas.iter().find(|f| f.ends_with("\tcallee")).unwrap();
     let call = call.strip_suffix("callee").unwrap().to_string();
-    r.pas.extend((0..50_000).map(|k| format!("{call}f{k}")));
+    r.pas.extend((0..14_000).map(|k| format!("{call}f{k}")));
     resolves_fast(&[r]);
+}
+
+#[test]
+fn pascal_calls_that_change_class() {
+    let methods = each(3000, |k| format!("procedure m{k};\n"));
+    let class = |c| format!("T{c}=class(TB)\nprocedure g;\nend;\n");
+    let body = |c| format!("procedure T{c}.g;\nbegin\ncallee();\nend;\n");
+    let (types, bodies) = (each(2, class), each(2, body));
+    let text = format!(
+        "unit a;\ninterface\ntype\nTB=class\n{methods}end;\n{types}implementation\n{bodies}end.\n"
+    );
+    let mut r = file_from_bytes("a.pas", text.as_bytes());
+    let calls: Vec<String> = (r.pas.iter())
+        .filter_map(|f| f.strip_suffix("callee").map(String::from))
+        .collect();
+    assert_eq!(calls.len(), 2);
+    r.pas
+        .extend((0..20_000).flat_map(|k| calls.iter().map(move |c| format!("{c}f{k}"))));
+    resolves_fast(&[r]);
+}
+
+#[test]
+fn rust_calls_of_a_method_of_traits_out_of_scope() {
+    let n = 2000;
+    let traits = each(n, |k| format!("pub trait T{k}{{fn d(&self){{}}}}\n"));
+    let impls = each(n, |k| format!("impl T{k} for S{{}}\n"));
+    let calls = "s.d();\n".repeat(n);
+    for own in ["", "impl S{pub fn d(&self){}}"] {
+        let kind = if own.is_empty() { "&self" } else { "self" };
+        fast(&[
+            ("Cargo.toml", "[package]\nname='a'\n".into()),
+            (
+                "src/a.rs",
+                format!("use crate::S;\n{}{impls}", traits.replace("&self", kind)),
+            ),
+            (
+                "src/lib.rs",
+                format!("mod a; pub struct S; {own} fn g(s:S){{\n{calls}}}"),
+            ),
+        ]);
+    }
+}
+
+#[test]
+fn go_calls_on_a_wide_embedding() {
+    let n = 4000;
+    let types = each(n, |k| format!("E{k}\n"));
+    let calls = each(n, |k| format!("t.f{k}()\nu.f{k}()\n"));
+    fast(&[
+        ("go.mod", "module m\n".into()),
+        (
+            "a.go",
+            format!(
+                "package a\ntype U struct{{T}}\ntype T struct{{\n{types}}}\n\
+                 func g(t T, u U){{\n{calls}}}"
+            ),
+        ),
+    ]);
+}
+
+#[test]
+fn cpp_calls_in_a_class_of_many_bases() {
+    let n = 4000;
+    let types = each(n, |k| format!("struct B{k}{{}};\n"));
+    let bases = each(n, |k| format!("B{k},"));
+    let calls = each(n, |k| format!("f{k}();\n"));
+    fast(&[(
+        "a.cpp",
+        format!("{types}struct A:{bases}B0{{int q;void g(){{\n{calls}}}}};\n"),
+    )]);
+}
+
+/// `c.py` with `imports`, then `refs`, and two files with the class `X` and its `A`.
+fn python_names(imports: &str, refs: &str) {
+    let class = || "class X:\n  class A: pass\nclass A: pass\n".to_string();
+    fast(&[
+        ("a.py", class()),
+        ("b.py", class()),
+        ("c.py", format!("{imports}{refs}")),
+    ]);
+}
+
+#[test]
+fn python_references_through_imports_of_one_name() {
+    let imports = each(1100, |k| format!("from m{k} import X\n"));
+    let inner = each(3000, |k| format!("  def f{k}(self, a: X): pass\n"));
+    python_names(&imports, &format!("class O:\n class I:\n{inner}"));
+    let paths = each(2000, |k| {
+        format!("def f{k}(a: X.A): pass\ndef g{k}(a: X.B{k}.A): pass\n")
+    });
+    python_names(&imports, &paths);
+}
+
+#[test]
+fn python_references_through_plain_imports() {
+    let refs = each(2500, |k| format!("def f{k}(a: X.B{k}.A): pass\n"));
+    python_names(&each(2000, |k| format!("import m{k} as X\n")), &refs);
+    python_names(&each(2000, |k| format!("import X.m{k}\n")), &refs);
+}
+
+#[test]
+fn python_fixtures_of_many_imports_and_bases() {
+    let n = 2000;
+    let fixture =
+        "import pytest\n@pytest.fixture\ndef zz(): return Q()\nclass Q:\n  def go(self): pass\n";
+    let imports = each(n, |k| format!("from a import z{k}\n"));
+    let tests = each(n, |k| format!("def test_f{k}(x): x.go()\n"));
+    fast(&[
+        ("a.py", "x=1\n".into()),
+        ("test_c.py", format!("{fixture}{imports}{tests}")),
+    ]);
+    let classes = each(n, |k| format!("class B{k}: pass\n"));
+    let bases = each(n, |k| format!("B{k},"));
+    let tests = each(n, |k| format!("  def test_f{k}(self,x): x.go()\n"));
+    fast(&[(
+        "test_c.py",
+        format!("{fixture}{classes}class TestA({bases}Q):\n{tests}"),
+    )]);
 }

@@ -21,7 +21,7 @@ use gostd::path;
 
 use super::cpp::{cpp_base_name, cpp_fold_spaces, cpp_split_qual, cpp_words};
 use super::extract::Result;
-use super::resolve::{SYSTEM_DIRS, is_c_family};
+use super::resolve::{MAX_TRIED, SYSTEM_DIRS, is_c_family};
 use crate::model::{Edge, Loc, Node, Relation};
 
 /// A parameter or local: its type (empty when unknown), where it is declared (0 for a
@@ -42,9 +42,6 @@ type UsingIn<'a> = HashMap<String, HashSet<(String, Option<&'a str>)>>;
 
 /// The longest qualifier a reference copies or follows.
 pub(crate) const CPP_QUALIFIER_MAX: usize = 256;
-
-/// D-1370: the bases of a class that one call follows: a class with more has unknown members.
-const CPP_BASES_MAX: usize = 1024;
 
 /// (the end of a qualified name, a file, or "" for any) -> the one value, `None` for two.
 type OneOf<'a> = HashMap<(String, &'a str), Option<&'a str>>;
@@ -593,7 +590,16 @@ impl<'a> CppTypes<'a> {
                 }
                 ["B", class, base] => {
                     let base = x.spec(base);
-                    x.bases.entry(class).or_default().push(base);
+                    let of = x.bases.entry(class).or_default();
+                    // D-1390: a class with more has unknown members, as below a base that is not
+                    // in the corpus.
+                    if of.len() <= MAX_TRIED {
+                        of.push(if of.len() < MAX_TRIED {
+                            base
+                        } else {
+                            "".into()
+                        });
+                    }
                 }
                 ["G", name] => {
                     x.globals.insert(name);
@@ -1567,7 +1573,7 @@ impl<'a> CppTypes<'a> {
             if !seen.insert(c) {
                 continue;
             }
-            if !self.classes.contains_key(c) || seen.len() > CPP_BASES_MAX {
+            if !self.classes.contains_key(c) || seen.len() > MAX_TRIED + 1 {
                 return false;
             }
             todo.extend(self.bases.get(c).into_iter().flatten().map(|b| &**b));
@@ -1670,10 +1676,11 @@ impl<'a> CppTypes<'a> {
         for _ in 0..=64 {
             let mut next = Vec::new();
             for (c, many) in level {
-                steps += 1;
-                if steps > CPP_BASES_MAX || !self.classes.contains_key(c) {
+                // D-1390: as below a base that is not in the corpus.
+                if steps > MAX_TRIED || !self.classes.contains_key(c) {
                     return None;
                 }
+                steps += 1;
                 match of(c)? {
                     Some(_) if many || found.is_some() => return None,
                     Some(t) => found = Some(t),

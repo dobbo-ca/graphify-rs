@@ -249,8 +249,8 @@ fn reads_stop_at_the_limits() {
         format!("{types}struct O{{void zz();}};struct P{{void zz();}};struct Z{{O f;}};\n")
             + &format!("struct A:{bases}Z{{void m(){{f.zz();}}}};")
     };
-    assert!(binds("a.cpp", cpp(1000), "zz"));
-    assert!(!binds("a.cpp", cpp(1100), "zz"));
+    assert!(binds("a.cpp", cpp(200), "zz"));
+    assert!(!binds("a.cpp", cpp(300), "zz"));
 
     let nodes = |rel: &str, src: String| on_worker_stack(|| extract_bytes(rel, src.as_bytes()));
     let types = |rel: &str, src: String| {

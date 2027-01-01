@@ -16,6 +16,7 @@ use gostd::strings::{to_lower as lower, trim_space};
 
 use super::extract::Result;
 use super::idsalt::FileIds;
+use super::resolve::MAX_TRIED;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line, loc_of};
 
@@ -418,8 +419,6 @@ pub(crate) fn resolve_pascal(
                 }
             }
         }
-        // The last class with a call, and the methods of its nearest ancestor that has the name.
-        let mut inherited: Option<(&str, HashMap<&str, &Vec<&str>>)> = None;
         for r in results.iter().filter(|r| is_raw_call_file(&r.file)) {
             for l in &r.pas {
                 let p: Vec<&str> = l.splitn(4, '\t').collect();
@@ -432,27 +431,23 @@ pub(crate) fn resolve_pascal(
                 let Some(&owner) = owner_of.get(caller) else {
                     continue;
                 };
-                // The calls of one class come together.
-                if inherited.as_ref().is_none_or(|(o, _)| *o != owner) {
-                    let mut methods: HashMap<&str, &Vec<&str>> = HashMap::default();
-                    let mut seen_bases: HashSet<&str> = HashSet::default();
-                    let mut queue: std::collections::VecDeque<&str> =
-                        bases.get(owner).into_iter().flatten().copied().collect();
-                    while let Some(base) = queue.pop_front() {
-                        if !seen_bases.insert(base) {
-                            continue;
-                        }
-                        for (name, c) in procs.get(base).into_iter().flatten() {
-                            methods.entry(name).or_insert(c);
-                        }
-                        queue.extend(bases.get(base).into_iter().flatten().copied());
+                let mut seen_bases: HashSet<&str> = HashSet::default();
+                let up = |class| bases.get(class).into_iter().flatten().take(MAX_TRIED);
+                let mut queue: std::collections::VecDeque<&str> = up(owner).copied().collect();
+                let mut target = None;
+                while let Some(base) = queue.pop_front() {
+                    if !seen_bases.insert(base) {
+                        continue;
                     }
-                    inherited = Some((owner, methods));
+                    if let Some(c) = procs.get(base).and_then(|m| m.get(callee)) {
+                        target = (c.len() == 1).then(|| c[0]);
+                        break;
+                    }
+                    if seen_bases.len() >= MAX_TRIED {
+                        break;
+                    }
+                    queue.extend(up(base).copied());
                 }
-                let target = (inherited.as_ref())
-                    .and_then(|(_, methods)| methods.get(callee))
-                    .filter(|c| c.len() == 1)
-                    .map(|c| c[0]);
                 let Some(target) = target.filter(|&t| t != caller) else {
                     continue;
                 };
