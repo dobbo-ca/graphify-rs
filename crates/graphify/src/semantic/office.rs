@@ -424,7 +424,7 @@ mod tests {
             }
             Some(())
         });
-        assert_eq!((got, spaces), (Some(()), vec![String::new(); 2]));
+        assert_eq!((got, spaces), (Some(()), vec!["".into(); 2]));
         assert_eq!(walk(b"<r><a/>", |_| Some(())), None);
     }
 }

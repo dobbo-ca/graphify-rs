@@ -38,7 +38,7 @@ use gostd::xml::{
 
 fn nm(space: &str, local: &str) -> Name {
     Name {
-        space: space.to_string(),
+        space: space.into(),
         local: local.to_string(),
     }
 }

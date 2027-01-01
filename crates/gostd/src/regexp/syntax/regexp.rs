@@ -91,7 +91,7 @@ fn calc_flags(re: &Regexp, flags: &mut FlagMap) -> (PrintFlags, PrintFlags) {
             // If literal is fold-sensitive, return (flagI, 0) or (0, flagI)
             // according to whether (?i) is active.
             // If literal is not fold-sensitive, return 0, 0.
-            for &r in &re.rune {
+            for &r in re.rune.iter() {
                 if (MIN_FOLD_RUNE..=MAX_FOLD_RUNE).contains(&r) && simple_fold(r) != r {
                     return if re.flags & Flags::FOLD_CASE != Flags(0) {
                         (FLAG_I, 0)
@@ -229,7 +229,7 @@ fn write_regexp(b: &mut String, re: &Regexp, f: PrintFlags, flags: &FlagMap) {
         Op::NoMatch => b.push_str(r"[^\x00-\x{10FFFF}]"),
         Op::EmptyMatch => b.push_str("(?:)"),
         Op::Literal => {
-            for &r in &re.rune {
+            for &r in re.rune.iter() {
                 escape(b, r, false);
             }
         }

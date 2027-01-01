@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::ops::{BitAnd, BitOr, Not};
+use std::sync::Arc;
 
 mod compile;
 mod parse;
@@ -150,8 +151,8 @@ pub struct Regexp {
     pub sub: Vec<Regexp>,
     /// Matched runes, for Literal and CharClass (CharClass: lo, hi pairs). Go `rune` values
     /// (`int32`): a class range can start or end at a surrogate (`\p{Cs}`, `\p{Assigned}`), which
-    /// a `char` cannot hold.
-    pub rune: Vec<u32>,
+    /// a `char` cannot hold. Shared, as Go's slice is: `x{1000}` has 1000 copies of `x`.
+    pub rune: Arc<[u32]>,
     /// Min for Repeat.
     pub min: i32,
     /// Max for Repeat (-1 is no limit).
@@ -360,8 +361,8 @@ pub struct Inst {
     pub out: u32,
     /// Alt, AltMatch, Capture, EmptyWidth.
     pub arg: u32,
-    /// Go `rune` values, as in `Regexp::rune`.
-    pub rune: Vec<u32>,
+    /// Go `rune` values, shared with the `Regexp::rune` they come from.
+    pub rune: Arc<[u32]>,
 }
 
 /// Go `Prog` (prog.go:18).

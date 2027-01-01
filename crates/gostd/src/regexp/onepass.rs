@@ -281,7 +281,7 @@ impl Builder {
                         runes
                     }
                     InstOp::Rune1 => vec![i.rune[0], i.rune[0]],
-                    _ => i.rune.clone(),
+                    _ => i.rune.to_vec(),
                 };
                 self.p.next[at] = vec![out; runes.len() / 2 + 1];
                 self.runes[at] = runes;
@@ -354,7 +354,7 @@ pub(super) fn compile(prog: &Prog) -> Option<OnePass> {
     }
     let mut p = b.p;
     for (i, runes) in p.inst.iter_mut().zip(b.runes) {
-        i.rune = runes;
+        i.rune = runes.into();
     }
     // Restore the single-rune and any-rune instructions, which have their own cases.
     for (i, orig) in p.inst.iter_mut().zip(&prog.inst) {

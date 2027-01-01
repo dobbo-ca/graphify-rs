@@ -3,7 +3,7 @@
 //! (D-192). Also the small ElementTree the XAML extractor reads its tree from.
 
 use crate::fasthash::HashSet;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use gostd::regexp::Regexp;
 use gostd::strings::trim_space;
@@ -19,10 +19,10 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// An ElementTree element: `xmlns` declarations are not attributes, as in ElementTree.
 pub(super) struct El {
-    pub(super) space: String,
+    pub(super) space: Arc<str>,
     pub(super) local: String,
     /// `(namespace, local name, value)`, in document order.
-    pub(super) attrs: Vec<(String, String, String)>,
+    pub(super) attrs: Vec<(Arc<str>, String, String)>,
     /// Upstream `.text`: the text before the first child.
     pub(super) text: String,
     pub(super) kids: Vec<El>,
@@ -47,9 +47,9 @@ impl El {
     }
 
     /// `Element.iter(f"{ns}{tag}")`.
-    fn iter_tag(&self, space: &str, tag: &str) -> Vec<&El> {
+    fn iter_tag(&self, space: &Arc<str>, tag: &str) -> Vec<&El> {
         let mut v = self.iter();
-        v.retain(|e| e.space == space && e.local == tag);
+        v.retain(|e| e.space == *space && e.local == tag);
         v
     }
 
@@ -86,7 +86,7 @@ pub(super) fn parse_xml(src: &[u8]) -> Option<El> {
                 scopes.push(
                     attr.iter()
                         .filter(|a| {
-                            a.name.space == "xmlns"
+                            &*a.name.space == "xmlns"
                                 || (a.name.space.is_empty() && a.name.local == "xmlns")
                         })
                         .map(|a| a.value.clone())
@@ -104,7 +104,7 @@ pub(super) fn parse_xml(src: &[u8]) -> Option<El> {
                 let attrs = attr
                     .into_iter()
                     .filter(|a| {
-                        a.name.space != "xmlns"
+                        &*a.name.space != "xmlns"
                             && !(a.name.space.is_empty() && a.name.local == "xmlns")
                     })
                     // XML 1.0 3.3.3: a literal tab or line break in a value is a space.

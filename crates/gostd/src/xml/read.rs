@@ -8,11 +8,13 @@ use crate::strconv::quote;
 use crate::utf8::{RUNE_ERROR, decode_rune};
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// Go `xml.Name`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Name {
-    pub space: String,
+    /// Shared with the binding it came from: each element of a document can name one long URI.
+    pub space: Arc<str>,
     pub local: String,
 }
 
@@ -248,7 +250,7 @@ enum Frame {
     /// `stkStart`: an open element, by its raw (untranslated) name.
     Start(Name),
     /// `stkNs`: the old value of `ns[local]` to restore when the element ends.
-    Ns(String, Option<String>),
+    Ns(String, Option<Arc<str>>),
 }
 
 struct Decoder<'a> {
@@ -261,7 +263,7 @@ struct Decoder<'a> {
     stk_depth: usize,
     need_close: bool,
     to_close: Name,
-    ns: HashMap<String, String>,
+    ns: HashMap<String, Arc<str>>,
     err: Option<Stop>,
     line: usize,
     linestart: usize,
@@ -429,11 +431,11 @@ impl<'a> Decoder<'a> {
         let split = s
             .split_once(':')
             .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-            .map(|(a, b)| (a.to_string(), b.to_string()));
+            .map(|(a, b)| (a.into(), b.to_string()));
         Some(match split {
             Some((space, local)) => Name { space, local },
             None => Name {
-                space: String::new(),
+                space: Arc::default(),
                 local: s,
             },
         })
@@ -599,15 +601,15 @@ impl<'a> Decoder<'a> {
 
     /// xml.go:346 `translate`: the default namespace applies to element names only.
     fn translate(&self, n: &mut Name, is_element_name: bool) {
-        if n.space == "xmlns" || (n.space.is_empty() && !is_element_name) {
+        if &*n.space == "xmlns" || (n.space.is_empty() && !is_element_name) {
             return;
         }
-        if n.space == "xml" {
-            n.space = XML_URL.to_string();
+        if &*n.space == "xml" {
+            n.space = XML_URL.into();
         } else if n.space.is_empty() && n.local == "xmlns" {
             return;
         }
-        if let Some(v) = self.ns.get(&n.space) {
+        if let Some(v) = self.ns.get(&*n.space) {
             n.space = v.clone();
         }
         // else-if n.Space == "": DefaultSpace is "" here, so nothing to do.
@@ -630,7 +632,7 @@ impl<'a> Decoder<'a> {
             let ns = if t.space.is_empty() {
                 "\"\""
             } else {
-                t.space.as_str()
+                &*t.space
             };
             return self.fail(format!(
                 "element <{}> in space {} closed by </{}> in space {}",
@@ -667,12 +669,14 @@ impl<'a> Decoder<'a> {
             Token::StartElement { name, attr } => {
                 // xml.go:303: xmlns attributes bind before the names are translated.
                 for a in attr.iter() {
-                    if a.name.space == "xmlns" {
-                        let old = self.ns.insert(a.name.local.clone(), a.value.clone());
+                    if &*a.name.space == "xmlns" {
+                        let old = self
+                            .ns
+                            .insert(a.name.local.clone(), a.value.as_str().into());
                         self.stk.push(Frame::Ns(a.name.local.clone(), old));
                     }
                     if a.name.space.is_empty() && a.name.local == "xmlns" {
-                        let old = self.ns.insert(String::new(), a.value.clone());
+                        let old = self.ns.insert(String::new(), a.value.as_str().into());
                         self.stk.push(Frame::Ns(String::new(), old));
                     }
                 }
