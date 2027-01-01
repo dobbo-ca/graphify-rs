@@ -165,3 +165,50 @@ fn a_large_graph_within_the_limit_is_a_canvas_page() {
     assert!(matches!(done, Html::Aggregated { nodes: 3, .. }));
     assert!(html.contains("vis-network"));
 }
+
+/// Upstream: over the limit with more than 5000 communities within it, the graph of the
+/// communities is the Canvas page. `hulls` off leaves its hyperedges out, as on any Canvas page.
+#[test]
+fn many_communities_within_the_limit_are_a_canvas_page() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let nodes: Vec<String> = (0..10_002)
+        .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}","community":{}}}"#, i / 2))
+        .collect();
+    fs::write(
+        p("graph.json"),
+        format!(
+            r#"{{"nodes":[{}],"links":[{{"source":"n0","target":"n2","relation":"calls"}}],
+            "hyperedges":[{{"id":"h","label":"flow","nodes":["n0","n2","n4"]}}]}}"#,
+            nodes.join(",")
+        ),
+    )
+    .unwrap();
+    let out = p("graph.html");
+    let make = |limit, hulls| html_from_json(&p("graph.json"), &p("none"), &out, limit, hulls);
+    assert!(make(5000, None).is_err());
+    let want = Html::Aggregated {
+        nodes: 5001,
+        edges: 1,
+    };
+    assert_eq!(make(8000, None).unwrap(), want);
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains("5,001 nodes &middot; 1 edges &middot; 5,001 communities"));
+    assert!(page.contains(r#""count":2"#) && page.contains(r#""label":"flow""#));
+    make(8000, Some(false)).unwrap();
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains(r#""hyperedges":[]"#) && !page.contains(r#""label":"flow""#));
+    // The same for the graph itself.
+    make(20_000, Some(false)).unwrap();
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains("10,002 nodes") && page.contains(r#""hyperedges":[]"#));
+}
+
+/// The script rings a stale lesson grey and dashed, and draws every hyperedge the page holds.
+#[test]
+fn the_canvas_script_marks_stale_lessons_and_draws_every_hyperedge() {
+    let page = crate::export::HTML_LARGE_PAGE;
+    assert!(page.contains("if (pass !== ((code & 4) ? 2 : status - 1)) continue;"));
+    assert!(page.contains("'#9ca3af'][pass]") && page.contains("pass === 2 ? [4, 4] : []"));
+    assert!(page.contains("h < meta.hyperedges.length; h++"));
+}

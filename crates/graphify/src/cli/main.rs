@@ -1975,20 +1975,17 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
                     // The call-flow page names the commit too.
                     && move_commit(&root, &rep, out, &prev_stat, &flags, || {
-                        super::pages::refresh(
-                            &out_dir,
-                            !no_cluster && !opts.no_viz,
-                            !no_cluster,
-                            false,
-                            stderr,
-                        )
-                        .is_ok()
+                        super::pages::callflow_pages(&out_dir, !no_cluster, stderr).is_ok()
                     })))
         {
             warn_walk_report(&rep, &scope, stderr)?;
             // Only under the lock: without it another writer is at work, and makes the page.
-            if !no_cluster && !opts.no_viz && held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
-                super::pages::unchanged(&out_dir, out.nodes, out.communities, stderr)?;
+            if !no_cluster && held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
+                if opts.no_viz {
+                    super::pages::graph_page(&out_dir, false, false, stderr)?;
+                } else {
+                    super::pages::unchanged(&out_dir, out.nodes, out.communities, stderr)?;
+                }
             }
             w!(
                 stdout,
@@ -2388,7 +2385,7 @@ pub(super) struct AskRc {
     /// `export html`: whether the page starts with the hyperedges drawn.
     pub(super) viz_hulls: Option<bool>,
     /// The `GRAPHIFY_VIZ_NODE_LIMIT` that `hook install` puts in the hooks.
-    pub(super) viz_node_limit: Option<u64>,
+    pub(super) viz_node_limit: Option<usize>,
     /// `language.<ext>=`: a lowercased extension and the one its files are read as.
     languages: BTreeMap<String, &'static str>,
 }
@@ -2477,8 +2474,8 @@ pub(super) fn ask_rc(path: &str) -> Result<AskRc, String> {
         };
         match key {
             // Only `hook install` and `hook status` use it; a bad value counts as for them.
-            "viz_node_limit" => match val.parse::<u64>() {
-                Ok(v) => rc.viz_node_limit = Some(v),
+            "viz_node_limit" => match super::pages::node_limit(val) {
+                Some((false, v)) => rc.viz_node_limit = Some(v),
                 _ => return Err(bad("a non-negative integer")),
             },
             "query_budget" => match val.parse::<i64>() {

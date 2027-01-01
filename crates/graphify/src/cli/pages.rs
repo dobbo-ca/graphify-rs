@@ -10,12 +10,22 @@ use super::{Error, Out};
 use crate::detect::dir_names;
 use crate::export;
 
+/// A node limit: whether it is below 0, and its size. A number too large to hold is no limit.
+pub(super) fn node_limit(v: &str) -> Option<(bool, usize)> {
+    let v = gostd::strings::trim_space(v);
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let size = digits.parse().unwrap_or(usize::MAX);
+    Some((v.starts_with('-') && size > 0, size))
+}
+
 /// Upstream `_viz_node_limit`: `GRAPHIFY_VIZ_NODE_LIMIT` when it is a number, 0 for a number
 /// below 0. 0 is no page.
 fn env_limit() -> Option<usize> {
     let v = std::env::var("GRAPHIFY_VIZ_NODE_LIMIT").ok()?;
-    let v: i64 = gostd::strings::trim_space(&v).parse().ok()?;
-    Some(usize::try_from(v).unwrap_or(0))
+    node_limit(&v).map(|(below, size)| if below { 0 } else { size })
 }
 
 /// The text of `path` when it is a regular file, not a link.
@@ -40,7 +50,12 @@ fn ours(page: &str, template: &str, footer: &str) -> bool {
 /// Renders `graph.html` when it is missing or graphify's own. One of our own that is not to be
 /// rendered (`html`, a limit of 0) or cannot be is removed, as it shows an older graph. A page
 /// that cannot be written is a warning.
-fn graph_page(out_dir: &str, html: bool, no_hulls: bool, stderr: Out<'_>) -> Result<(), Error> {
+pub(super) fn graph_page(
+    out_dir: &str,
+    html: bool,
+    no_hulls: bool,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
     let dir = Path::new(out_dir);
     let (graph, labels) = (dir.join("graph.json"), dir.join(".graphify_labels.json"));
     let page = dir.join("graph.html");
@@ -80,6 +95,19 @@ fn graph_page(out_dir: &str, html: bool, no_hulls: bool, stderr: Out<'_>) -> Res
             Ok(())
         }
         _ if missing => Ok(()),
+        // Turned off: the page may well show this graph.
+        None if !html || limit == 0 => match fs::remove_file(&page) {
+            Ok(()) => w!(
+                stderr,
+                "[graphify] removed {}: the page is turned off\n",
+                page.display()
+            ),
+            Err(e) => w!(
+                stderr,
+                "[graphify] WARNING: {} cannot be removed: {e}\n",
+                page.display()
+            ),
+        },
         done => remove(&page, done.and_then(Result::err), stderr),
     }
 }
@@ -100,7 +128,9 @@ pub(super) fn unchanged(
     let wanted = match fs::symlink_metadata(&page) {
         Err(_) => {
             let limit = limit.unwrap_or(max);
-            limit > 0 && communities > 0 && (nodes <= limit || (2..=max).contains(&communities))
+            limit > 0
+                && communities > 0
+                && (nodes <= limit || (2..=limit.max(max)).contains(&communities))
         }
         Ok(m) => match limit {
             Some(0) => true,
@@ -112,7 +142,8 @@ pub(super) fn unchanged(
                     .and_then(|mut f| io::Read::read_exact(&mut f, &mut start))
                     .is_ok()
                     && start == want;
-                large != (nodes <= limit)
+                // The graph itself, or that of its communities.
+                large != (nodes <= limit || (communities > max && communities <= limit))
             }
             _ => false,
         },
@@ -132,9 +163,15 @@ pub(super) fn refresh(
     no_hulls: bool,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
+    graph_page(out_dir, html, no_hulls, stderr)?;
+    callflow_pages(out_dir, callflow, stderr)
+}
+
+/// The `*-callflow.html` part of [`refresh`]: alone for a run that only moved the commit, which
+/// `graph.html` does not name.
+pub(super) fn callflow_pages(out_dir: &str, callflow: bool, stderr: Out<'_>) -> Result<(), Error> {
     let dir = Path::new(out_dir);
     let (graph, labels) = (dir.join("graph.json"), dir.join(".graphify_labels.json"));
-    graph_page(out_dir, html, no_hulls, stderr)?;
     let pages = dir_names(dir)
         .into_iter()
         .filter(|n| n.as_encoded_bytes().ends_with(b"-callflow.html"))

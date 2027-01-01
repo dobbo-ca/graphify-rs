@@ -635,3 +635,27 @@ fn sha_of_file(d: &Path, file: &str) -> String {
         .unwrap();
     String::from_utf8(o.stdout).unwrap().trim().to_string()
 }
+
+/// The build of another revision keeps only graph.json, so it makes no page. The runner the
+/// tests start graphify with records how it is run again.
+#[cfg(unix)]
+#[test]
+fn the_build_of_a_revision_makes_no_page() {
+    use std::os::unix::fs::PermissionsExt;
+    // Under an emulator the variable is taken.
+    if std::env::var_os("GRAPHIFY_TEST_RUNNER").is_some() {
+        return;
+    }
+    let d = repo();
+    let tools = TempDir::new();
+    let runner = tools.write(
+        "runner",
+        "#!/bin/sh\necho \"$@\" >>\"$0.log\"\nexec \"$@\"\n",
+    );
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = [("GRAPHIFY_TEST_RUNNER", common::s(&runner))];
+    let r = run_in(d.path(), &["def", "Old", "--ref", "HEAD~1"], &env);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    let log = common::read(&tools.join("runner.log"));
+    assert!(log.contains(" build . --no-viz"), "{log}");
+}

@@ -9,12 +9,12 @@ use std::path::Path;
 
 use gostd::json::{Value, marshal};
 
-use super::cypher::{py_str, text};
+use super::cypher::{Row, py_str, text};
 use super::export::Error;
 use super::html::{color, escape, title};
 use super::view::View;
 use crate::fsutil::write_file_atomic;
-use crate::reflect::{Lesson, load_overlay};
+use crate::reflect::Lesson;
 use crate::security::sanitize_label;
 
 /// The page, its `@@name@@` slots at the odd positions of a split on `@@`. The first slot is the
@@ -190,13 +190,67 @@ fn json(v: &Value) -> Result<String, Error> {
     String::from_utf8(b).map_err(|e| Error::Other(e.to_string()))
 }
 
+/// The Canvas page of the graph of the communities of `v`: one node each, its legend row
+/// counting the members (upstream `member_counts`).
+pub(super) fn render_communities(
+    v: &View,
+    legend: &BTreeMap<i64, (String, usize)>,
+    links: &BTreeMap<(i64, i64), usize>,
+    hyperedges: Vec<Value>,
+    out: &Path,
+    limit: usize,
+    hulls: Option<bool>,
+) -> Result<(), Error> {
+    let nodes = legend
+        .iter()
+        .map(|(c, (name, _))| {
+            Row::from([
+                ("id".into(), s(c.to_string())),
+                ("label".into(), s(name.as_str())),
+                ("community".into(), n(*c as usize)),
+                ("community_name".into(), s(name.as_str())),
+            ])
+        })
+        .collect();
+    let edges = links
+        .iter()
+        .map(|(&(a, b), &w)| {
+            Row::from([
+                ("source".into(), s(a.to_string())),
+                ("target".into(), s(b.to_string())),
+                ("relation".into(), s(format!("{w} cross-community edges"))),
+                ("confidence".into(), s("AGGREGATED")),
+            ])
+        })
+        .collect();
+    let top = Row::from([("hyperedges".into(), Value::Array(hyperedges))]);
+    // A path that never exists: the names are those of the rows.
+    let mut meta = View::from_rows(top, nodes, edges, Path::new(""))?;
+    let community: Vec<i64> = legend.keys().copied().collect();
+    // A name of the labels file wins for its community, as in the legend of `v`.
+    meta.labels = v.labels.clone();
+    let counts: BTreeMap<i64, usize> = legend.iter().map(|(&c, &(_, n))| (c, n)).collect();
+    render(
+        &meta,
+        &community,
+        &BTreeMap::new(),
+        Some(&counts),
+        out,
+        limit,
+        hulls,
+    )
+}
+
 /// Writes the Canvas page of `v`, whose node `i` is in `community[i]`, made with `limit`.
+/// `counts` replaces the member counts of the legend; `hulls` off leaves the hyperedges out.
 pub(super) fn render(
     v: &View,
     community: &[i64],
-    json_path: &Path,
+    lessons: &BTreeMap<String, Lesson>,
+    counts: Option<&BTreeMap<i64, usize>>,
     out: &Path,
     limit: usize,
+    hulls: Option<bool>,
 ) -> Result<(), Error> {
     let total = v.nodes.len();
     let mut members: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
@@ -213,7 +267,6 @@ pub(super) fn render(
     let positions = layout(&groups.iter().map(|g| g.1).collect::<Vec<_>>(), total);
 
     let attr = |i: usize, k: &str| sanitize_label(&text(&v.nodes[i], k).unwrap_or_default());
-    let lessons = load_overlay(json_path, None);
     let (mut sources, mut types, mut relations) = (Table::new(), Table::new(), Table::new());
     let (mut source_ids, mut type_ids, mut learning) = (Vec::new(), Vec::new(), Vec::new());
     let (mut offsets, mut blob) = (vec![0u32], Vec::new());
@@ -252,7 +305,11 @@ pub(super) fn render(
 
     let mut legend: Vec<(usize, u32, i64)> = ids
         .iter()
-        .map(|c| (members.get(c).map_or(0, Vec::len), dense[c], *c))
+        .map(|c| {
+            let count = counts.and_then(|m| m.get(c).copied());
+            let count = count.unwrap_or_else(|| members.get(c).map_or(0, Vec::len));
+            (count, dense[c], *c)
+        })
         .collect();
     legend.sort_by_key(|&(count, at, _)| (std::cmp::Reverse(count), at));
     let communities = legend.len();
@@ -303,7 +360,11 @@ pub(super) fn render(
     p.add("edge_relation", 2, relation.iter().map(|i| i.to_le_bytes()));
     p.add("edge_confidence", 1, confidence.iter().map(|&c| [c]));
 
-    let (hyper, omitted) = hyperedges(v, &index);
+    // The page has no control for them: off is not drawn.
+    let (hyper, omitted) = match hulls {
+        Some(false) => (Vec::new(), false),
+        _ => hyperedges(v, &index),
+    };
     // `marshal` writes every `<` as `\u003c`: no value can close the element.
     let meta = json(&object([
         ("version", n(1)),

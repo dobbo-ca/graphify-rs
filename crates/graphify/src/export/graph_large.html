@@ -571,13 +571,15 @@ function enableLegendReordering(legend) {
     // Learning rings are sparse (only annotated nodes), so a second pass is
     // cheaper than carrying the state into the batched fill above.
     if (z >= 0.3) {
-      for (let pass = 0; pass < 2; pass++) {
+      // A stale lesson (code 4) is a grey dashed ring, as on the vis-network page.
+      for (let pass = 0; pass < 3; pass++) {
         ctx.beginPath();
         let found = false;
         for (let i = 0; i < n; i++) {
           const code = learning[i];
           const status = code & 3;
-          if (status === 0 || (pass === 0 ? status !== 1 : status !== 2)) continue;
+          if (status !== 1 && status !== 2) continue;
+          if (pass !== ((code & 4) ? 2 : status - 1)) continue;
           if (hiddenCommunities.has(community[i])) continue;
           const x = pos[i * 2], y = pos[i * 2 + 1];
           if (x < minWorldX || x > maxWorldX || y < minWorldY || y > maxWorldY) continue;
@@ -588,9 +590,11 @@ function enableLegendReordering(legend) {
           found = true;
         }
         if (found) {
-          ctx.strokeStyle = pass === 0 ? '#22c55e' : '#f59e0b';
+          ctx.strokeStyle = ['#22c55e', '#f59e0b', '#9ca3af'][pass];
           ctx.lineWidth = 1.5;
+          ctx.setLineDash(pass === 2 ? [4, 4] : []);
           ctx.stroke();
+          ctx.setLineDash([]);
         }
       }
     }
@@ -685,8 +689,7 @@ function enableLegendReordering(legend) {
 
   function drawHyperedges() {
     if (!meta.hyperedges || !meta.hyperedges.length || camera.scale < 0.4) return;
-    const limit = Math.min(meta.hyperedges.length, 100);
-    for (let h = 0; h < limit; h++) {
+    for (let h = 0; h < meta.hyperedges.length; h++) {
       const he = meta.hyperedges[h];
       const points = [];
       for (const i of he.nodes) {

@@ -324,3 +324,45 @@ fn a_refresh_keeps_the_limit_of_a_canvas_page() {
     run(&["update", "."], "");
     assert!(large());
 }
+
+/// `--no-viz` on a tree with no change removes our page; a number too large for the limit is no
+/// limit; a commit with no source change leaves `graph.html` alone.
+#[test]
+fn an_unchanged_tree_follows_no_viz_and_a_moved_head_keeps_the_page() {
+    let t = TempDir::new();
+    let root = t.path();
+    let commit = || {
+        let mut c = vec!["-c", "core.hooksPath=/dev/null"];
+        c.extend_from_slice(&COMMIT);
+        c.extend_from_slice(&["--allow-empty", "-m", "x"]);
+        git(root, &c);
+    };
+    let run = |args: &[&str], limit: &str| {
+        let env = [
+            ("GRAPHIFY_VIZ_NODE_LIMIT", limit),
+            ("GRAPHIFY_MTIME_GRANULARITY_MS", "0"),
+        ];
+        let r = run_in(root, args, &env);
+        assert_eq!(r.code, Some(0), "{args:?}: {}", r.stderr);
+        r
+    };
+    git(root, &["init", "-q"]);
+    write(&t.join("a.py"), "def a():\n    b()\n\ndef b():\n    a()\n");
+    git(root, &["add", "."]);
+    commit();
+    run(&["build", "."], "99999999999999999999999999");
+    let html = t.join("graphify-out/graph.html");
+    let stamp = || {
+        fs::metadata(&html)
+            .and_then(|m| m.modified())
+            .expect("page")
+    };
+    let before = stamp();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    commit();
+    run(&["update", "."], "");
+    assert_eq!(stamp(), before, "rendered again");
+    let r = run(&["update", ".", "--no-viz"], "");
+    assert!(!html.exists());
+    assert!(r.stderr.contains("turned off"), "{}", r.stderr);
+}

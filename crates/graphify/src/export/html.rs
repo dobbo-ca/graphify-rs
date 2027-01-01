@@ -308,11 +308,18 @@ pub fn html_from_json(
         if legend.len() <= 1 {
             return Ok(Html::Skipped);
         }
-        if legend.len() > MAX_NODES_FOR_VIZ {
+        let most = limit.max(MAX_NODES_FOR_VIZ);
+        if legend.len() > most {
             return Err(Error::Other(format!(
-                "graph has {} communities - too large for HTML viz (limit: {MAX_NODES_FOR_VIZ})",
+                "graph has {} communities - too large for HTML viz (limit: {most})",
                 legend.len()
             )));
+        }
+        // In one pass: a scan of the links for each community is quadratic.
+        let mut degrees: BTreeMap<i64, usize> = BTreeMap::new();
+        for &(a, b) in links.keys() {
+            *degrees.entry(a).or_default() += 1;
+            *degrees.entry(b).or_default() += 1;
         }
         let nodes: Vec<Node> = legend
             .iter()
@@ -323,7 +330,7 @@ pub fn html_from_json(
                 community_name: name.clone(),
                 source_file: String::new(),
                 file_type: String::new(),
-                degree: links.keys().filter(|(a, b)| *a == c || *b == c).count(),
+                degree: degrees.get(&c).copied().unwrap_or(0),
                 members: Some(*count),
                 lesson: None,
             })
@@ -364,7 +371,15 @@ pub fn html_from_json(
                 ]))
             })
             .collect();
-        render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
+        // More communities than the vis page draws, within the limit: their graph is the
+        // Canvas page, as upstream.
+        if nodes.len() > MAX_NODES_FOR_VIZ {
+            super::html_large::render_communities(
+                &v, &legend, &links, hyperedges, out, limit, hulls,
+            )?;
+        } else {
+            render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
+        }
         return Ok(Html::Aggregated {
             nodes: nodes.len(),
             edges: edges.len(),
@@ -372,7 +387,8 @@ pub fn html_from_json(
     }
 
     if v.nodes.len() > MAX_NODES_FOR_VIZ {
-        super::html_large::render(&v, &community, json_path, out, limit)?;
+        let lessons = load_overlay(json_path, None);
+        super::html_large::render(&v, &community, &lessons, None, out, limit, hulls)?;
         return Ok(Html::Full);
     }
 

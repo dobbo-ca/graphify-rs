@@ -659,7 +659,7 @@ fn insert_at(b: &[u8]) -> usize {
 
 /// Go `hookScript`, D-320/D-321: the block `hook_install` puts in hook `h`. `self_` is Go's
 /// `self`; `sub` is the directory to update, relative to the work tree (empty: all of it).
-fn hook_script(h: &str, self_: &str, sub: &str, viz_limit: Option<u64>) -> String {
+fn hook_script(h: &str, self_: &str, sub: &str, viz_limit: Option<usize>) -> String {
     // A number, so nothing to quote; a run's own variable wins.
     let viz = viz_limit.map_or_else(String::new, |n| {
         format!("export GRAPHIFY_VIZ_NODE_LIMIT=\"${{GRAPHIFY_VIZ_NODE_LIMIT:-{n}}}\"\n")
@@ -707,7 +707,7 @@ nohup /bin/sh -c '{RUNNER}' graphify-hook {exe} "$PWD" >>"$_gfy_log" 2>&1 </dev/
 
 /// The `viz_node_limit` of the `.graphifyrc` at the top of the work tree; a file that cannot be
 /// used is a warning and sets none.
-fn rc_viz_limit(root: &Path, stderr: Out<'_>) -> Result<Option<u64>, Error> {
+fn rc_viz_limit(root: &Path, stderr: Out<'_>) -> Result<Option<usize>, Error> {
     let top = own_top(&s(root)).unwrap_or_else(|| s(root));
     match ask_rc(&join(&[&top, ".graphifyrc"])) {
         Ok(rc) => Ok(rc.viz_node_limit),
