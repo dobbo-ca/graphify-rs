@@ -217,3 +217,23 @@ fn test_extract_js_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+/// An id does not grow with the depth of the namespaces (as D-1222 for OCaml).
+#[test]
+fn deep_namespaces_keep_ids_bounded() {
+    let n = 300;
+    let src = "namespace Abcdefgh {".repeat(n) + &"}".repeat(n);
+    let r = crate::extract::tests::util::extract_fast("a.ts", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "Abcdefgh"));
+    let longest = r.nodes.iter().map(|n| n.id.len()).max();
+    assert!(longest <= Some(600), "{longest:?}");
+}
+
+/// Each field looked at every type reference of the file.
+#[test]
+fn many_decorated_ts_fields_stay_fast() {
+    let fields: String = (0..3_000).map(|i| format!("@Dec() a{i}: A;\n")).collect();
+    let src = format!("class C {{\n{fields}}}\n");
+    let r = crate::extract::tests::util::extract_fast("a.ts", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "C.a2999"));
+}

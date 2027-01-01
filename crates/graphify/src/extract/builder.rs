@@ -16,6 +16,7 @@ use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
 
 use arborist::{Language, Node, TreeCursor};
 use gostd::strings::trim_space;
@@ -38,8 +39,8 @@ pub(crate) struct Builder {
     pub(crate) stem: String,
     pub(crate) res: Result,
     pub(crate) seen: HashSet<String>,
-    /// Go `jsNS`: enclosing JS/TS namespace names (read by `id` and `def`).
-    pub(crate) js_ns: Vec<String>,
+    /// Go `jsNS`: the JS/TS namespace around the walk (read by `id` and `def`).
+    pub(crate) js_ns: Option<Rc<JsNs>>,
     /// Go `jsNSDefs`: namespace members, kept if no plain def has the name.
     pub(crate) js_ns_defs: Vec<Def>,
     /// Go `strs`: text -> its number in `res.call_text`.
@@ -75,6 +76,58 @@ pub(crate) struct Builder {
     pub(super) java_names: std::rc::Rc<super::java::JavaNames>,
     /// D-390: the fields to make nodes of: (owner id, owner name, name, kind, location).
     fields: Vec<(String, String, String, &'static str, Loc)>,
+    /// See [`free_id`].
+    pub(crate) next_ids: HashMap<String, usize>,
+}
+
+/// A JS/TS namespace.
+pub(crate) struct JsNs {
+    /// The names of the namespaces down to this one, `\0` between them. D-1340: past
+    /// [`MAX_NS_PATH`] bytes a hash of them, so ids do not grow with the depth.
+    pub(crate) path: String,
+    /// The namespace around it.
+    pub(crate) up: Option<Rc<JsNs>>,
+}
+
+const MAX_NS_PATH: usize = 512;
+
+impl JsNs {
+    pub(crate) fn new(name: &str, up: Option<Rc<JsNs>>) -> JsNs {
+        let mut path = match &up {
+            Some(up) => format!("{}\0{name}", up.path),
+            None => name.to_string(),
+        };
+        if path.len() > MAX_NS_PATH {
+            path = salt_id("", &path);
+        }
+        JsNs { path, up }
+    }
+}
+
+/// `id`, or when it is taken `id` with `salt`, then with a number too. `next` keeps, for each id
+/// that got a number, the one to try first: a name that comes n times is not counted from 1 again
+/// each time.
+pub(crate) fn free_id(
+    next: &mut HashMap<String, usize>,
+    id: String,
+    salt: &str,
+    taken: impl Fn(&str) -> bool,
+) -> String {
+    if !taken(&id) {
+        return id;
+    }
+    let salted = make_id(&[&id, salt]);
+    if !taken(&salted) {
+        return salted;
+    }
+    let n = next.entry(salted).or_insert(2);
+    loop {
+        let numbered = make_id(&[&id, salt, &n.to_string()]);
+        if !taken(&numbered) {
+            return numbered;
+        }
+        *n += 1;
+    }
 }
 
 impl Builder {
@@ -91,7 +144,7 @@ impl Builder {
                 ..Result::default()
             },
             seen: HashSet::default(),
-            js_ns: Vec::new(),
+            js_ns: None,
             js_ns_defs: Vec::new(),
             strs: HashMap::default(),
             go_imps: HashMap::default(),
@@ -110,6 +163,7 @@ impl Builder {
             kt_file: super::kotlin_calls::KtFile::default(),
             java_names: std::rc::Rc::default(),
             fields: Vec::new(),
+            next_ids: HashMap::default(),
         };
         b.add_node(&file_id, &gostd::filepath::base(rel), model_line(1));
         b
@@ -182,15 +236,8 @@ impl Builder {
         loc: Loc,
         stubs: &HashSet<String>,
     ) -> String {
-        let mut id = plain.clone();
-        let mut n = 1;
-        while self.seen.contains(&id) || stubs.contains(&id) {
-            id = match n {
-                1 => make_id(&[&plain, kind]),
-                _ => make_id(&[&plain, kind, &n.to_string()]),
-            };
-            n += 1;
-        }
+        let taken = |i: &str| self.seen.contains(i) || stubs.contains(i);
+        let id = free_id(&mut self.next_ids, plain, kind, taken);
         self.add_node(&id, label, loc);
         if let Some(node) = self.res.nodes.last_mut() {
             node.attributes.insert(key, kind);
@@ -243,10 +290,10 @@ impl Builder {
     /// The plain id, and the spelling to claim it with.
     fn id_raw(&self, parts: &[&str]) -> (String, String) {
         let mut all: Vec<&str> = vec![&self.stem];
-        if !self.js_ns.is_empty() {
+        if let Some(ns) = &self.js_ns {
             // ponytail: the "ns" part keeps members off plain ids, a name "ns_x" still collides
             all.push("ns");
-            all.extend(self.js_ns.iter().map(String::as_str));
+            all.extend(ns.path.split('\0'));
         }
         all.extend_from_slice(parts);
         let id = make_id(&all);
@@ -370,7 +417,7 @@ impl Builder {
             file: (&self.file).into(),
             ..Def::default()
         };
-        if !self.js_ns.is_empty() {
+        if self.js_ns.is_some() {
             self.js_ns_defs.push(d);
             return;
         }
@@ -897,6 +944,36 @@ pub(crate) fn walk<'t>(n: Option<Node<'t>>, f: impl FnMut(Node<'t>) -> bool) {
     }
 }
 
+/// The children of `n`. `Node::child(i)` reads the ones before it again. That is cheap for the first
+/// few, all that most nodes have (#762), but quadratic for a long run of comments or an `ERROR` node:
+/// the rest come from one read.
+pub(crate) fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    let mut all = Vec::new();
+    (0..n.child_count()).filter_map(move |i| {
+        if i < 16 {
+            return n.child(i);
+        }
+        if all.is_empty() {
+            n.children(&mut all);
+        }
+        all.get(i as usize).copied()
+    })
+}
+
+/// [`kids`] for the named children.
+pub(crate) fn named_kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+    let mut all = Vec::new();
+    (0..n.named_child_count()).filter_map(move |i| {
+        if i < 16 {
+            return n.named_child(i);
+        }
+        if all.is_empty() {
+            n.named_children(&mut all);
+        }
+        all.get(i as usize).copied()
+    })
+}
+
 /// The nodes above `n`, the nearest first.
 pub(crate) fn climb(n: Node<'_>) -> Vec<Node<'_>> {
     std::iter::successors(n.parent(), |p| p.parent()).collect()
@@ -926,6 +1003,21 @@ impl<'t> Climber<'t> {
 
     /// The nodes above `n`, the nearest first.
     pub(crate) fn climb(&mut self, n: Node<'t>) -> Vec<Node<'t>> {
+        self.above(n).collect()
+    }
+
+    /// [`Climber::climb`], for a caller that stops early.
+    pub(crate) fn above(&mut self, n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
+        let (far, outer) = match self.seek(n) {
+            true => (Vec::new(), &self.outer[..]),
+            false => (climb(n), &[][..]),
+        };
+        let near = self.ups.iter().rev().chain(outer).copied();
+        far.into_iter().chain(near)
+    }
+
+    /// Moves to `n`; false when it is not further on, and then back to the top.
+    fn seek(&mut self, n: Node<'t>) -> bool {
         while self.cur.node() != n {
             let at = self.cur.node();
             if at.end_byte() >= n.end_byte() && self.cur.goto_first_child() {
@@ -934,13 +1026,12 @@ impl<'t> Climber<'t> {
             }
             while !self.cur.goto_next_sibling() {
                 if self.ups.pop().is_none() || !self.cur.goto_parent() {
-                    // `n` is not further on.
                     *self = Climber::new(self.top, std::mem::take(&mut self.outer));
-                    return climb(n);
+                    return false;
                 }
             }
         }
-        self.ups.iter().rev().chain(&self.outer).copied().collect()
+        true
     }
 }
 

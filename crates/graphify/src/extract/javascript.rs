@@ -9,13 +9,17 @@
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::rc::Rc;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::{Language, Node};
 use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, fields, to_upper};
 
-use super::builder::{Builder, go_text, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, JsNs, go_text, kids, line, named_kids, node_text, parse_root, recv_text, walk,
+    walk_kinds,
+};
 use super::extract::{DYN_IMPORT, Def, Imp, Result};
 use super::golang::{field_text, unquote};
 use super::jsnew::{JsNews, is_class_name, unparen};
@@ -169,8 +173,8 @@ struct JsBody {
     start: u32,
     end: u32,
     caller_id: String,
-    /// Namespaces around the body.
-    ns: Vec<String>,
+    /// The namespace around the body.
+    ns: Option<Rc<JsNs>>,
     /// A method of the object the caller returns: its `this` is not the caller's.
     returned: bool,
 }
@@ -398,10 +402,8 @@ fn extract_js_typed(
         };
         let [call, new, method, export, jsx] = js_masks(lang);
 
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i) {
-                js.js_statement(n, root, src, "");
-            }
+        for n in kids(root) {
+            js.js_statement(n, root, src, "");
         }
         // One walk serves the import calls and every body jsCalls registered. The
         // bodies are in source order and nest, so a stack holds the open ones and
@@ -627,7 +629,7 @@ fn js_wrapped(n: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
         | "class"
         | "member_expression" => {}
         kind => {
-            for c in (0..n.named_child_count()).filter_map(|i| n.named_child(i)) {
+            for c in named_kids(n) {
                 let callee = matches!(kind, "call_expression" | "new_expression")
                     && c.kind() == "identifier";
                 if !callee {
@@ -646,7 +648,7 @@ impl Js {
     fn js_private(&mut self, root: Node<'_>, src: &[u8]) {
         let mut module = false;
         let mut names: HashSet<String> = HashSet::from_iter([self.b.res.default.clone()]);
-        for st in (0..root.named_child_count()).filter_map(|i| root.named_child(i)) {
+        for st in named_kids(root) {
             module |= matches!(st.kind(), "import_statement" | "export_statement");
             if st.kind() != "export_statement" {
                 continue;
@@ -660,7 +662,7 @@ impl Js {
                 continue;
             };
             names.insert(field_text(d, "name", src));
-            let decls = (0..d.named_child_count()).filter_map(|i| d.named_child(i));
+            let decls = named_kids(d);
             names.extend(decls.map(|v| field_text(v, "name", src)));
         }
         if !module {
@@ -684,8 +686,7 @@ impl Js {
             if d.kind() != "lexical_declaration" && d.kind() != "variable_declaration" {
                 return true;
             }
-            for i in 0..d.named_child_count() {
-                let Some(dc) = d.named_child(i) else { continue };
+            for dc in named_kids(d) {
                 let nm = dc.child_by_field_name("name");
                 let val = dc.child_by_field_name("value");
                 let Some(nm) = nm.filter(|_| dc.kind() == "variable_declarator") else {
@@ -726,7 +727,7 @@ impl Js {
                 }
                 if let Some(d) = d {
                     self.js_statement(d, n, src, owner);
-                    if !self.b.js_ns.is_empty() {
+                    if self.b.js_ns.is_some() {
                         let id = self.b.id(&[&field_text(d, "name", src)]);
                         self.js_exp.insert(id);
                     }
@@ -736,8 +737,7 @@ impl Js {
                 if let Some(s) = s {
                     self.js_imp(n, &unquote(&node_text(s, src)), src, true);
                 } else if let Some(c) = child_by_kind(n, "export_clause") {
-                    for i in 0..c.named_child_count() {
-                        let Some(sp) = c.named_child(i) else { continue };
+                    for sp in named_kids(c) {
                         let mut e = field_text(sp, "name", src);
                         let a = field_text(sp, "alias", src);
                         if a == "default" {
@@ -773,8 +773,7 @@ impl Js {
                 if !self.js_member_assign(n, src) {
                     // Only a closure in a call statement is the file's call.
                     let mut owner = owner.to_string();
-                    for i in 0..n.child_count() {
-                        let Some(c) = n.child(i) else { continue };
+                    for c in kids(n) {
                         if c.kind() == "call_expression" || c.kind() == "new_expression" {
                             owner = self.b.file_id.clone();
                             // Its closures' members belong to the file.
@@ -815,17 +814,16 @@ impl Js {
             let id = self.b.id(&[&name]);
             self.const_node(&id, &name, line(n));
         }
-        self.b.js_ns.push(name);
+        let around = self.b.js_ns.clone();
+        self.b.js_ns = Some(Rc::new(JsNs::new(&name, around.clone())));
         self.js_children(n, src, owner);
-        self.b.js_ns.pop();
+        self.b.js_ns = around;
     }
 
     /// Go `jsChildren`.
     fn js_children(&mut self, n: Node<'_>, src: &[u8], owner: &str) {
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i) {
-                self.js_statement(c, n, src, owner);
-            }
+        for c in kids(n) {
+            self.js_statement(c, n, src, owner);
         }
     }
 
@@ -975,8 +973,7 @@ impl Js {
                 names.push(format!("* as {l}"));
             }
             "object_pattern" => {
-                for i in 0..nm.named_child_count() {
-                    let Some(p) = nm.named_child(i) else { continue };
+                for p in named_kids(nm) {
                     match p.kind() {
                         "shorthand_property_identifier_pattern" => {
                             names.push(node_text(p, src).into_owned());
@@ -1007,8 +1004,7 @@ impl Js {
                 im.names.extend(names);
             } else if nm.kind() == "object_pattern" {
                 // Upstream takes every key, whatever its value binds (`a: { x }`, `a: b = 1`).
-                for i in 0..nm.named_child_count() {
-                    let Some(p) = nm.named_child(i) else { continue };
+                for p in named_kids(nm) {
                     let key = match p.kind() {
                         "shorthand_property_identifier_pattern" => Some(p),
                         "pair_pattern" => p.child_by_field_name("key"),
@@ -1043,8 +1039,7 @@ impl Js {
         if r.kind() == "identifier" {
             self.b.res.default = node_text(r, src).into_owned();
         } else if r.kind() == "object" {
-            for i in 0..r.named_child_count() {
-                let Some(p) = r.named_child(i) else { continue };
+            for p in named_kids(r) {
                 match p.kind() {
                     "shorthand_property_identifier" => {
                         self.b.res.exports.push(node_text(p, src).into_owned());
@@ -1090,14 +1085,10 @@ impl Js {
     /// defined twice makes the object's members uncertain: none is recorded.
     fn js_default_members(&mut self, obj: Node<'_>, src: &[u8]) {
         let mut names: Vec<String> = Vec::new();
-        for i in 0..obj.named_child_count() {
-            let Some(m) = obj.named_child(i) else {
-                continue;
-            };
+        for m in named_kids(obj) {
             match m.kind() {
                 "method_definition" => {
-                    let plain = (0..m.child_count())
-                        .filter_map(|j| m.child(j))
+                    let plain = kids(m)
                         .all(|c| !matches!(c.kind(), "get" | "set" | "computed_property_name"));
                     let nm = field_text(m, "name", src);
                     if !plain || nm.is_empty() || names.contains(&nm) {
@@ -1122,10 +1113,7 @@ impl Js {
                 _ => return,
             }
         }
-        for i in 0..obj.named_child_count() {
-            let Some(m) = obj.named_child(i) else {
-                continue;
-            };
+        for m in named_kids(obj) {
             if m.kind() == "method_definition" {
                 let nm = field_text(m, "name", src);
                 if !degenerate_name(&nm) {
@@ -1169,15 +1157,12 @@ impl Js {
             }
         }
         if let Some(c) = child_by_kind(n, "export_clause") {
-            for i in 0..c.named_child_count() {
-                if let Some(sp) = c.named_child(i) {
-                    js_imp_spec(sp, src, &mut names);
-                }
+            for sp in named_kids(c) {
+                js_imp_spec(sp, src, &mut names);
             }
         }
         if let Some(c) = child_by_kind(n, "import_clause") {
-            for i in 0..c.named_child_count() {
-                let Some(k) = c.named_child(i) else { continue };
+            for k in named_kids(c) {
                 match k.kind() {
                     "identifier" => names.push(format!("default as {}", node_text(k, src))),
                     // graphify-rs-0gc.2: `import * as ns` binds the module to `ns`.
@@ -1187,10 +1172,8 @@ impl Js {
                         }
                     }
                     "named_imports" => {
-                        for j in 0..k.named_child_count() {
-                            if let Some(sp) = k.named_child(j) {
-                                js_imp_spec(sp, src, &mut names);
-                            }
+                        for sp in named_kids(k) {
+                            js_imp_spec(sp, src, &mut names);
                         }
                     }
                     _ => {}
@@ -1212,10 +1195,7 @@ impl Js {
         } else {
             "inherits"
         };
-        for i in 0..clause.named_child_count() {
-            let Some(mut c) = clause.named_child(i) else {
-                continue;
-            };
+        for mut c in named_kids(clause) {
             if c.kind() == "generic_type" {
                 let Some(g) = c.named_child(0) else { continue };
                 c = g;
@@ -1294,10 +1274,8 @@ impl Js {
         self.b.def(&class_id, &name, &name, line(n));
         if let Some(h) = child_by_kind(n, "class_heritage") {
             self.js_heritage(&class_id, h, src);
-            for i in 0..h.named_child_count() {
-                if let Some(c) = h.named_child(i)
-                    && (c.kind() == "extends_clause" || c.kind() == "implements_clause")
-                {
+            for c in named_kids(h) {
+                if c.kind() == "extends_clause" || c.kind() == "implements_clause" {
                     self.js_heritage(&class_id, c, src);
                 }
             }
@@ -1338,16 +1316,13 @@ impl Js {
         // `method_signature` or `method_definition` there is a member too, labelled `.name()` as
         // upstream writes it (flag `true`: no `labels differ`).
         let mut members: Vec<(Node<'_>, bool)> = Vec::new();
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else { continue };
+        for m in kids(body) {
             if m.kind() == "ERROR" {
-                for j in 0..m.child_count() {
-                    if let Some(c) = m.child(j)
-                        && matches!(
-                            c.kind(),
-                            "abstract_method_signature" | "method_signature" | "method_definition"
-                        )
-                    {
+                for c in kids(m) {
+                    if matches!(
+                        c.kind(),
+                        "abstract_method_signature" | "method_signature" | "method_definition"
+                    ) {
                         members.push((c, c.kind() != "abstract_method_signature"));
                     }
                 }
@@ -1506,10 +1481,7 @@ impl Js {
         src: &[u8],
     ) -> Vec<(String, Loc)> {
         let mut made = Vec::new();
-        for i in 0..members.named_child_count() {
-            let Some(m) = members.named_child(i) else {
-                continue;
-            };
+        for m in named_kids(members) {
             if m.kind() != "method_definition" && m.kind() != "method_signature" {
                 continue;
             }
@@ -1563,10 +1535,8 @@ impl Js {
         // can be an assignment to a local.
         let mut spilled = false;
         // Every child: a missing `;` is no named one.
-        for i in 0..body.child_count() {
-            let Some(m) = body.child(i) else {
-                continue;
-            };
+        let members: Vec<Node<'_>> = kids(body).collect();
+        for (i, &m) in members.iter().enumerate() {
             spilled |= match m.kind() {
                 "field_definition" => matches!(
                     field_text(m, "property", src).as_str(),
@@ -1583,7 +1553,7 @@ impl Js {
                 "public_field_definition" | "field_definition"
                     if !m.child_by_field_name("value").is_some_and(js_func_value)
                         && !(m.kind() == "field_definition"
-                            && (spilled || js_field_garbled(body, i, src))) =>
+                            && (spilled || js_field_garbled(&members, i, src))) =>
                 {
                     found.extend(
                         m.child_by_field_name("name")
@@ -1594,8 +1564,7 @@ impl Js {
                     let Some(ps) = m.child_by_field_name("parameters") else {
                         continue;
                     };
-                    for j in 0..ps.named_child_count() {
-                        let Some(p) = ps.named_child(j) else { continue };
+                    for p in named_kids(ps) {
                         if (p.kind() == "required_parameter" || p.kind() == "optional_parameter")
                             && (child_by_kind(p, "accessibility_modifier").is_some()
                                 || child_by_kind(p, "readonly").is_some())
@@ -1641,18 +1610,20 @@ impl Js {
     /// class (a field and a parameter property) is one node. No Def: no call binds to a field.
     fn flush_field_nodes(&mut self) {
         let mut done: HashSet<(String, String)> = HashSet::default();
+        // The stubs of unresolved decorators (id `make_id(file, name)`).
+        let refs = self.b.res.type_refs.iter().filter(|t| t.stub);
+        let stubs: HashSet<String> = refs.map(|t| make_id(&[&self.b.file, &t.name])).collect();
+        let taken = |b: &Builder, id: &str| b.seen.contains(id) || stubs.contains(id);
+        // The methods a field holds, in their order.
+        let mut methods: HashMap<(String, String), Vec<String>> = HashMap::default();
+        for (c, f, mid) in &self.js_field_methods {
+            let held = methods.entry((c.clone(), f.clone())).or_default();
+            held.push(mid.clone());
+        }
         for (class_id, class, fname, fid, loc) in std::mem::take(&mut self.js_field_pending) {
             if !done.insert((class_id.clone(), fname.clone())) {
                 continue;
             }
-            // Taken: a node, or the stub of an unresolved decorator (id `make_id(file, name)`).
-            let taken = |b: &Builder, id: &str| {
-                b.seen.contains(id)
-                    || b.res
-                        .type_refs
-                        .iter()
-                        .any(|t| t.stub && make_id(&[&b.file, &t.name]) == id)
-            };
             let fid_base = fid.clone();
             let mut id = fid;
             let mut n = 1;
@@ -1671,12 +1642,8 @@ impl Js {
                 continue;
             }
             self.b.add_node(&id, &format!("{class}.{fname}"), loc);
-            for (c, f, mid) in std::mem::take(&mut self.js_field_methods) {
-                if c == class_id && f == fname {
-                    push_method(&mut self.b, &id, &mid, loc);
-                } else {
-                    self.js_field_methods.push((c, f, mid));
-                }
+            for mid in (methods.remove(&(class_id.clone(), fname)).into_iter()).flatten() {
+                push_method(&mut self.b, &id, &mid, loc);
             }
             self.b.res.edges.push(Edge {
                 source: class_id.into(),
@@ -1688,14 +1655,15 @@ impl Js {
                 ..Edge::default()
             });
         }
+        self.js_field_methods
+            .retain(|(c, f, _)| methods.contains_key(&(c.clone(), f.clone())));
     }
 
     /// Go `jsSignature`: records the types the parameters and the return type of the method
     /// `m` name, and the decorators of its parameters.
     fn js_signature(&mut self, id: &str, m: Node<'_>, src: &[u8]) {
         if let Some(ps) = m.child_by_field_name("parameters") {
-            for i in 0..ps.named_child_count() {
-                let Some(p) = ps.named_child(i) else { continue };
+            for p in named_kids(ps) {
                 self.js_type_names(id, p.child_by_field_name("type"), src, line(m));
                 self.js_decorators(id, p, src);
             }
@@ -1731,10 +1699,8 @@ impl Js {
 
     /// Go `jsDecorators`: records the decorators that are children of `n`.
     fn js_decorators(&mut self, id: &str, n: Node<'_>, src: &[u8]) {
-        for i in 0..n.child_count() {
-            if let Some(d) = n.child(i)
-                && d.kind() == "decorator"
-            {
+        for d in kids(n) {
+            if d.kind() == "decorator" {
                 self.js_decorator(id, d, src);
             }
         }
@@ -1751,9 +1717,7 @@ impl Js {
         if let Some(x) = e
             && x.kind() == "parenthesized_expression"
         {
-            let kids: Vec<Node<'_>> = (0..x.named_child_count())
-                .filter_map(|i| x.named_child(i))
-                .collect();
+            let kids: Vec<Node<'_>> = named_kids(x).collect();
             e = kids
                 .iter()
                 .rev()
@@ -1812,10 +1776,7 @@ impl Js {
         if let Some(body) = n.child_by_field_name("body")
             && n.kind() == "interface_declaration"
         {
-            for i in 0..body.named_child_count() {
-                let Some(m) = body.named_child(i) else {
-                    continue;
-                };
+            for m in named_kids(body) {
                 if m.kind() == "property_signature" {
                     self.js_type_names(&id, m.child_by_field_name("type"), src, line(m));
                     self.js_prop_node(&id, &name, m, false, src);
@@ -1831,8 +1792,7 @@ impl Js {
             && let Some(value) = n.child_by_field_name("value")
             && let Some(v) = js_alias_literal(value, src)
         {
-            for i in 0..v.named_child_count() {
-                let Some(m) = v.named_child(i) else { continue };
+            for m in named_kids(v) {
                 if m.kind() == "method_signature" || js_fn_property(m) {
                     self.js_iface_method(&id, &name, m, src);
                 } else if m.kind() == "property_signature" && value.kind() == "object_type" {
@@ -1906,10 +1866,7 @@ impl Js {
     /// [`Js::flush_enum_members`]. A bare member is a `property_identifier`; `A = 1` is an
     /// `enum_assignment` whose name may be a quoted string.
     fn js_enum_members(&mut self, enum_id: &str, body: Node<'_>, src: &[u8]) {
-        for i in 0..body.named_child_count() {
-            let Some(m) = body.named_child(i) else {
-                continue;
-            };
+        for m in named_kids(body) {
             let name_node = match m.kind() {
                 "property_identifier" => Some(m),
                 "enum_assignment" => m.child_by_field_name("name"),
@@ -2050,8 +2007,7 @@ impl Js {
         let top = p.is_some_and(|x| x.kind() == "program");
         // An exported variable of a namespace body is an orphan node.
         let in_ns = exported && js_in_namespace(p);
-        for i in 0..n.child_count() {
-            let Some(d) = n.child(i) else { continue };
+        for d in kids(n) {
             if d.kind() != "variable_declarator" {
                 continue;
             }
@@ -2118,13 +2074,8 @@ impl Js {
                     .child_by_field_name("name")
                     .filter(|n| n.kind() == "identifier" && !degenerate_name(&node_text(*n, src)));
                 if let Some(members) = js_members(v).filter(|_| name.is_some()) {
-                    for i in 0..members.named_child_count() {
-                        if let Some(m) = members
-                            .named_child(i)
-                            .filter(|m| m.kind() == "method_definition")
-                        {
-                            self.js_lit_method(m, src);
-                        }
+                    for m in named_kids(members).filter(|m| m.kind() == "method_definition") {
+                        self.js_lit_method(m, src);
                     }
                 }
                 continue;
@@ -2166,10 +2117,7 @@ impl Js {
         }
         let req = js_require_call(val, src);
         if nm.kind() == "object_pattern" && exported {
-            for i in 0..nm.named_child_count() {
-                let Some(pr) = nm.named_child(i) else {
-                    continue;
-                };
+            for pr in named_kids(nm) {
                 let mut name = String::new();
                 match pr.kind() {
                     "shorthand_property_identifier_pattern" => {
@@ -2355,11 +2303,8 @@ impl Js {
         js_top_closures(inner, &mut closures);
         closures.retain(|c| c.child_by_field_name("body").is_some());
         let declares = |c: &Node<'_>| {
-            c.child_by_field_name("body").is_some_and(|b| {
-                (0..b.named_child_count())
-                    .filter_map(|i| b.named_child(i))
-                    .any(|d| field_text(d, "name", src) == name)
-            })
+            c.child_by_field_name("body")
+                .is_some_and(|b| named_kids(b).any(|d| field_text(d, "name", src) == name))
         };
         if closures.is_empty() || closures.iter().any(declares) {
             return;
@@ -2422,30 +2367,15 @@ impl Js {
                 || t.starts_with("module.exports.")
                 || t.starts_with("exports.")
         }
-        for i in 0..prog.named_child_count() {
-            let Some(st) = prog.named_child(i) else {
-                continue;
-            };
+        for st in named_kids(prog) {
             match st.kind() {
                 "export_statement" => {
-                    for j in 0..st.child_count() {
-                        let Some(c) = st.child(j) else { continue };
+                    for c in kids(st) {
                         match c.kind() {
                             "identifier" => add(&mut objs, Some(c), src),
-                            "export_clause" => {
-                                for k in 0..c.named_child_count() {
-                                    let f = c
-                                        .named_child(k)
-                                        .and_then(|x| x.child_by_field_name("name"));
-                                    add(&mut objs, f, src);
-                                }
-                            }
-                            "lexical_declaration" | "variable_declaration" => {
-                                for k in 0..c.named_child_count() {
-                                    let f = c
-                                        .named_child(k)
-                                        .and_then(|x| x.child_by_field_name("name"));
-                                    add(&mut objs, f, src);
+                            "export_clause" | "lexical_declaration" | "variable_declaration" => {
+                                for x in named_kids(c) {
+                                    add(&mut objs, x.child_by_field_name("name"), src);
                                 }
                             }
                             _ => {}
@@ -2454,8 +2384,7 @@ impl Js {
                 }
                 "lexical_declaration" | "variable_declaration" => {
                     // `var x = module.exports = ...` or `var x = exports`.
-                    for k in 0..st.named_child_count() {
-                        let Some(d) = st.named_child(k) else { continue };
+                    for d in named_kids(st) {
                         let (Some(nm), Some(v)) = (
                             d.child_by_field_name("name"),
                             d.child_by_field_name("value"),
@@ -2512,8 +2441,7 @@ impl Js {
                     } else if let Some(v) = v
                         && v.kind() == "object"
                     {
-                        for k in 0..v.named_child_count() {
-                            let Some(pr) = v.named_child(k) else { continue };
+                        for pr in named_kids(v) {
                             match pr.kind() {
                                 "shorthand_property_identifier" => {
                                     objs.insert(node_text(pr, src).into_owned());
@@ -2548,15 +2476,11 @@ impl Js {
             return;
         };
         let mut objs: HashMap<String, Node<'_>> = HashMap::default();
-        for i in 0..body.named_child_count() {
-            let Some(st) = body.named_child(i) else {
-                continue;
-            };
+        for st in named_kids(body) {
             if st.kind() != "lexical_declaration" && st.kind() != "variable_declaration" {
                 continue;
             }
-            for j in 0..st.named_child_count() {
-                let Some(d) = st.named_child(j) else { continue };
+            for d in named_kids(st) {
                 let nm = d.child_by_field_name("name");
                 let v = d.child_by_field_name("value");
                 if d.kind() == "variable_declarator"
@@ -2568,10 +2492,7 @@ impl Js {
                 }
             }
         }
-        for i in 0..body.named_child_count() {
-            let Some(st) = body.named_child(i) else {
-                continue;
-            };
+        for st in named_kids(body) {
             let a = first_named(st);
             let Some(a) = a.filter(|a| {
                 st.kind() == "expression_statement" && a.kind() == "assignment_expression"
@@ -2690,9 +2611,7 @@ impl Js {
         };
         let mut obj = Some(body);
         if body.kind() == "statement_block" {
-            let mut rets = (0..body.named_child_count())
-                .filter_map(|i| body.named_child(i))
-                .filter(|c| c.kind() == "return_statement");
+            let mut rets = named_kids(body).filter(|c| c.kind() == "return_statement");
             obj = rets.next().and_then(first_named);
             if rets.next().is_some() {
                 return;
@@ -2704,16 +2623,11 @@ impl Js {
         let Some(obj) = obj.filter(|o| o.kind() == "object") else {
             return;
         };
-        for i in 0..obj.named_child_count() {
-            if let Some(m) = obj
-                .named_child(i)
-                .filter(|m| m.kind() == "method_definition")
-            {
-                let n = self.js_bodies.len();
-                self.js_calls(m.child_by_field_name("body"), caller_id);
-                for b in &mut self.js_bodies[n..] {
-                    b.returned = true;
-                }
+        for m in named_kids(obj).filter(|m| m.kind() == "method_definition") {
+            let n = self.js_bodies.len();
+            self.js_calls(m.child_by_field_name("body"), caller_id);
+            for b in &mut self.js_bodies[n..] {
+                b.returned = true;
             }
         }
     }
@@ -2725,8 +2639,7 @@ impl Js {
         let Some(n) = n else {
             return;
         };
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             match c.kind() {
                 "function_declaration" | "generator_function_declaration" => {
                     let name = field_text(c, "name", src);
@@ -2854,9 +2767,9 @@ impl Js {
                     return;
                 }
                 // Innermost namespace first; a name in none is a plain global call.
-                for k in (1..=body.ns.len()).rev() {
+                for ns in std::iter::successors(body.ns.as_ref(), |ns| ns.up.as_ref()) {
                     let mut parts: Vec<&str> = vec![self.b.stem.as_str(), "ns"];
-                    parts.extend(body.ns[..k].iter().map(String::as_str));
+                    parts.extend(ns.path.split('\0'));
                     parts.push(&name);
                     let id = make_id(&parts);
                     if self.b.seen.contains(&id) && !self.js_bare.contains(&id) {
@@ -3110,8 +3023,7 @@ fn ts_type_name(n: Node<'_>, src: &[u8]) -> Option<String> {
         "generic_type" => ts_type_name(n.child_by_field_name("name")?, src),
         "union_type" => {
             let mut found = None;
-            for i in 0..n.named_child_count() {
-                let m = n.named_child(i)?;
+            for m in named_kids(n) {
                 if matches!(node_text(m, src).as_ref(), "null" | "undefined") {
                     continue;
                 }
@@ -3143,14 +3055,12 @@ fn js_rebinds_this(n: Node<'_>) -> bool {
 }
 
 /// Whether the JavaScript grammar lost its place at the `field_definition` that is child `i` of
-/// the class body, so its `property` may be a Flow type or a statement keyword (#320).
-fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
-    let Some(m) = body.child(i) else {
-        return false;
-    };
-    let code = |j: u32| body.child(j).filter(|c| c.kind() != "comment");
-    let prev = (0..i).rev().find_map(code);
-    let mut after = (i + 1..body.child_count()).filter_map(code);
+/// the class body `members`, so its `property` may be a Flow type or a statement keyword (#320).
+fn js_field_garbled(members: &[Node<'_>], i: usize, src: &[u8]) -> bool {
+    let m = members[i];
+    let code = |c: &&Node<'_>| c.kind() != "comment";
+    let prev = members[..i].iter().rfind(code).copied();
+    let mut after = members[i + 1..].iter().filter(code).copied();
     let (next, second) = (after.next(), after.next());
     // A missing `;` shows a split line only when the members on both sides of it share a row.
     let one_row = |a: Node<'_>, b: Node<'_>| a.end_position().row == b.start_position().row;
@@ -3164,9 +3074,7 @@ fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
     {
         return true;
     }
-    (0..m.child_count())
-        .filter_map(|j| m.child(j))
-        .any(|e| e.kind() == "ERROR" && (Some(e.start_byte()) < name || !annotation(e)))
+    kids(m).any(|e| e.kind() == "ERROR" && (Some(e.start_byte()) < name || !annotation(e)))
         || prev.is_some_and(|p| {
             p.is_missing() && one_row(p, m)
                 || p.kind() == "ERROR"
@@ -3187,10 +3095,7 @@ fn js_field_garbled(body: Node<'_>, i: u32, src: &[u8]) -> bool {
 fn js_ctor_fields<'t>(body: Node<'t>, src: &[u8]) -> Vec<Node<'t>> {
     let mut found: Vec<Node<'t>> = Vec::new();
     let mut funcs: HashSet<String> = HashSet::default();
-    for i in 0..body.named_child_count() {
-        let Some(m) = body.named_child(i) else {
-            continue;
-        };
+    for m in named_kids(body) {
         if m.kind() == "field_definition"
             && m.child_by_field_name("value").is_some_and(js_func_value)
         {
@@ -3241,10 +3146,7 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
     let is_static = |m: Node<'_>| child_by_kind(m, "static").is_some();
     // (tier, static, field, type)
     let mut found: Vec<(u8, bool, String, String)> = Vec::new();
-    for i in 0..body.named_child_count() {
-        let Some(m) = body.named_child(i) else {
-            continue;
-        };
+    for m in named_kids(body) {
         match m.kind() {
             "public_field_definition" | "field_definition" => {
                 let mut name = field_text(m, "name", src);
@@ -3267,8 +3169,7 @@ fn ts_class_fields(body: Node<'_>, src: &[u8]) -> TsFields {
                 let mut typed: HashMap<String, String> = HashMap::default();
                 let mut first_ty = None;
                 if let Some(ps) = m.child_by_field_name("parameters") {
-                    for j in 0..ps.named_child_count() {
-                        let Some(p) = ps.named_child(j) else { continue };
+                    for p in named_kids(ps) {
                         if p.kind() != "required_parameter" && p.kind() != "optional_parameter" {
                             continue;
                         }
@@ -3434,9 +3335,7 @@ fn js_fn_property(m: Node<'_>) -> bool {
     while let Some(x) = t
         && matches!(x.kind(), "type_annotation" | "parenthesized_type")
     {
-        let mut kids = (0..x.named_child_count())
-            .filter_map(|i| x.named_child(i))
-            .filter(|c| c.kind() != "comment");
+        let mut kids = named_kids(x).filter(|c| c.kind() != "comment");
         t = kids.next().filter(|_| kids.next().is_none());
     }
     t.is_some_and(|x| x.kind() == "function_type")
@@ -3456,9 +3355,7 @@ fn js_alias_literal<'t>(v: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
     {
         return None;
     }
-    let mut kids = (0..args.named_child_count())
-        .filter_map(|i| args.named_child(i))
-        .filter(|c| c.kind() != "comment");
+    let mut kids = named_kids(args).filter(|c| c.kind() != "comment");
     let lit = kids.next().filter(|c| c.kind() == "object_type")?;
     if kids.next().is_some() || js_type_shadowed(v, "Readonly", src) {
         return None;
@@ -3476,10 +3373,7 @@ fn js_type_shadowed(n: Node<'_>, name: &str, src: &[u8]) -> bool {
             return true;
         }
         if matches!(a.kind(), "program" | "statement_block") {
-            for i in 0..a.named_child_count() {
-                let Some(mut d) = a.named_child(i) else {
-                    continue;
-                };
+            for mut d in named_kids(a) {
                 if d.kind() == "export_statement" {
                     let Some(x) = d.child_by_field_name("declaration") else {
                         continue;
@@ -3508,9 +3402,7 @@ fn js_type_shadowed(n: Node<'_>, name: &str, src: &[u8]) -> bool {
 /// Whether the declaration `a` is generic over a type parameter called `name`.
 fn js_binds_type_param(a: Node<'_>, name: &str, src: &[u8]) -> bool {
     a.child_by_field_name("type_parameters").is_some_and(|tp| {
-        (0..tp.named_child_count())
-            .filter_map(|i| tp.named_child(i))
-            .any(|t| t.kind() == "type_parameter" && field_text(t, "name", src) == name)
+        named_kids(tp).any(|t| t.kind() == "type_parameter" && field_text(t, "name", src) == name)
     })
 }
 
@@ -3532,9 +3424,7 @@ fn js_import_binds(d: Node<'_>, name: &str, src: &[u8]) -> bool {
                 hit |= local.is_some_and(|l| node_text(l, src) == name);
             }
             "import_clause" | "namespace_import" => {
-                hit |= (0..c.named_child_count())
-                    .filter_map(|i| c.named_child(i))
-                    .any(|x| x.kind() == "identifier" && node_text(x, src) == name);
+                hit |= named_kids(c).any(|x| x.kind() == "identifier" && node_text(x, src) == name);
             }
             _ => {}
         }
@@ -3565,19 +3455,12 @@ fn js_in_type_position(n: Node<'_>) -> bool {
 
 /// Go `jsImportSpec`: the first literal argument of an import(), "" if computed.
 fn js_import_spec(args: Node<'_>, src: &[u8]) -> String {
-    for i in 0..args.named_child_count() {
-        let Some(a) = args.named_child(i) else {
-            continue;
-        };
+    for a in named_kids(args) {
         match a.kind() {
             "string" => return node_text(a, src).trim_matches(['\'', '"', ' ']).to_string(),
             "template_string" => {
-                for j in 0..a.named_child_count() {
-                    if a.named_child(j)
-                        .is_some_and(|c| c.kind() == "template_substitution")
-                    {
-                        return String::new();
-                    }
+                if named_kids(a).any(|c| c.kind() == "template_substitution") {
+                    return String::new();
                 }
                 return node_text(a, src).trim_matches('`').to_string();
             }
@@ -3592,7 +3475,7 @@ fn js_import_spec(args: Node<'_>, src: &[u8]) -> String {
 /// mixed `import { type A, B }` tree-sitter nests it inside the specifier, so a direct-child
 /// check keeps mixed imports as value imports.
 fn js_type_only_import(n: Node<'_>) -> bool {
-    (0..n.child_count()).any(|i| n.child(i).is_some_and(|c| c.kind() == "type"))
+    kids(n).any(|c| c.kind() == "type")
 }
 
 /// Go `jsHasDefault`.
@@ -3742,8 +3625,7 @@ fn js_receiver(o: Node<'_>, src: &[u8]) -> (&'static str, String) {
 
 /// Go `jsTopClosures`: collects the outermost closures under `n`.
 fn js_top_closures<'t>(n: Node<'t>, out: &mut Vec<Node<'t>>) {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if js_func_value(c) {
             out.push(c);
         } else {
