@@ -6,12 +6,14 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::{LazyLock, OnceLock};
 
 use arborist::Node;
 
 use super::builder::{
-    Builder, full_recv_text, line, node_text, parse_root, recv_text, short_text, walk, walk_kinds,
+    Builder, Climber, full_recv_text, line, node_text, parse_root, recv_text, short_text, walk,
+    walk_kinds,
 };
 use super::c::{c_typedef, sig_types};
 use super::cpp_blank::{
@@ -60,6 +62,11 @@ struct Cpp {
     tpath: String,
     /// D-1141: `tpath` with the scopes that out-of-line class definitions write.
     qpath: String,
+    /// See [`cpp_conditionals`].
+    conditionals: Vec<Range<u32>>,
+    /// Whether the items being read are in a file or namespace scope, past the conditional
+    /// wrappers and templates around them, which are no scope: a class body or function is.
+    alias_scope: bool,
 }
 
 /// A namespace or file scope variable waiting for the end of the file, like a `LateField`.
@@ -212,6 +219,8 @@ fn extract_cpp_src(rel: &str, src: &[u8], starts: &[usize]) -> Option<(Result, b
             scope: String::new(),
             tpath: String::new(),
             qpath: String::new(),
+            conditionals: cpp_conditionals(root, src),
+            alias_scope: false,
         };
 
         c.cpp_items(root, src);
@@ -350,6 +359,11 @@ impl Cpp {
     /// Go `cppItems`: handles each item directly under n (a translation_unit or a namespace's
     /// declaration_list), recursing into nested namespaces.
     fn cpp_items(&mut self, n: Node<'_>, src: &[u8]) {
+        let outer = self.alias_scope;
+        let kind = n.kind();
+        if kind != "template_declaration" && !kind.starts_with("preproc_") {
+            self.alias_scope = matches!(kind, "translation_unit" | "declaration_list");
+        }
         for i in 0..n.child_count() {
             let Some(c) = n.child(i) else { continue };
             // D-254: `J\ttag` for `struct tag {` whose body the parse left in pieces.
@@ -443,6 +457,7 @@ impl Cpp {
                 _ => {}
             }
         }
+        self.alias_scope = outer;
     }
 
     /// D-171: `N\tname\ttarget` for each `using name = T;` and `typedef T name;` at namespace or
@@ -452,25 +467,19 @@ impl Cpp {
     fn cpp_alias_facts(&mut self, root: Node<'_>, src: &[u8]) {
         let mut facts: Vec<String> = Vec::new();
         let mask = *CPP_ALIAS_KINDS.get().expect("register_kinds");
+        let mut climber = Climber::new(root, Vec::new());
         walk_kinds(Some(root), mask, |n| {
             let alias = n.kind() == "alias_declaration";
             // A member, local or in-template alias is scoped: record it with no target, so a
             // namespace-scope alias of the same name is poisoned (two targets bind nothing).
-            let mut scoped = false;
-            let mut up = n.parent();
-            while let Some(p) = up {
-                if matches!(
+            let ups = climber.climb(n);
+            let scoped = ups.iter().any(|p| {
+                matches!(
                     p.kind(),
                     "field_declaration_list" | "function_definition" | "compound_statement"
-                ) {
-                    scoped = true;
-                    break;
-                }
-                up = p.parent();
-            }
-            let templ = scoped
-                || n.parent()
-                    .is_some_and(|p| p.kind() == "template_declaration");
+                )
+            });
+            let templ = scoped || (ups.first()).is_some_and(|p| p.kind() == "template_declaration");
             let mut t = n.child_by_field_name("type");
             if let Some(d) = t.filter(|d| d.kind() == "type_descriptor") {
                 t = d.child_by_field_name("type");
@@ -521,14 +530,7 @@ impl Cpp {
     /// same-name re-export (`using Bar = ns::Bar;`, `typedef struct Foo {..} Foo;`). A body-less
     /// `struct S` a typedef names is defined too (`typedef struct ctx ctx_t;`).
     fn cpp_alias_nodes(&mut self, n: Node<'_>, src: &[u8]) {
-        // A conditional wrapper and a template are no scope; a class body or function is.
-        let mut scope = n.parent();
-        while let Some(p) = scope
-            && (p.kind() == "template_declaration" || p.kind().starts_with("preproc_"))
-        {
-            scope = p.parent();
-        }
-        if !scope.is_some_and(|s| matches!(s.kind(), "translation_unit" | "declaration_list")) {
+        if !self.alias_scope {
             return;
         }
         let mut target = n.child_by_field_name("type");
@@ -721,7 +723,7 @@ impl Cpp {
             // B12: a definition of a member a header declares may fold into the declaration
             // (`Y` facts, see `cpp_resolve`). Every one counts, also where the file declares
             // the class: the resolver drops those of a file that defines it.
-            let sig = cpp_member_sig(n, Some(parent), src);
+            let sig = cpp_member_sig(n, Some(parent), &self.conditionals, src);
             let ns = self.nsp.join("::");
             self.b
                 .res
@@ -1154,7 +1156,7 @@ impl Cpp {
                     && n.parent().is_some_and(|p| {
                         !matches!(p.kind(), "template_declaration" | "type_definition")
                     })
-                    && !cpp_conditional(n, src)
+                    && !cpp_conditional(n, &self.conditionals)
                 {
                     let k = if n.child_by_field_name("body").is_some() {
                         "H"
@@ -1664,7 +1666,7 @@ impl Cpp {
                 path: self.tpath.clone(),
                 name: mname,
                 loc: line(d),
-                sig: cpp_member_sig(m, m.parent(), src),
+                sig: cpp_member_sig(m, m.parent(), &self.conditionals, src),
             });
         }
     }
@@ -1945,7 +1947,7 @@ impl Cpp {
         let mut spec: &str = &text;
         match p.kind() {
             "string_literal" => {
-                if cpp_conditional(n, src) {
+                if cpp_conditional(n, &self.conditionals) {
                     // D-150: a conditional include proves no forward declaration.
                     self.b
                         .res
@@ -1990,11 +1992,11 @@ impl Cpp {
     /// in a function body is read by `cpp_calls`.
     fn cpp_usings(&mut self, root: Node<'_>, src: &[u8]) {
         let mask = *CPP_USING_KINDS.get().expect("register_kinds");
+        let mut climber = Climber::new(root, Vec::new());
         walk_kinds(Some(root), mask, |c| {
-            self.cpp_using_facts(c, src, |c| {
+            self.cpp_using_facts(c, src, || {
                 let mut path: Vec<String> = Vec::new();
-                let mut up = c.parent();
-                while let Some(p) = up {
+                for p in climber.climb(c).iter().rev() {
                     match p.kind() {
                         "function_definition"
                         | "class_specifier"
@@ -2006,16 +2008,14 @@ impl Cpp {
                                 .child_by_field_name("name")
                                 .map(|x| node_text(x, src))
                                 .unwrap_or_default();
-                            let parts: Vec<String> = if n.is_empty() {
-                                vec!["@anon".to_string()]
+                            if n.is_empty() {
+                                path.push("@anon".to_string());
                             } else {
-                                full.split("::").map(str::to_string).collect()
-                            };
-                            path.splice(0..0, parts);
+                                path.extend(full.split("::").map(str::to_string));
+                            }
                         }
                         _ => {}
                     }
-                    up = p.parent();
                 }
                 Some(path.join("::"))
             });
@@ -2025,16 +2025,11 @@ impl Cpp {
 
     /// The facts of one `using` or namespace alias node `c`; `scope` gives the scope of a `using`,
     /// or `None` for none.
-    fn cpp_using_facts(
-        &mut self,
-        c: Node<'_>,
-        src: &[u8],
-        scope: impl Fn(Node<'_>) -> Option<String>,
-    ) {
+    fn cpp_using_facts(&mut self, c: Node<'_>, src: &[u8], scope: impl FnOnce() -> Option<String>) {
         let name = c.child_by_field_name("name");
         let is_using = c.kind() == "using_declaration";
         let scope = if is_using {
-            let Some(sc) = scope(c) else { return };
+            let Some(sc) = scope() else { return };
             Some(sc)
         } else {
             None
@@ -2186,7 +2181,7 @@ impl Cpp {
         let umask = *CPP_USING_KINDS.get().expect("register_kinds");
         walk_kinds(Some(body), umask, |c| {
             if c.kind() == "using_declaration" {
-                self.cpp_using_facts(c, src, |_| Some(format!("f:{caller_id}")));
+                self.cpp_using_facts(c, src, || Some(format!("f:{caller_id}")));
             }
             true
         });
@@ -2501,7 +2496,12 @@ fn cpp_template_params(n: Node<'_>, outer: &HashSet<String>, src: &[u8]) -> Hash
 /// the parameter list: `const`, `&`, `noexcept`). Empty when the member cannot fold with its
 /// counterpart: it is a template, a constructor, destructor or operator, is
 /// pure (`= 0`), defaulted or deleted, or lies under a preprocessor conditional.
-fn cpp_member_sig(m: Node<'_>, parent: Option<Node<'_>>, src: &[u8]) -> String {
+fn cpp_member_sig(
+    m: Node<'_>,
+    parent: Option<Node<'_>>,
+    conditionals: &[Range<u32>],
+    src: &[u8],
+) -> String {
     let norm = |n: Node<'_>| gostd::strings::fields(&node_text(n, src)).join(" ");
     let Some(ty) = m.child_by_field_name("type") else {
         return String::new();
@@ -2517,7 +2517,7 @@ fn cpp_member_sig(m: Node<'_>, parent: Option<Node<'_>>, src: &[u8]) -> String {
         }
     }
     if parent.is_some_and(|p| p.kind() == "template_declaration")
-        || cpp_conditional(m, src)
+        || cpp_conditional(m, conditionals)
         || (m.kind() == "function_definition"
             && m.child_by_field_name("body")
                 .is_none_or(|b| b.kind() != "compound_statement"))
@@ -2602,21 +2602,25 @@ fn cpp_param_types(params: Node<'_>, src: &[u8]) -> String {
     toks.join(" ")
 }
 
-/// Whether `n` lies in a preprocessor conditional that is not the include guard of its file
-/// (`#ifndef X` / `#define X` first in the file).
-fn cpp_conditional(n: Node<'_>, src: &[u8]) -> bool {
-    let mut p = n.parent();
-    while let Some(a) = p {
-        if matches!(
-            a.kind(),
-            "preproc_if" | "preproc_ifdef" | "preproc_else" | "preproc_elif" | "preproc_elifdef"
-        ) && !cpp_include_guard(a, src)
-        {
-            return true;
+/// The bytes, in order, of each outermost preprocessor conditional that is not the include guard
+/// of its file (`#ifndef X` / `#define X` first in the file).
+fn cpp_conditionals(root: Node<'_>, src: &[u8]) -> Vec<Range<u32>> {
+    let mask = *CPP_IF_KINDS.get().expect("register_kinds");
+    let mut out = Vec::new();
+    walk_kinds(Some(root), mask, |a| {
+        let guard = cpp_include_guard(a, src);
+        if !guard {
+            out.push(a.start_byte()..a.end_byte());
         }
-        p = a.parent();
-    }
-    false
+        guard
+    });
+    out
+}
+
+/// Whether `n` lies in one of the [`cpp_conditionals`] `all`.
+fn cpp_conditional(n: Node<'_>, all: &[Range<u32>]) -> bool {
+    let i = all.partition_point(|r| r.end <= n.start_byte());
+    all.get(i).is_some_and(|r| r.start <= n.start_byte())
 }
 
 fn cpp_include_guard(a: Node<'_>, src: &[u8]) -> bool {
@@ -2859,6 +2863,7 @@ static CPP_USING_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_LOCAL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_DECL_KINDS: OnceLock<u32> = OnceLock::new();
 static CPP_ALIAS_KINDS: OnceLock<u32> = OnceLock::new();
+static CPP_IF_KINDS: OnceLock<u32> = OnceLock::new();
 
 /// Go `trimDelims`: strips a single leading open and trailing close delimiter if both are
 /// present (e.g. `"foo.h"` -> foo.h, `<vector>` -> vector).
@@ -2900,6 +2905,13 @@ pub(super) fn register_kinds() {
     let _ = CPP_ALIAS_KINDS.set(
         arborist_grammars::cpp::language().kind_mask(&["alias_declaration", "type_definition"]),
     );
+    let _ = CPP_IF_KINDS.set(arborist_grammars::cpp::language().kind_mask(&[
+        "preproc_if",
+        "preproc_ifdef",
+        "preproc_else",
+        "preproc_elif",
+        "preproc_elifdef",
+    ]));
 }
 
 #[cfg(test)]

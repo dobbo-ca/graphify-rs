@@ -38,6 +38,41 @@ fn quote_end(s: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+/// The ends of the literals. Asked for quotes in order, it reads the text once: a quote that is
+/// before the close found last for its kind is an escaped one, so that is its close too.
+#[derive(Default)]
+struct Quotes([Close; 2]);
+
+#[derive(Default)]
+struct Close {
+    /// `usize::MAX` for none.
+    end: usize,
+    /// The last bare line break before `end`, 0 for none.
+    bare: usize,
+}
+
+impl Quotes {
+    /// [`quote_end`], and whether the literal has a bare line break in it.
+    fn end(&mut self, s: &[u8], i: usize) -> Option<(usize, bool)> {
+        let close = &mut self.0[usize::from(s[i] == b'"')];
+        if close.end <= i + 1 {
+            let end = quote_end(s, i);
+            let bare = |p: &usize| match s[*p] {
+                b'\r' => s[p + 1] != b'\n' || s[p - 1] != b'\\',
+                b'\n' => !matches!(s[p - 1], b'\r' | b'\\'),
+                _ => false,
+            };
+            *close = Close {
+                end: end.unwrap_or(usize::MAX),
+                bare: end
+                    .and_then(|end| (i + 1..end).rev().find(bare))
+                    .unwrap_or(0),
+            };
+        }
+        (close.end != usize::MAX).then_some((close.end, close.bare > i))
+    }
+}
+
 /// End of the number read from `i`: `1'000`, `0x1.8p3`.
 fn number_end(s: &[u8], i: usize) -> usize {
     let mut j = i + 1;
@@ -106,7 +141,8 @@ enum Kind {
     Line,
     Block,
     Num,
-    Quote,
+    /// Whether the literal has a bare line break in it.
+    Quote(bool),
     Raw(Range<usize>),
     /// A directive line; the range is its name.
     Directive(Range<usize>),
@@ -114,7 +150,7 @@ enum Kind {
 
 /// The next token of upstream `_CPP_CONDITIONAL_TOKEN_RE` at or after `from`: `(start, end,
 /// kind)`. A raw string ends at its opening; a block comment at its end or the end of the source.
-fn next_tok(s: &[u8], from: usize) -> Option<(usize, usize, Kind)> {
+fn next_tok(s: &[u8], from: usize, quotes: &mut Quotes) -> Option<(usize, usize, Kind)> {
     for i in from..s.len() {
         let c = s[i];
         let line_start = i == 0 || s[i - 1] == b'\n';
@@ -140,9 +176,9 @@ fn next_tok(s: &[u8], from: usize) -> Option<(usize, usize, Kind)> {
             return Some((i, open, Kind::Raw(d)));
         }
         if (c == b'"' || c == b'\'')
-            && let Some(e) = quote_end(s, i)
+            && let Some((e, bare)) = quotes.end(s, i)
         {
-            return Some((i, e, Kind::Quote));
+            return Some((i, e, Kind::Quote(bare)));
         }
         if line_start {
             let mut j = i;
@@ -174,19 +210,30 @@ fn next_tok(s: &[u8], from: usize) -> Option<(usize, usize, Kind)> {
 /// `//` comments and closed `/* */` comments, as `(start, end, kind)`.
 fn directive_toks(t: &[u8]) -> Vec<(usize, usize, Kind)> {
     let mut out = Vec::new();
+    let mut quotes = Quotes::default();
+    // What was found to have no close has none further on either.
+    let mut open_block = false;
+    let mut open_raw: Vec<&[u8]> = Vec::new();
     let mut i = 0;
     while i < t.len() {
         let c = t[i];
         let tok = if let Some((open, d)) = raw_open(t, i) {
-            raw_close(t, open, &t[d]).map(|e| (e, Kind::Quote))
+            let delim = &t[d];
+            let end = (!open_raw.contains(&delim)).then(|| raw_close(t, open, delim));
+            if end == Some(None) {
+                open_raw.push(delim);
+            }
+            end.flatten().map(|e| (e, Kind::Quote(false)))
         } else if c == b'"' || c == b'\'' {
-            quote_end(t, i).map(|e| (e, Kind::Quote))
+            quotes.end(t, i).map(|(e, _)| (e, Kind::Quote(false)))
         } else if c.is_ascii_digit() && (i == 0 || !is_word(t[i - 1])) {
             Some((number_end(t, i), Kind::Num))
         } else if c == b'/' && t.get(i + 1) == Some(&b'/') {
             Some((line_end(t, i + 2), Kind::Line))
-        } else if c == b'/' && t.get(i + 1) == Some(&b'*') {
-            block_end(t, i).map(|e| (e, Kind::Block))
+        } else if c == b'/' && t.get(i + 1) == Some(&b'*') && !open_block {
+            let end = block_end(t, i);
+            open_block = end.is_none();
+            end.map(|e| (e, Kind::Block))
         } else {
             None
         };
@@ -204,8 +251,9 @@ fn directive_toks(t: &[u8]) -> Vec<(usize, usize, Kind)> {
 /// Sorted, merged spans of the comments and literals in `s`.
 fn comment_and_literal_spans(s: &[u8]) -> Vec<(usize, usize)> {
     let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut quotes = Quotes::default();
     let mut pos = 0;
-    while let Some((start, end, kind)) = next_tok(s, pos) {
+    while let Some((start, end, kind)) = next_tok(s, pos, &mut quotes) {
         pos = end;
         match kind {
             Kind::Raw(d) => {
@@ -224,7 +272,8 @@ fn comment_and_literal_spans(s: &[u8]) -> Vec<(usize, usize)> {
                 let mut k = 0;
                 while let Some(p) = text[k..].windows(2).position(|w| w == b"/*") {
                     let at = k + p;
-                    if !inside.iter().any(|&(a, b)| a <= at && at < b) {
+                    let next = inside.partition_point(|&(_, b)| b <= at);
+                    if inside.get(next).is_none_or(|&(a, _)| at < a) {
                         pos = block_end(s, start + at).unwrap_or(s.len());
                         spans.push((start + at, pos));
                         break;
@@ -233,29 +282,9 @@ fn comment_and_literal_spans(s: &[u8]) -> Vec<(usize, usize)> {
                 }
             }
             Kind::Num => {}
-            Kind::Quote => {
-                // A literal across a bare line break is no literal: read on after its quote.
-                let t = &s[start..end];
-                let mut bad = false;
-                let mut p = 0;
-                while p < t.len() {
-                    match t[p] {
-                        b'\r' if t.get(p + 1) == Some(&b'\n') => {
-                            bad |= p == 0 || t[p - 1] != b'\\';
-                            p += 1;
-                        }
-                        b'\r' => bad = true,
-                        b'\n' => bad |= p == 0 || t[p - 1] != b'\\',
-                        _ => {}
-                    }
-                    p += 1;
-                }
-                if bad {
-                    pos = start + 1;
-                } else {
-                    spans.push((start, end));
-                }
-            }
+            // A literal across a bare line break is no literal: read on after its quote.
+            Kind::Quote(true) => pos = start + 1,
+            Kind::Quote(false) => spans.push((start, end)),
             Kind::Line | Kind::Block => spans.push((start, end)),
         }
     }
@@ -391,20 +420,33 @@ const CUDA_SPECIFIERS: [&[u8]; 8] = [
     b"__forceinline__",
 ];
 
-/// Whether the statement that `before` ends in the middle of has a `template <>`.
-fn in_specialization(before: &[u8]) -> bool {
-    let from = before
-        .iter()
-        .rposition(|c| b";{}".contains(c))
-        .map_or(0, |i| i + 1);
-    let stmt = &before[from..];
-    (0..stmt.len()).any(|i| {
-        stmt[i..].strip_prefix(b"template").is_some_and(|t| {
-            t.trim_ascii_start()
-                .strip_prefix(b"<")
-                .is_some_and(|t| t.trim_ascii_start().starts_with(b">"))
-        })
-    })
+/// The statement around a specifier. Asked for places in order, it reads the text once.
+#[derive(Default)]
+struct Statement {
+    /// The place asked for last.
+    at: usize,
+    /// Whether the statement has a `template <>` before `at`.
+    template: bool,
+}
+
+impl Statement {
+    /// Whether the statement that `start` is in the middle of has a `template <>` before it.
+    fn in_specialization(&mut self, src: &[u8], start: usize) -> bool {
+        let mut text = &src[self.at..start];
+        if let Some(i) = text.iter().rposition(|c| b";{}".contains(c)) {
+            text = &text[i + 1..];
+            self.template = false;
+        }
+        self.at = start;
+        self.template |= (0..text.len()).any(|i| {
+            text[i..].strip_prefix(b"template").is_some_and(|t| {
+                t.trim_ascii_start()
+                    .strip_prefix(b"<")
+                    .is_some_and(|t| t.trim_ascii_start().starts_with(b">"))
+            })
+        });
+        self.template
+    }
 }
 
 /// Whether `text` has one of the `CUDA_SPECIFIERS` as a word.
@@ -413,15 +455,36 @@ pub(super) fn has_cuda_specifier(text: &[u8]) -> bool {
         .any(|w| CUDA_SPECIFIERS.contains(&w))
 }
 
-/// Whether the declarator that `after` starts with is `operator T`, not `operator+` or `f`.
-fn is_conversion(after: &[u8]) -> bool {
-    let head = after.split(|c| b"(;{}".contains(c)).next().unwrap_or(after);
-    let Some(at) = head.windows(8).position(|w| w == b"operator") else {
-        return false;
-    };
-    let name = &head[at + 8..];
-    let ty = name.trim_ascii_start();
-    ty.len() < name.len() && ty.first().is_some_and(|&c| is_word(c) || c == b':')
+/// The declarator after a specifier. Asked for places in order, it reads the text once.
+#[derive(Default)]
+struct Declarator {
+    /// The next of `(;{}`.
+    end: usize,
+    /// The next `operator` before `end`, or `end`.
+    operator: usize,
+    conversion: bool,
+}
+
+impl Declarator {
+    /// Whether the declarator that starts at `at` is `operator T`, not `operator+` or `f`.
+    fn is_conversion(&mut self, src: &[u8], at: usize) -> bool {
+        let past = at >= self.end;
+        if past {
+            let end = src[at..].iter().position(|c| b"(;{}".contains(c));
+            self.end = end.map_or(src.len(), |n| at + n);
+        }
+        if past || at > self.operator {
+            let head = &src[at..self.end];
+            let op = find(head, b"operator");
+            self.operator = at + op.unwrap_or(head.len());
+            self.conversion = op.is_some_and(|op| {
+                let name = &head[op + 8..];
+                let ty = name.trim_ascii_start();
+                ty.len() < name.len() && ty.first().is_some_and(|&c| is_word(c) || c == b':')
+            });
+        }
+        self.conversion
+    }
 }
 
 /// Blanks an export macro that leads a free-function or variable declaration (#5550), and the
@@ -432,12 +495,22 @@ fn is_conversion(after: &[u8]) -> bool {
 pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
     let mut out: Option<Vec<u8>> = None;
     let mut ex = Excluded::new(src);
+    let (mut stmt, mut ahead) = (Statement::default(), Declarator::default());
+    // Whether the line has only blanks so far, and whether it starts with a `#`.
+    let (mut blank, mut directive) = (true, false);
     let mut i = 0;
     while i < src.len() {
-        if !is_word(src[i]) {
+        let c = src[i];
+        if !is_word(c) {
+            if c == b'\n' {
+                (blank, directive) = (true, false);
+            } else if blank && !c.is_ascii_whitespace() {
+                (blank, directive) = (false, c == b'#');
+            }
             i += 1;
             continue;
         }
+        blank = false;
         let start = i;
         while i < src.len() && is_word(src[i]) {
             i += 1;
@@ -475,11 +548,7 @@ pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
             continue;
         }
         // `#define MYLIB_API ...` stays.
-        let ls = src[..start]
-            .iter()
-            .rposition(|&c| c == b'\n')
-            .map_or(0, |p| p + 1);
-        if src[ls..start].trim_ascii_start().starts_with(b"#") {
+        if directive {
             continue;
         }
         // `class MODULE_API var{1};` names a type: the class rule decided what that word is.
@@ -499,7 +568,7 @@ pub(crate) fn blank_decl_macros(src: &[u8]) -> Option<Vec<u8>> {
         // An explicit specialization (`template <> __device__ ns::T f<0>()`) and a conversion
         // (`__device__ operator float()`) keep them: the function has a node only by the way the
         // grammar misreads it with one.
-        if cuda && (in_specialization(&src[..start]) || is_conversion(&src[i..])) {
+        if cuda && (stmt.in_specialization(src, start) || ahead.is_conversion(src, i)) {
             continue;
         }
         out.get_or_insert_with(|| src.to_vec())[start..i].fill(b' ');
@@ -514,8 +583,9 @@ pub(crate) fn blank_define_comments(src: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let mut out: Option<Vec<u8>> = None;
+    let mut quotes = Quotes::default();
     let mut pos = 0;
-    while let Some((start, end, kind)) = next_tok(src, pos) {
+    while let Some((start, end, kind)) = next_tok(src, pos, &mut quotes) {
         pos = end;
         match kind {
             Kind::Raw(d) => pos = raw_close(src, end, &src[d]).unwrap_or(src.len()),
@@ -573,8 +643,9 @@ fn cond_groups(s: &[u8]) -> Option<(Vec<CondGroup>, Vec<u8>)> {
     let mut code = s.to_vec();
     let mut groups: Vec<CondGroup> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
+    let mut quotes = Quotes::default();
     let mut pos = 0;
-    while let Some((start, end, kind)) = next_tok(s, pos) {
+    while let Some((start, end, kind)) = next_tok(s, pos, &mut quotes) {
         pos = end;
         let end = match &kind {
             Kind::Raw(d) => {
@@ -769,6 +840,26 @@ pub(crate) fn cond_views(s: &[u8]) -> Option<Vec<(Vec<u8>, Vec<usize>)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ends that `Quotes` keeps against a scan from each quote.
+    #[test]
+    fn quotes_read_once_end_where_each_one_does() {
+        let mut rng = crate::testutil::Rng::new(1);
+        for _ in 0..20_000 {
+            let s: Vec<u8> = (0..rng.intn(14))
+                .map(|_| b"\\\\''\"\r\na"[rng.intn(8)])
+                .collect();
+            let mut quotes = Quotes::default();
+            for (i, _) in s.iter().enumerate().filter(|(_, c)| b"'\"".contains(c)) {
+                let want = quote_end(&s, i).map(|end| {
+                    let text = str::from_utf8(&s[i..end]).unwrap();
+                    let text = text.replace("\\\r\n", "x").replace("\\\n", "x");
+                    (end, text.contains(['\r', '\n']))
+                });
+                assert_eq!(quotes.end(&s, i), want, "{s:?} at {i}");
+            }
+        }
+    }
 
     #[test]
     fn find_and_raw_open_give_the_first_match() {

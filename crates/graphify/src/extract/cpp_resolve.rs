@@ -1507,33 +1507,14 @@ impl<'a> CppTypes<'a> {
         if !inherit {
             return "";
         }
-        let mut found: Vec<&str> = Vec::new();
-        let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
-        while let Some((c, depth)) = todo.pop() {
-            if depth > 64 || !self.classes.contains_key(c) || !once(c) {
-                return "";
+        let t = self.in_bases(class, |c| {
+            if !once(c) {
+                return None;
             }
-            if depth > 0
-                && let Some(t) = own(c)
-            {
-                found.push(t);
-                continue;
-            }
-            if self.members.contains(&(c, name)) {
-                return "";
-            }
-            todo.extend(
-                self.bases
-                    .get(c)
-                    .into_iter()
-                    .flatten()
-                    .map(|b| (self.base_class(b), depth + 1)),
-            );
-        }
-        match found[..] {
-            [one] => one,
-            _ => "",
-        }
+            let t = own(c);
+            (t.is_some() || !self.members.contains(&(c, name))).then_some(t)
+        });
+        t.unwrap_or("")
     }
 
     /// Whether the fields of `class` are all known: it and every base, however far up, are
@@ -1625,31 +1606,53 @@ impl<'a> CppTypes<'a> {
         if !self.classes.contains_key(class) || self.members.contains(&(class, name)) {
             return Some(class.to_string());
         }
-        let mut found: Vec<&str> = Vec::new();
-        let mut todo: Vec<(&str, u32)> = vec![(class, 0)];
-        while let Some((c, depth)) = todo.pop() {
-            if depth > 64 || !self.classes.contains_key(c) {
-                return None;
+        self.in_bases(class, |c| {
+            if self.members.contains(&(c, name)) {
+                return Some(Some(c.to_string()));
             }
-            if depth > 0 && self.members.contains(&(c, name)) {
-                found.push(c);
-                continue;
+            (!self.fields.contains_key(&(c, name))).then_some(None)
+        })
+    }
+
+    /// The one answer of `of` for the bases of `class`, however far up: `Some(Some(_))` is an
+    /// answer, and `Some(None)` goes on to the bases of the class. `None` when two paths reach an
+    /// answer, a base is not defined in the corpus, or `of` gives `None`. A level of bases at a
+    /// time: a walk per path takes 2^n steps in a ladder of diamonds.
+    fn in_bases<'s, T>(
+        &'s self,
+        class: &'s str,
+        of: impl Fn(&'s str) -> Option<Option<T>>,
+    ) -> Option<T> {
+        let mut found = None;
+        // Each class of the level, and whether more than one path reaches it.
+        let mut level = vec![(class, false)];
+        for _ in 0..=64 {
+            let mut next = Vec::new();
+            for (c, many) in level {
+                if !self.classes.contains_key(c) {
+                    return None;
+                }
+                match of(c)? {
+                    Some(_) if many || found.is_some() => return None,
+                    Some(t) => found = Some(t),
+                    None => next.extend(
+                        (self.bases.get(c).into_iter().flatten())
+                            .map(|b| (self.base_class(b), many)),
+                    ),
+                }
             }
-            if self.fields.contains_key(&(c, name)) {
-                return None;
+            if next.is_empty() {
+                return found;
             }
-            todo.extend(
-                self.bases
-                    .get(c)
-                    .into_iter()
-                    .flatten()
-                    .map(|b| (self.base_class(b), depth + 1)),
-            );
+            next.sort();
+            next.dedup_by(|b, a| {
+                let same = a.0 == b.0;
+                a.1 |= same;
+                same
+            });
+            level = next;
         }
-        match found[..] {
-            [one] => Some(one.to_string()),
-            _ => None,
-        }
+        None
     }
 
     /// The class named by the receiver `recv` of a call of `callee` in `caller` on `loc`: `x`,
