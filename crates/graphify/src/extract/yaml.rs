@@ -498,7 +498,7 @@ impl Out {
         // The scripts read, each in its working directory: one behind an alias gives the same
         // edges each time. A workflow that reads one in ever more directories ends at `left`.
         let mut read: HashSet<(usize, String)> = HashSet::default();
-        let mut left = text.len().saturating_mul(16);
+        let mut left = (text.len() * 16).max(1 << 20);
         for (steps, default_is_bash, shell, dir) in groups {
             for step in steps.items().into_iter().flatten() {
                 let Some(run) = get(step, "run") else {

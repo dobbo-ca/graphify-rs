@@ -113,13 +113,10 @@ fn may_include(src: &[u8]) -> bool {
 /// `cpp -w -P` of `src` on its stdin, `None` when it fails, gives nothing or takes too long.
 fn run_cpp(src: Vec<u8>) -> Option<Vec<u8>> {
     // `cpp` starts a program that does the work: a group of their own ends both, and the limits
-    // (2 GB, and the time below) hold also when this process ends first. macOS has no `-v` limit.
+    // (a 3 MB file takes 0.03 s and under 300 MB) hold also when this process ends first. macOS has
+    // no `-v` limit.
     let mut child = Command::new("sh")
-        .args([
-            "-c",
-            "ulimit -t 30; ulimit -v 2000000; exec cpp \"$@\"",
-            "sh",
-        ])
+        .args(["-c", "ulimit -t 5; ulimit -v 500000; exec cpp \"$@\"", "sh"])
         // As `gfortran` runs it: else `//`, which joins two strings, starts a comment.
         .arg("-traditional-cpp")
         // One argument: Apple's `cpp` reads a `/dev/null` of its own as the input, and gives nothing.

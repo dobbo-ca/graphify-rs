@@ -333,3 +333,17 @@ fn fortran_a_stopped_cpp_leaves_no_process() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// `cpp -P` dropped blank lines, and with them the lines of what follows. (Apple's `cpp` still does.)
+#[cfg(target_os = "linux")]
+#[test]
+fn fortran_capital_f_keeps_its_lines() {
+    let src = "module m\n\n\ncontains\n\nsubroutine s\n  call t()\nend\n\nsubroutine t\nend\nend\n";
+    let lines = |file: &str| {
+        let nodes = file_from_bytes(file, src.as_bytes()).nodes;
+        let at = nodes.iter().map(|n| n.source_location.to_string());
+        at.collect::<Vec<_>>()
+    };
+    assert_eq!(lines("m.F90"), ["L1", "L1", "L6", "L10"]);
+    assert_eq!(lines("m.F90"), lines("m.f90"));
+}

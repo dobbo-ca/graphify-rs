@@ -36,6 +36,19 @@ const MAX_ID_TEXT: usize = 4096;
 /// Go `defaultLabelOrder`.
 const DEFAULT_LABEL_ORDER: [&str; 5] = ["namespace", "environment", "stage", "name", "attributes"];
 
+/// The items of a label's list that count: past [`MAX_ID_TEXT`] the list gives no id, whatever
+/// follows, and each label of a context copies it.
+pub(super) fn id_items(items: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut text = 0;
+    (items.into_iter())
+        .take_while(|a| {
+            let more = text <= MAX_ID_TEXT;
+            text += 1 + a.len();
+            more
+        })
+        .collect()
+}
+
 fn seg(state: SegState) -> SegVal {
     SegVal {
         val: String::new(),
@@ -102,6 +115,7 @@ pub(super) fn null_label_inputs(body: Option<Node<'_>>, src: &[u8]) -> LabelInpu
         None => inp.attr_state = SegState::Empty,
         Some(&e) => {
             (inp.attrs, inp.attr_state) = classify_list(e, src);
+            inp.attrs = id_items(inp.attrs);
             if inp.attr_state == SegState::Unknown {
                 let vn = expr_var_name(e, src); // Stage C: `attributes = var.<name>`
                 if !vn.is_empty() {
@@ -136,7 +150,10 @@ pub(super) fn null_label_inputs(body: Option<Node<'_>>, src: &[u8]) -> LabelInpu
     if let Some(&e) = exprs.get("label_order") {
         let (vals, st) = classify_list(e, src);
         match st {
-            SegState::Known if !vals.is_empty() => inp.label_order = vals,
+            SegState::Known if !vals.is_empty() => {
+                inp.label_order = vals;
+                inp.label_order.truncate(MAX_ID_TEXT + 1); // each is at least one byte of text
+            }
             // null/[] -> keep default order
             SegState::Known | SegState::Empty => {}
             SegState::Unknown => inp.unresolved = true,

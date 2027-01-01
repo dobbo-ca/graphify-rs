@@ -154,3 +154,25 @@ fn run_steps_of_one_alias_are_read_once() {
         .collect();
     assert_eq!(paths, ["a.sh", "d/a.sh"]);
 }
+
+/// A long script that many jobs share, each in its directory, is read for each of them.
+#[test]
+fn run_steps_of_many_directories_are_all_read() {
+    kinds::register_kinds();
+    let mut ci = String::from("on: push\njobs:\n");
+    for i in 0..40 {
+        let steps = match i {
+            0 => format!(
+                " &steps\n      - run: |\n          ./build.sh\n{}",
+                "          echo one line of a long script that says what it builds\n".repeat(100)
+            ),
+            _ => " *steps\n".to_string(),
+        };
+        ci += &format!(
+            "  p{i}:\n    runs-on: ubuntu-latest\n    defaults: {{run: {{working-directory: \
+             packages/p{i}}}}}\n    steps:{steps}"
+        );
+    }
+    let res = file_from_bytes(".github/workflows/ci.yml", ci.as_bytes());
+    assert_eq!(res.path_refs.len(), 40);
+}
