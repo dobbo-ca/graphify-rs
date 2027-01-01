@@ -31,5 +31,5 @@ fn to_json_at(
     commit: &str,
     force: bool,
 ) -> Result<(), Error> {
-    to_json(g, communities, path, commit, force, WORKERS)
+    to_json(g, communities, path, commit, force, WORKERS, |_| {})
 }

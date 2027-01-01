@@ -11,6 +11,7 @@ macro_rules! w {
     };
 }
 
+mod backup;
 mod claude;
 mod clone;
 mod diagnose;
@@ -35,7 +36,7 @@ mod semantic;
 pub mod serve;
 mod sigpipe;
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
@@ -168,8 +169,8 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             section::cmd_cycles(rest, stdout, stderr)
         }
         b"extract" if rest.is_empty() => return must_arg(stderr, "extract <file>"),
-        // D-1102: upstream builds a directory here; say which command does.
-        b"extract" if Path::new(&rest[0]).is_dir() => return build_hint(stderr, &rest[0]),
+        // D-1290: a directory is built.
+        b"extract" if Path::new(&rest[0]).is_dir() => main::cmd_build(rest, stdout, stderr),
         b"extract" => main::cmd_extract(rest, stdout, stderr),
         b"export" if rest.is_empty() => {
             return must_arg(
@@ -196,7 +197,10 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
         b"check-update" => maintenance::cmd_check_update(rest, stdout, stderr),
         b"provider" => cmd_provider(rest, stdout, stderr),
         b"-h" | b"--help" | b"help" => usage(stdout),
-        _ if Path::new(cmd).is_dir() => return build_hint(stderr, cmd),
+        // D-1290: last, so that a command name wins over a directory of that name.
+        other if !other.starts_with(b"-") && Path::new(cmd).is_dir() => {
+            main::cmd_build(&args[1..], stdout, stderr)
+        }
         other => Err(Error::Msg(format!(
             "unknown command {}",
             gostd::strconv::quote(other)
@@ -217,14 +221,6 @@ fn must_arg(stderr: Out<'_>, usage: &str) -> i32 {
     match w!(stderr, "usage: graphify {usage}\n") {
         Err(_) => 0,
         Ok(()) => 2,
-    }
-}
-
-/// The line for a directory given where upstream would build it (D-1102), exit 1.
-fn build_hint(stderr: Out<'_>, dir: &OsStr) -> i32 {
-    match w!(stderr, "use: graphify build {}\n", Path::new(dir).display()) {
-        Err(_) => 0,
-        Ok(()) => 1,
     }
 }
 
@@ -256,6 +252,8 @@ usage:
   graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
   (build and update take [--no-dedup] [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
   (build also takes [--exclude PATTERN]... [--no-gitignore] [--out DIR]: gitignore-style patterns to leave out; do not read .gitignore; write DIR/graphify-out. update, watch and the hooks keep the first two)
+  (graphify <dir> and graphify extract <dir> are build with the same options; --code-only calls no model and keeps the semantic layer)
+  (before build, update, watch or cluster-only replaces a semantic graph or one with named communities, they copy it to graphify-out/<YYYY-MM-DD>/; GRAPHIFY_NO_BACKUP=1 turns this off)
   graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P] [--no-viz] [--no-hulls]  cluster graph.json again, keeping the community ids
   graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)
   graphify hook <install|uninstall|status> [path]  manage git hooks that update the graph after commits

@@ -3,7 +3,7 @@
 
 use std::io;
 
-use crate::fsutil::{write_atomic, write_file_atomic};
+use crate::fsutil::{write_atomic, write_atomic_then, write_file_atomic};
 use crate::testutil::TempDir;
 
 /// CreateTemp: the directory does not exist.
@@ -48,4 +48,29 @@ fn rename_step_text() {
         "{e}"
     );
     assert_eq!(super::fsutil::names(&d), ["graph.json"], "temp file left");
+}
+
+/// The hook gets the complete `.gfy-` temp file; a rename that then fails removes it and names it.
+#[test]
+fn hook_sees_the_temp_file_and_a_failed_rename_removes_it() {
+    let d = TempDir::new();
+    d.write("graph.json/keep", b"x");
+    let path = d.join("graph.json");
+    let mut seen = Vec::new();
+    let e = write_atomic_then(
+        &path,
+        0o644,
+        |w| w.write_all(b"new"),
+        |tmp| {
+            let name = tmp.file_name().unwrap().to_string_lossy().into_owned();
+            seen.push((name, std::fs::read(tmp).unwrap()));
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    let (name, data) = seen.pop().unwrap();
+    assert!(name.starts_with(".gfy-"), "{name}");
+    assert_eq!(data, b"new");
+    assert!(e.starts_with("rename ") && e.contains(&name), "{e}");
+    assert_eq!(super::fsutil::names(&d), ["graph.json"]);
 }

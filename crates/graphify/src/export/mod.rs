@@ -21,8 +21,9 @@ pub use callflow::{CallflowOptions, callflow_from_json};
 pub use cypher::cypher_from_json;
 pub(crate) use export::norm_label;
 pub use export::{
-    ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, hyperedge_source,
-    pretty_json, read_hyperedges, read_shrink_guard, to_json, walk_excluded, write_communities,
+    ERR_GRAPH_SHRINK, ERR_GRAPH_UNVERIFIABLE, Error, ShrinkGuard, check_shrink, guard_no_shrink,
+    hyperedge_source, pretty_json, read_hyperedges, read_shrink_guard, to_json, walk_excluded,
+    write_communities,
 };
 pub use formats::{csv_from_json, dot_from_json, graphml_from_json};
 pub(crate) use html::HTML_PAGE;

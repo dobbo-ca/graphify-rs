@@ -17,7 +17,7 @@ use super::oldnodes::{OldNode, old_nodes};
 use crate::cluster::{label_communities_by_hub, node_community};
 use crate::detect;
 use crate::detect::doc_node_ids;
-use crate::fsutil::{write_atomic, write_file_atomic};
+use crate::fsutil::{write_atomic_then, write_file_atomic};
 use crate::idutil::{make_id, salt_id};
 use crate::model::{Edge, Graph, Loc, Node, Text, append_json_float, append_json_string};
 use crate::query::Context;
@@ -302,6 +302,8 @@ pub fn to_json(
     built_at_commit: &str,
     force: bool,
     workers: usize,
+    // Given the new file while `path` still holds the old one.
+    before_replace: impl FnOnce(&Path),
 ) -> Result<(), Error> {
     if !force {
         guard_no_shrink(path, g.num_nodes())?;
@@ -309,7 +311,7 @@ pub fn to_json(
 
     // `write_atomic` carries `io::Error`: the export error of `write_json` waits here.
     let mut failed = None;
-    write_atomic(path, 0o644, |w| {
+    let write = |w: &mut dyn Write| {
         let compact = !pretty_json();
         let res = write_json(w, g, c, built_at_commit, workers, JSON_CHUNK, compact);
         res.map_err(|e| match e {
@@ -319,9 +321,10 @@ pub fn to_json(
                 io::Error::other("write_json")
             }
         })
-    })
-    // fsutil's errors already carry Go's text for their step (open/write/chmod/rename/createtemp).
-    .map_err(|e| failed.take().unwrap_or_else(|| Error::Other(e.to_string())))
+    };
+    write_atomic_then(path, 0o644, write, before_replace)
+        // fsutil's errors already carry Go's text for their step (open/write/chmod/rename/createtemp).
+        .map_err(|e| failed.take().unwrap_or_else(|| Error::Other(e.to_string())))
 }
 
 /// `cluster-only` (D-462): writes `doc`, the decoded graph.json it read, with only `community` and
@@ -332,6 +335,7 @@ pub fn write_communities(
     g: &Graph,
     communities: &BTreeMap<i64, Vec<Text>>,
     path: &Path,
+    before_replace: impl FnOnce(&Path),
 ) -> Result<(), Error> {
     guard_no_shrink(path, g.num_nodes())?;
     let nc = node_community(communities);
@@ -360,7 +364,8 @@ pub fn write_communities(
         marshal(&doc)
     }
     .map_err(Error::Json)?;
-    write_file_atomic(path, &data, 0o644).map_err(|e| Error::Other(e.to_string()))
+    write_atomic_then(path, 0o644, |w| w.write_all(&data), before_replace)
+        .map_err(|e| Error::Other(e.to_string()))
 }
 
 /// D-172: graph.json is written compact (upstream 0.9.126, separators `,` and `:`); the Go
@@ -957,7 +962,7 @@ gostd::json_fields!(decode ExistingRaw, "struct { Nodes []jsontext.Value \"json:
 /// Go `guardNoShrink` (`export.go:417`): refuses to overwrite an existing graph.json at `path`
 /// when the new graph (`new_n` nodes) would drop nodes relative to what is on disk. An absent,
 /// unreadable, or empty file is treated as nothing-to-lose.
-fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
+pub fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
     let Ok(raw) = fs::read(path) else {
         // Absent (or unreadable) target: no nodes to lose, write normally.
         return Ok(());

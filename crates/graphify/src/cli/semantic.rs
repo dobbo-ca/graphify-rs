@@ -188,10 +188,10 @@ pub(crate) fn keep(
     raw: &HashMap<String, PathBuf>,
     docs: &[String],
     mut ext: Extraction,
-    graph_path: &str,
+    out_dir: &str,
 ) -> (Extraction, Hyper) {
-    let mut prev = load_semantic_cache(&join(&[&out_dir_for(root), SEMANTIC_CACHE_FILE]));
-    let graph = concept_graph(graph_path);
+    let mut prev = load_semantic_cache(&join(&[out_dir, SEMANTIC_CACHE_FILE]));
+    let graph = concept_graph(&join(&[out_dir, "graph.json"]));
     if prev.is_empty() && graph.is_none() {
         return (ext, Hyper::default());
     }

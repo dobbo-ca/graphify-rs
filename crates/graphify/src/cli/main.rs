@@ -609,7 +609,7 @@ fn count_words(mut b: &[u8]) -> i64 {
 }
 
 /// Go `os.ReadFile` with Go's error text (`open <path>: ...` or `read <path>: ...`).
-fn read_file(p: &Path) -> io::Result<Vec<u8>> {
+pub(super) fn read_file(p: &Path) -> io::Result<Vec<u8>> {
     let mut f = File::open(p).map_err(|e| crate::goerr::path_error("open", p, &e))?; // nosemgrep: rust.actix.path-traversal.tainted-path.tainted-path -- local CLI, the path is the caller's own argument
     let mut b = Vec::new();
     f.read_to_end(&mut b)
@@ -1029,6 +1029,8 @@ pub(crate) fn write_outputs(
     if let Some(guard) = &mut old {
         guard.docs = walk.docs.iter().cloned().collect();
     }
+    // Before `enrich`, which writes the semantic cache.
+    let protected = super::backup::protected(&out_dir);
     if sem.enabled {
         let ext;
         (ext, hyper) = match enrich(
@@ -1050,7 +1052,7 @@ pub(crate) fn write_outputs(
     } else if sem.keep {
         let ext;
         let joined = extract::join(nodes, edges);
-        (ext, hyper) = semantic_keep(root, &walk.raw, &walk.docs, joined, &graph_path);
+        (ext, hyper) = semantic_keep(root, &walk.raw, &walk.docs, joined, &out_dir);
         (nodes, edges) = (vec![ext.nodes], vec![ext.edges]);
     }
     // #1015: the image nodes exist only now.
@@ -1162,6 +1164,7 @@ pub(crate) fn write_outputs(
             &commit,
             true,
             workers,
+            |next| super::backup::before_replace(&out_dir, protected, next, stdout, stderr),
         )
         .map_err(msg);
         (res, joined(md.join()))
@@ -1476,6 +1479,8 @@ pub(crate) struct BuildOpts {
     /// `--exclude`, one pattern each.
     pub excludes: Vec<String>,
     pub no_gitignore: bool,
+    /// `--code-only` of `build`: no model call, and the semantic layer stays (D-1290).
+    pub code_only: bool,
     /// `--out` (`--output`).
     pub out: Option<String>,
 }
@@ -1538,7 +1543,7 @@ impl BuildOpts {
         SemanticOpts {
             enabled: self.semantic,
             backend: self.backend.clone(),
-            keep: false,
+            keep: self.code_only,
             no_dedup: self.no_dedup,
             out: self.out.clone(),
             max_concurrency: self.max_concurrency,
@@ -1577,6 +1582,7 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
         }
         match a {
             "--no-gitignore" => opts.no_gitignore = true,
+            "--code-only" => opts.code_only = true,
             "--cargo" => opts.cargo = true,
             "--no-manifests" => opts.no_manifests = true,
             "--force" => opts.force = true,
@@ -1620,6 +1626,10 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
     }
     if opts.semantic && opts.backend.is_empty() {
         let e = "--semantic requires an explicit --backend (e.g. --backend bedrock)";
+        return (opts, Some(Error::Msg(e.to_string())));
+    }
+    if opts.code_only && opts.semantic {
+        let e = "--code-only cannot be used with --semantic";
         return (opts, Some(Error::Msg(e.to_string())));
     }
     if opts.google_workspace && !opts.semantic {
@@ -1852,6 +1862,7 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
         if cmd == "build"
             && (a == "--no-gitignore"
                 || a == "--google-workspace"
+                || a == "--code-only"
                 || scope_flag(&args, &mut i).is_some())
         {
             i += 1;
@@ -2172,8 +2183,14 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     let md =
         report::generate_excluding(&g, &communities, &root, commit, &corpus, knobs.exclude_hubs);
     let graph_path = join(&[&out_dir, "graph.json"]);
-    // Upstream #479: a smaller `--graph` never replaces a larger graph.json.
-    export::write_communities(doc, &g, &communities, Path::new(&graph_path)).map_err(msg)?;
+    // Upstream #479: a smaller `--graph` never replaces a larger graph.json. Before the copy:
+    // a refused run must leave the last one.
+    export::guard_no_shrink(Path::new(&graph_path), g.num_nodes()).map_err(msg)?;
+    let protected = super::backup::protected(&out_dir);
+    export::write_communities(doc, &g, &communities, Path::new(&graph_path), |next| {
+        super::backup::before_replace(&out_dir, protected, next, stdout, stderr);
+    })
+    .map_err(msg)?;
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
