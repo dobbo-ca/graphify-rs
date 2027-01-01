@@ -19,6 +19,44 @@ fn read(rel: &str, src: &str) -> Result {
     r
 }
 
+fn each(n: usize, f: impl Fn(usize) -> String) -> String {
+    (0..n).map(f).collect()
+}
+
+#[test]
+fn bash_loops_around_a_source_do_not_multiply() {
+    let loops = each(5, |i| format!("for v{i} in 0 1 2 3 4 5 6 7 8 9; do\n"));
+    let path = each(5, |i| format!("${{v{i}}}"));
+    let src = format!("{loops}source \"lib/x{path}.sh\"\n{}", "done\n".repeat(5));
+    let r = read("a.sh", &src);
+    assert_eq!(r.imps.len(), 100, "two loops of five");
+    assert!(r.imps.iter().all(|im| im.spec.contains("/x$$$")));
+
+    let words = each(1000, |i| format!("w{i} "));
+    let sources = "source lib/$a.sh\n".repeat(300);
+    let r = read("a.sh", &format!("for a in {words}; do\n{sources}done\n"));
+    let n = r.imps.len();
+    assert!((60_000..70_000).contains(&n), "{n}");
+}
+
+#[test]
+fn bash_a_long_value_is_not_copied_for_each_source() {
+    let long = "x".repeat(50_000);
+    for value in [&long, &format!("\"$(dirname \"$0\")/{long}\"")] {
+        let src = format!("V={value}\n{}", "source \"$V/x.sh\"\n".repeat(200));
+        let r = read("a.sh", &src);
+        let size: usize = r.imps.iter().map(|im| im.spec.len()).sum();
+        assert!(size < 2 * src.len(), "{size} of {}", src.len());
+    }
+}
+
+#[test]
+fn bash_sources_deep_in_groups() {
+    let sources = "source lib/$a.sh\n".repeat(1000);
+    let src = format!("{}{sources}{}", "{\n".repeat(1000), "}\n".repeat(1000));
+    assert_eq!(read("a.sh", &src).imps.len(), 1000);
+}
+
 #[test]
 fn markdown_a_long_target_is_not_copied_for_each_use() {
     for link in ["[a][] ", "[a] "] {
