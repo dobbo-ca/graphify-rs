@@ -1910,6 +1910,10 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
 /// Go `cmdUpdate`: `update [path]` with the `build` flags.
 pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let workers = workers();
+    // `--history` is update's own: taken out before the options that `build` shares.
+    let history = args.iter().any(|a| a == "--history");
+    let args: Vec<OsString> = args.iter().filter(|a| *a != "--history").cloned().collect();
+    let args = args.as_slice();
     reject_update_args("update", args, stderr)?;
     let (opts, _) = parse_build_opts_partial(args);
     let (cargo, no_manifests, force, no_cluster, no_dedup) = (
@@ -1972,7 +1976,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     })))
         {
             warn_walk_report(&rep, &scope, stderr)?;
-            return w!(
+            w!(
                 stdout,
                 "updated graph: {} files (0 reparsed, {} reused, 0 removed) · {} nodes · {} edges · {} communities → {}\n",
                 files.len(),
@@ -1981,7 +1985,12 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 out.edges,
                 out.communities,
                 out_dir
-            );
+            )?;
+            if history {
+                drop(held);
+                super::history::add_build(&root, &out_dir, stdout, stderr)?;
+            }
+            return Ok(());
         }
         // Something to write: wait for the other writer, then scan again, so that an older scan
         // cannot write last.
@@ -2072,7 +2081,11 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         g.num_edges(),
         communities.len(),
         out_dir_for(&root)
-    )
+    )?;
+    if history {
+        super::history::add_build(&root, &out_dir_for(&root), stdout, stderr)?;
+    }
+    Ok(())
 }
 
 /// The nodes and links of a graph.json as the model has them, weights included.

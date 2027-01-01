@@ -18,6 +18,7 @@ mod diagnose;
 mod githead;
 mod gitref;
 mod global;
+mod history;
 mod hook_guard;
 pub mod install;
 pub(crate) mod lookup;
@@ -138,6 +139,7 @@ fn dispatch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> i32 {
             main::cmd_update(rest, stdout, stderr)
         }
         b"cluster-only" => main::cmd_cluster_only(rest, stdout, stderr),
+        b"history" => history::cmd_history(rest, stdout, stderr),
         b"watch" => maintenance::cmd_watch(rest, stdout, stderr),
         b"hook" => maintenance::cmd_hook(rest, stdout, stderr),
         b"hook-guard" => hook_guard::cmd_hook_guard(rest, stdout),
@@ -250,6 +252,8 @@ fn usage(stdout: Out<'_>) -> Result<(), Error> {
 usage:
   graphify build [path] [--cargo] [--force] [--no-cluster]   build graph.json + report under <path>/graphify-out (--cargo adds Rust crate-dependency edges; --force overwrites even if the rebuild has fewer nodes, also GRAPHIFY_FORCE=1; --no-cluster skips community detection; --no-dedup keeps semantic concepts that name one entity apart; --max-concurrency N, with --semantic, sends up to N notes at once, default 4; --google-workspace, with --semantic, exports .gdoc/.gsheet/.gslides shortcuts with the gws CLI, also GRAPHIFY_GOOGLE_WORKSPACE=1)
   graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
+  (update --history also adds the new graph to graphify-out/history.json)
+  graphify history <stats|timeline|as-of|at-commit|cite|neighbors|export-sqlite|ingest>  query the graph's history (`graphify history` lists the options)
   (build and update take [--no-dedup] [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
   (build also takes [--exclude PATTERN]... [--no-gitignore] [--out DIR]: gitignore-style patterns to leave out; do not read .gitignore; write DIR/graphify-out. update, watch and the hooks keep the first two)
   (graphify <dir> and graphify extract <dir> are build with the same options; --code-only calls no model and keeps the semantic layer)

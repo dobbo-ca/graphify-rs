@@ -48,6 +48,10 @@ Exit code 3 means the name is ambiguous (give `FILE:NAME`); 4 means no match.
 
 With a git older than 2.45 (Apple git 2.39 too), `--ref` refuses a partial clone, and the ignore rules do not read the git index: a tracked file that `.gitignore` matches is left out of the graph.
 
+## History
+
+`graphify update --history` also adds the new graph to `graphify-out/history.json`, which keeps every earlier version. `graphify history` queries it: the graph as of a time or a commit, the versions and neighbours of a symbol, and the source lines behind a fact. `history export-sqlite <db>` writes the versions to a SQLite database.
+
 ## Query log
 
 Off by default. `GRAPHIFY_QUERY_LOG=<path>` (or `GRAPHIFY_QUERY_LOG_ENABLE=1`, for `~/.cache/graphify-queries.log`) appends one JSON line per `ask`, `path`, `explain`, `section` and MCP `query_graph` call, with the question and the graph path in plain text. `GRAPHIFY_QUERY_LOG_RESPONSES=1` adds the full answer; `GRAPHIFY_QUERY_LOG_DISABLE=1` turns it off.
