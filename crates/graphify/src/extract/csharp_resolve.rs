@@ -10,7 +10,7 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use gostd::path;
 use gostd::regexp::Regexp;
@@ -34,6 +34,15 @@ const CS_BASES: usize = 256;
 
 /// A twin: an index into `CsIndex::twin_store` (Go `*csTwin`).
 type Twin = Option<usize>;
+
+/// The `using`s in front of a C# type. The types of one namespace of a file share them.
+#[derive(Default)]
+struct CsUsings {
+    /// the namespaces they bring in
+    spaces: HashSet<Text>,
+    /// alias -> the names it stands for
+    alias: HashMap<Text, Vec<String>>,
+}
 
 /// Go `csIndex`: binds the receiver codes `csCalls` writes: a C# member call on its receiver's
 /// type, a `new X()` on type X. It is read by every bind run, so nothing in it changes once made
@@ -60,10 +69,10 @@ pub(crate) struct CsIndex<'a> {
     fields: HashMap<String, Vec<String>>,
     /// D-233: type id\0field\0field type -> the files that declare it. Empty without a project file.
     field_files: HashMap<String, Vec<&'a str>>,
-    /// type id -> the namespaces its usings bring in
-    usings: HashMap<String, Vec<String>>,
-    /// type id\0alias -> the names its usings alias
-    alias: HashMap<String, Vec<String>>,
+    /// type id -> its usings, for each part
+    usings: HashMap<String, Vec<Arc<CsUsings>>>,
+    /// type name -> the namespaces by_ns has it in
+    spaces: HashMap<String, HashSet<Text>>,
     /// file\0name a using of the file aliases
     aliased: HashSet<String>,
     /// file\0alias a using of the file declares, and file
@@ -210,7 +219,7 @@ fn cs_any(this: &str) -> bool {
 }
 
 /// `m[k]` of a Go `map[string][]string`: nil (empty) when absent.
-fn list<'m>(m: &'m HashMap<String, Vec<String>>, k: &str) -> &'m [String] {
+fn list<'m, T>(m: &'m HashMap<String, Vec<T>>, k: &str) -> &'m [T] {
     m.get(k).map_or(&[], Vec::as_slice)
 }
 
@@ -242,7 +251,7 @@ pub(crate) fn new_cs_index<'a>(
         fields: HashMap::default(),
         field_files: HashMap::default(),
         usings: HashMap::default(),
-        alias: HashMap::default(),
+        spaces: HashMap::default(),
         aliased: HashSet::default(),
         alias_in: HashSet::default(),
         nested: HashSet::default(),
@@ -307,6 +316,7 @@ pub(crate) fn new_cs_index<'a>(
         // Upstream skips .CS in index, usings, bases.
         let upper = ext != ".cs";
         x.test.insert(r.file.clone(), cs_test_path(&r.file));
+        let mut sets: HashMap<Vec<&str>, Arc<CsUsings>> = HashMap::default();
         for e in &r.cs_types {
             let parts: Vec<&str> = e.split(' ').collect();
             let id = parts[0];
@@ -324,6 +334,7 @@ pub(crate) fn new_cs_index<'a>(
             x.upper.insert(id.to_string(), upper);
             let mut arity = "";
             let mut tw: Twin = None;
+            let mut used: Vec<&str> = Vec::new();
             for &f in parts.iter().skip(2) {
                 let Some(&c) = f.as_bytes().first() else {
                     continue;
@@ -331,27 +342,10 @@ pub(crate) fn new_cs_index<'a>(
                 // Go's f[1:]; read only after an ASCII first byte (a field may start with any rune).
                 let rest = f.get(1..).unwrap_or("");
                 match c {
-                    b'+' => {
+                    b'+' | b'&' => {
                         if !upper {
-                            x.usings
-                                .entry(id.to_string())
-                                .or_default()
-                                .push(rest.to_string());
+                            used.push(f);
                         }
-                        continue;
-                    }
-                    b'&' => {
-                        if upper {
-                            continue;
-                        }
-                        let (a, t) = rest.split_once('=').unwrap_or((rest, ""));
-                        x.alias
-                            .entry(format!("{id}\0{a}"))
-                            .or_default()
-                            .push(t.to_string());
-                        x.aliased.insert(format!("{}\0{t}", r.file));
-                        x.alias_in.insert(format!("{}\0{a}", r.file));
-                        x.alias_in.insert(r.file.clone());
                         continue;
                     }
                     b'^' => {
@@ -454,6 +448,24 @@ pub(crate) fn new_cs_index<'a>(
             arities
                 .entry(id.to_string())
                 .or_insert_with(|| arity.to_string());
+            if !used.is_empty() {
+                let of = (sets.entry(used)).or_insert_with_key(|used| {
+                    let mut of = CsUsings::default();
+                    for f in used {
+                        let Some(rest) = f.strip_prefix('&') else {
+                            of.spaces.insert(f[1..].into());
+                            continue;
+                        };
+                        let (a, t) = rest.split_once('=').unwrap_or((rest, ""));
+                        of.alias.entry(a.into()).or_default().push(t.to_string());
+                        x.aliased.insert(format!("{}\0{t}", r.file));
+                        x.alias_in.insert(format!("{}\0{a}", r.file));
+                        x.alias_in.insert(r.file.clone());
+                    }
+                    Arc::new(of)
+                });
+                x.usings.entry(id.to_string()).or_default().push(of.clone());
+            }
             if seen.insert(format!("{id} {ns}{arity}")) {
                 *decls.entry(id.to_string()).or_default() += 1;
             }
@@ -587,6 +599,8 @@ pub(crate) fn new_cs_index<'a>(
         for id in ids.iter() {
             let k = format!("{name}\0{}", text(&x.ns, id));
             if !x.upper.get(id).copied().unwrap_or(false) {
+                let ns = Text::from(text(&x.ns, id));
+                x.spaces.entry(name.clone()).or_default().insert(ns);
                 x.by_ns.entry(k).or_default().push(id.clone());
             }
         }
@@ -809,6 +823,18 @@ impl CsIndex<'_> {
         self.resolve_type(typ, o, at)
     }
 
+    /// Whether a `using` of the type `id` brings in the namespace `ns`, not the global one.
+    fn uses(&self, id: &str, ns: &str) -> bool {
+        !ns.is_empty() && list(&self.usings, id).iter().any(|u| u.spaces.contains(ns))
+    }
+
+    /// The names that the `using`s of the type `id` alias as `name`.
+    fn alias(&self, id: &str, name: &str) -> Vec<&str> {
+        let parts = list(&self.usings, id).iter();
+        let of = parts.filter_map(|u| u.alias.get(name)).flatten();
+        of.map(String::as_str).collect()
+    }
+
     fn resolve(&self, name: &str, from: &str, unique: bool, file: &str) -> String {
         let in_ns = |name: &str, ns: &str| {
             let id = self.nearest(&format!("{name}\0{ns}"), file);
@@ -816,7 +842,7 @@ impl CsIndex<'_> {
         };
         let ns = text(&self.ns, from);
         let mut keys: Vec<(String, String)> = Vec::new();
-        let aliases = list(&self.alias, &format!("{from}\0{name}"));
+        let aliases = self.alias(from, name);
         let aliased = self
             .alias_in
             .contains(&format!("{}\0{name}", text(self.id_file, from)));
@@ -830,8 +856,11 @@ impl CsIndex<'_> {
         if !aliased {
             keys.push((name.to_string(), ns.to_string()));
             keys.push((name.to_string(), String::new()));
-            for s in list(&self.usings, from) {
-                keys.push((name.to_string(), s.clone()));
+            // Of the `using`s, only those of a namespace that has the name.
+            let of = self.spaces.get(name);
+            let sets = list(&self.usings, from).iter().zip(of.into_iter().cycle());
+            for s in sets.flat_map(|(u, of)| u.spaces.intersection(of)) {
+                keys.push((name.to_string(), s.to_string()));
             }
         }
         let mut hit = String::new();
@@ -1190,11 +1219,11 @@ impl CsIndex<'_> {
             return none;
         }
         let aliased: String;
-        let aliases = list(&self.alias, &format!("{enc}\0{head}"));
+        let aliases = self.alias(enc, head);
         let mut roots: Vec<String> = Vec::new();
         let mut t = String::new();
         if !aliases.is_empty() {
-            let [a] = aliases else { return none };
+            let [a] = aliases[..] else { return none };
             aliased = format!("{a}.{}", segs[1..].join("."));
             segs = aliased.split('.').collect();
             roots.push(String::new());
@@ -1286,7 +1315,7 @@ impl CsIndex<'_> {
             let key = cs_key(name);
             let here = !list(&self.by_key, &key).is_empty()
                 || !list(&self.nested_in, &key).is_empty()
-                || self.alias.contains_key(&format!("{enc}\0{name}"));
+                || !self.alias(enc, name).is_empty();
             (!name.is_empty() && !here).then_some(Some(name))
         };
         if let Some(name) = recv.strip_prefix('*') {
@@ -1332,9 +1361,8 @@ impl CsIndex<'_> {
         loop {
             level.extend(levels.get(ns).into_iter().flatten());
             if ns.is_empty() {
-                let used: HashSet<&String> = list(&self.usings, enc).iter().collect();
-                for u in used.into_iter().filter(|u| !u.is_empty()) {
-                    level.extend(levels.get(u).into_iter().flatten());
+                for (_, of) in levels.iter().filter(|(u, _)| self.uses(enc, u)) {
+                    level.extend(of);
                 }
             }
             if !level.is_empty() || ns.is_empty() {
@@ -1373,7 +1401,7 @@ impl CsIndex<'_> {
             ns.is_empty()
                 || cur == ns
                 || cur.strip_prefix(ns).is_some_and(|r| r.starts_with('.'))
-                || contains(list(&self.usings, enc), ns)
+                || self.uses(enc, ns)
         };
         let mut found: Vec<&String> = Vec::new();
         let mut seen: HashSet<String> = HashSet::default();
@@ -1776,8 +1804,7 @@ impl CsIndex<'_> {
                 if ns.is_empty() {
                     // Two that only a `using` can tell apart.
                     if types.len() > 1 {
-                        let used = list(&self.usings, enc);
-                        types = keep(&types, |id| contains(used, text(&self.ns, id)));
+                        types = keep(&types, |id| self.uses(enc, text(&self.ns, id)));
                         if types.len() > 1 {
                             types.clear();
                         }

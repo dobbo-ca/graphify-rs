@@ -438,3 +438,11 @@ fn test_result_append_json_matches_marshal() {
         assert!(r.append_json(&mut Vec::new()).is_err(), "{e:?}: no error");
     }
 }
+
+/// A context that `context_of` does not list is lost on the way back from the cache.
+#[test]
+fn a_namespace_export_keeps_its_context() {
+    let r = crate::extract::file_from_bytes("barrel.ts", b"export * as ns from './base';\n");
+    assert!(r.edges.iter().any(|e| e.context == "namespace_export"));
+    assert_eq!(round_trip(&r).1.edges, r.edges);
+}

@@ -2212,7 +2212,8 @@ pub(crate) fn resolve_java_chains(
     let chain_of = |id: &str| -> Vec<&str> {
         let mut out = vec![node_label.get(id).copied().unwrap_or("")];
         let mut cur = id;
-        while let Some(p) = parent.get(cur) {
+        // Bounded so ids that own each other can't fill the memory.
+        while let Some(p) = parent.get(cur).filter(|_| out.len() < 64) {
             out.push(node_label.get(p).copied().unwrap_or(""));
             cur = p;
         }

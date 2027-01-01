@@ -239,9 +239,11 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-/// The text of group `g` of a match of `text`; empty when it did not take part.
+/// The text of group `g` of a match of `text`; empty when it did not take part. The match of a
+/// masked text can end or start inside a white space of several bytes: the group has all of it.
 pub(crate) fn grp<'a>(text: &'a str, m: &[Option<(usize, usize)>], g: usize) -> &'a str {
-    m.get(g).copied().flatten().map_or("", |(a, b)| &text[a..b])
+    let (a, b) = m.get(g).copied().flatten().unwrap_or_default();
+    &text[text.floor_char_boundary(a)..text.ceil_char_boundary(b)]
 }
 
 /// Python `text[a:b]`: empty when `a >= b`.

@@ -674,14 +674,16 @@ fn resolve_all(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    // A pass that rewrites results starts again, without the vector it replaces (#764).
-    if let Some(fixed) = super::idsalt::salt_file_collisions(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
-    }
-    if let Some(fixed) = super::idsalt::merge_cs_partials(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+    // A pass that rewrites results starts again, without the vector it replaces (#764). A few
+    // rounds settle what an extractor wrote. A cache that holds one path twice never settles: both
+    // nodes take the same salt again, so the rounds end.
+    for _ in 0..MAX_ROUNDS {
+        let Some(fixed) = super::idsalt::salt_file_collisions(&results)
+            .or_else(|| super::idsalt::merge_cs_partials(&results))
+        else {
+            break;
+        };
+        results = fixed;
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(&results);
@@ -1404,6 +1406,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         root_names: &OnceLock::new(),
         followed: &Mutex::default(),
         elsewhere: &Mutex::default(),
+        stars: &Mutex::default(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -1758,6 +1761,11 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         // the answer and whether it is all there is.
         let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::default();
         let cs_scopes: OnceCell<CsScopes> = OnceCell::new();
+        let java_members: OnceCell<JavaMembers> = OnceCell::new();
+        // What the imports of this file say of a Python type reference, by its path and scope.
+        let mut py_outside: HashMap<(Text, Text, bool), bool> = HashMap::default();
+        // The modules that the imports of a name are from, unless one can pass any class on.
+        let mut py_stems: HashMap<String, Option<HashSet<&str>>> = HashMap::default();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::default();
@@ -1906,7 +1914,10 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             let mut go_ahead = false;
             // D-242: "-", an anonymous class's base that is a member type in scope.
             if t.relation == JAVA_ANON_BASE && name == "-" {
-                if let Some(id) = java_member_base(r, &t.from_id) {
+                if let Some(id) = java_members
+                    .get_or_init(|| JavaMembers::new(r))
+                    .base(&t.from_id)
+                {
                     out.supers.push((t.from_id.to_string(), id, false));
                 }
                 continue;
@@ -2292,18 +2303,20 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     && all.len() > 1
                     && let Some(imports) = alias.get(name.as_str())
                     && let f = text(&id_file, &tgt)
-                    // a module that assigns the name (`N = _impl.N`) can pass any class on
-                    && !imports.iter().any(|a| {
-                        let module = resolve_py_module(&t.file, &a.spec, &corpus);
-                        py_vars.contains(&k2(&module, &a.imported))
+                    && let Some(stems) = py_stems.entry(name.to_string()).or_insert_with(|| {
+                        // a module that assigns the name (`N = _impl.N`) can pass any class on
+                        let passes = imports.iter().any(|a| {
+                            let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                            py_vars.contains(&k2(&module, &a.imported))
+                        });
+                        (!passes).then(|| imports.iter().map(|a| a.module_stem.as_str()).collect())
                     })
-                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
-                    && !imports.iter().any(|a| {
-                        // `from . import N` names no module to compare with
-                        a.module_stem.is_empty()
-                            || stem_name(f) == a.module_stem
-                            || path::base(&path::dir(f)) == a.module_stem
-                }) {
+                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another;
+                    // `from . import N` names no module to compare with
+                    && !stems.contains("")
+                    && !stems.contains(stem_name(f).as_str())
+                    && !stems.contains(path::base(&path::dir(f)).as_str())
+                {
                     tgt.clear();
                 }
                 // D-366: an annotation names what the import does, also outside the corpus.
@@ -2311,7 +2324,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     && is_ref
                     && !t.deco
                     && has_ext(&t.file, ".py")
-                    && py.outside(r, t, &alias)
+                    && *(py_outside.entry((t.qual, t.name, t.scoped)))
+                        .or_insert_with(|| py.outside(r, t, &alias))
                 {
                     tgt.clear();
                 }
@@ -2688,13 +2702,17 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         .into_iter()
         .map(|(cls, name, v)| (cls.into(), name.into(), v))
         .collect();
+    let (mut met, mut told): (HashSet<Text>, HashSet<(Text, Text)>) = Default::default();
     for (cls, name, v) in from_traits {
         if let Some(l) = labels.get(cls.as_str()) {
             for id in v.iter().filter(|_| v.len() == 1) {
-                if let Some(q) = quals.get_mut(id)
-                    && !contains(&q.own, l)
-                {
-                    q.own.push((*l).to_string());
+                if let Some(q) = quals.get_mut(id) {
+                    if met.insert(*id) {
+                        told.extend(q.own.iter().map(|o| (*id, Text::from(o.as_str()))));
+                    }
+                    if told.insert((*id, Text::from(*l))) {
+                        q.own.push((*l).to_string());
+                    }
                 }
             }
         }
@@ -4067,7 +4085,7 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
         let dir = spec.replace('.', "/");
         let mut base = path::dir(&im.file);
         let mut bases = vec![String::new()];
-        while base != "." && !base.is_empty() {
+        while base != "." && base != "/" && !base.is_empty() {
             bases.push(format!("{base}/"));
             base = path::dir(&base);
         }
@@ -5302,6 +5320,9 @@ impl RsCrates {
                     [(id, _)] => found.insert(id.clone()),
                     _ => return String::new(),
                 };
+                if found.len() > 1 {
+                    return String::new();
+                }
             }
         }
         match found.len() {
@@ -6014,35 +6035,56 @@ fn java_foreign(label: &str, imps: &[Imp], pkg: &str) -> bool {
     !(q == pkg || outer.is_some_and(upper) || imp.is_none() && upper(q))
 }
 
-/// D-242: the member type that the anonymous class `anon` of `r` names: the innermost of that name
-/// declared by a type around it.
-fn java_member_base(r: &Result, anon: &str) -> Option<String> {
-    let label = |id: &str| r.nodes.iter().find(|n| n.id == id).map(|n| &n.label);
-    let name = base_type_name(label(anon)?);
-    let around = |id: &&str| {
-        r.edges
-            .iter()
-            .find(|e| {
-                e.target == *id && matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
-            })
-            .map(|e| e.source.as_str())
-    };
-    let anons: HashSet<&str> = (r.type_refs.iter())
-        .filter(|t| t.relation == JAVA_ANON_BASE)
-        .map(|t| t.from_id.as_str())
-        .collect();
-    std::iter::successors(around(&anon), around)
-        .take(64)
-        .find_map(|k| {
-            r.edges.iter().find(|e| {
-                e.source == k
-                    && e.relation == Relation::CONTAINS
-                    && !anons.contains(e.target.as_str())
-                    && label(&e.target).is_some_and(|l| *l == name)
-            })
-        })
-        .map(|e| e.target)
-        .map(String::from)
+/// D-242: the types of a Java file by what holds them: one pass, as each anonymous class asks.
+struct JavaMembers<'a> {
+    /// id -> its label.
+    label: HashMap<&'a str, &'a str>,
+    /// id -> what holds it.
+    around: HashMap<&'a str, &'a str>,
+    /// The holder and the label of a type that is not anonymous -> its id.
+    inner: HashMap<(&'a str, &'a str), &'a str>,
+}
+
+impl<'a> JavaMembers<'a> {
+    fn new(r: &'a Result) -> Self {
+        let anons: HashSet<&str> = (r.type_refs.iter())
+            .filter(|t| t.relation == JAVA_ANON_BASE)
+            .map(|t| t.from_id.as_str())
+            .collect();
+        let (mut label, mut around) = (HashMap::default(), HashMap::default());
+        let mut inner = HashMap::default();
+        for n in &r.nodes {
+            label.entry(n.id.as_str()).or_insert(n.label.as_str());
+        }
+        for e in &r.edges {
+            let (from, to) = (e.source.as_str(), e.target.as_str());
+            if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
+                around.entry(to).or_insert(from);
+            }
+            if e.relation == Relation::CONTAINS
+                && !anons.contains(to)
+                && let Some(l) = label.get(to)
+            {
+                inner.entry((from, *l)).or_insert(to);
+            }
+        }
+        JavaMembers {
+            label,
+            around,
+            inner,
+        }
+    }
+
+    /// The member type that the anonymous class `anon` names: the innermost of that name declared
+    /// by a type around it.
+    fn base(&self, anon: &str) -> Option<String> {
+        let name = base_type_name(self.label.get(anon)?);
+        let up = |id: &&str| self.around.get(*id).copied();
+        std::iter::successors(up(&anon), up)
+            .take(64)
+            .find_map(|k| self.inner.get(&(k, name.as_str())))
+            .map(|id| id.to_string())
+    }
 }
 
 /// D-242: the Java anonymous classes.
@@ -6521,7 +6563,11 @@ impl<'a, 'j> Binder<'a, 'j> {
     where
         'a: 'k,
     {
-        while self.anon.contains(k) {
+        // Bounded so ids that own each other can't hang.
+        for _ in 0..64 {
+            if !self.anon.contains(k) {
+                break;
+            }
             k = self.class_around(k);
         }
         k
@@ -6679,7 +6725,9 @@ impl<'a, 'j> Binder<'a, 'j> {
             args.zip(self.kt_sigs.get(id))
                 .is_none_or(|(args, sig)| sig.fits(args))
         };
-        fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
+        let any =
+            |g: &Vec<(String, usize, bool)>| (g.iter().take(MAX_TRIED)).any(|(id, _, _)| fits(id));
+        fits(id) || self.jovl.get(id).is_some_and(any)
     }
 
     /// D-566: whether the Java file `r` imports a type `recv` of another package than the type of
@@ -7240,6 +7288,9 @@ impl<'a, 'j> Binder<'a, 'j> {
                 break;
             }
             seen.extend(count.into_keys());
+            if seen.len() > MAX_TRIED {
+                break;
+            }
             level = next;
         }
         String::new()
@@ -7486,7 +7537,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // #1020: only an import of a module of the corpus is ordered against the rest.
                 let mut ordered = String::new();
                 if let Some(rest) = c.recv.strip_prefix(PY_ORDER_RECV)
-                    && let Some((val, recv)) = rest[1..].split_once('\0')
+                    && let Some((val, recv)) = rest.get(1..).and_then(|r| r.split_once('\0'))
                 {
                     let module = match val.split_once(':') {
                         Some((s, n)) => format!("{}.{n}", s.strip_suffix('.').unwrap_or(s)),
@@ -7679,9 +7730,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if let Some(rest) = c.recv.strip_prefix(TS_BASE_RECV)
                     && let Some((key, orig)) = rest.split_once('\0')
                 {
-                    let (k, f) = key.split_at(1);
-                    if let Some((t, cls)) =
-                        ts_base_field(self.ts_fields, self.supers, text(owner, &c.caller_id), k, f)
+                    if let Some((k, f)) = key.split_at_checked(1)
+                        && let Some((t, cls)) = ts_base_field(
+                            self.ts_fields,
+                            self.supers,
+                            text(owner, &c.caller_id),
+                            k,
+                            f,
+                        )
                     {
                         typed = t.to_string();
                         typed_file = text(id_file, cls);
@@ -8278,7 +8334,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())
                     && let [id] = ids2(self.methods, text(owner, &c.caller_id), &c.callee)
                     && let Some(group) = self.jovl.get(id.as_str())
-                    && kt_own(group.iter().filter_map(|o| self.kt_sigs.get(&o.0)), args)
+                    && let first = group.iter().take(MAX_TRIED)
+                    && kt_own(first.filter_map(|o| self.kt_sigs.get(&o.0)), args)
                 {
                     // D-564: an overload of the caller's own type, whatever another type declares.
                     tgt = id.to_string();
@@ -9334,7 +9391,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // D-564: the arguments pick the Kotlin overload.
                 let mut kt_unsure = false;
                 if let (Some(args), Some(group)) = (kt_calls.get(&i), self.jovl.get(&tgt)) {
-                    let group: Vec<_> = (group.iter())
+                    let group: Vec<_> = (group.iter().take(MAX_TRIED))
                         .filter_map(|(id, _, _)| Some((id.as_str(), self.kt_sigs.get(id)?)))
                         .collect();
                     let pick = kt_pick(&group, args);
@@ -9607,6 +9664,19 @@ impl<'a, 'j> Binder<'a, 'j> {
         edges
     }
 }
+
+/// ponytail: D-1390, what the search for one call passes: the types that a Go type embeds, the
+/// bases of a class, and the overloads of a Kotlin method. Past it the call has no target, or the
+/// one that its name alone gives. A table of the methods of each type if real code needs more.
+const MAX_TRIED: usize = 256;
+
+/// ponytail: D-1390, the methods that the PHP classes of the corpus take from traits: each is an
+/// entry per class. Past it a class takes none. Look in the traits for each call if real code
+/// needs more.
+const MAX_TRAIT_METHODS: usize = 1 << 20;
+
+/// The passes of [`resolve_all`] that may give results new ids.
+const MAX_ROUNDS: usize = 16;
 
 /// Go `impPart` (`resolve.go:1048`): how many import edges [`resolve_parts`] puts in one part.
 pub(crate) const IMP_PART: usize = 4096;
@@ -9924,21 +9994,23 @@ impl<'a> PathSymbols<'a> {
 
     /// Upstream `_resolve_chain`: the one node of `file` that `Outer::name` names, each
     /// written owner being the direct owner, or "". A class wins over its own constructor.
-    fn resolve(&self, file: &str, chain: &str) -> &'a str {
-        let named = |n: &str| self.ids.get(&(file, n)).cloned().unwrap_or_default();
+    fn resolve<'c>(&self, file: &'c str, chain: &'c str) -> &'a str {
+        let named = |n: &'c str| self.ids.get(&(file, n));
         let mut names = chain.rsplit("::");
-        let mut ids = named(names.next().unwrap_or(""));
-        for (depth, owner) in names.enumerate() {
-            let wanted = named(owner);
-            ids.retain(|id| {
-                let up = (0..=depth).fold(HashSet::from_iter([*id]), |at, _| self.owners(&at));
-                !up.is_disjoint(&wanted)
+        // Each node of the last name, with its owners as many levels up as names are read.
+        let last = named(names.next().unwrap_or("")).into_iter().flatten();
+        let mut ids: Vec<(&str, HashSet<&str>)> =
+            last.map(|id| (*id, HashSet::from_iter([*id]))).collect();
+        for wanted in names.map(named) {
+            ids.retain_mut(|(_, up)| {
+                *up = self.owners(up);
+                wanted.is_some_and(|w| !up.is_disjoint(w))
             });
         }
-        let all = ids.clone();
-        ids.retain(|id| self.owners(&HashSet::from_iter([*id])).is_disjoint(&all));
-        match ids.len() {
-            1 => ids.into_iter().next().unwrap_or(""),
+        let all: HashSet<&str> = ids.iter().map(|(id, _)| *id).collect();
+        ids.retain(|(id, _)| self.owners(&HashSet::from_iter([*id])).is_disjoint(&all));
+        match ids[..] {
+            [(id, _)] => id,
             _ => "",
         }
     }
@@ -10614,6 +10686,9 @@ fn php_trait_methods<'m>(
 ) -> Vec<(&'m str, &'m str, Vec<Text>)> {
     let mut add: Vec<(&str, &str, Vec<Text>)> = Vec::new();
     for (cls, used) in traits {
+        if add.len() >= MAX_TRAIT_METHODS {
+            break;
+        }
         let mut seen: HashSet<&str> = HashSet::from_iter([cls.as_str()]);
         let mut level: Vec<&str> = used.iter().map(String::as_str).collect();
         let names = |t: &str| methods.get(t).into_iter().flatten();
@@ -10624,13 +10699,10 @@ fn php_trait_methods<'m>(
             if level.is_empty() {
                 break;
             }
-            let mut found: Vec<(&str, Vec<Text>)> = Vec::new();
+            let mut found: HashMap<&str, Vec<Text>> = HashMap::default();
             for t in &level {
                 for (n, ids) in names(t).filter(|(n, _)| !got.contains(n.as_str())) {
-                    match found.iter_mut().find(|(m, _)| m == n) {
-                        Some((_, v)) => v.extend_from_slice(ids),
-                        None => found.push((n, ids.to_vec())),
-                    }
+                    found.entry(n).or_default().extend_from_slice(ids);
                 }
             }
             let mut next: Vec<&str> = Vec::new();
@@ -10768,6 +10840,9 @@ fn self_target_where(
                 return stub;
             }
             for p in ids(supers, c) {
+                if seen.len() > MAX_TRIED {
+                    return stub;
+                }
                 if seen.insert(p) {
                     next.push(p);
                 }
@@ -10908,6 +10983,9 @@ fn open_jvm_chain<'a>(
         for c in &level {
             open |= open_super.contains(*c);
             for p in ids(supers, c) {
+                if seen.len() > MAX_TRIED {
+                    return Some(seen);
+                }
                 if seen.insert(p) {
                     next.push(p.as_str());
                 }
@@ -10951,28 +11029,22 @@ fn unique_code_def(
     if !call && sym.contains("::") && is_const(name) {
         return String::new();
     }
-    let mut prefix = prefix;
-    loop {
-        let mut hit = "";
-        for index in index {
-            if !hit.is_empty() {
-                break;
-            }
-            for id in ids(index, name) {
-                if value.contains(id) || !prefix.iter().all(|q| qual_has(quals, id, q)) {
-                    continue;
-                }
-                if !hit.is_empty() {
-                    return String::new(); // several definitions match
-                }
-                hit = id;
+    // The first qualifier from which on `id` answers to all. A `\` span may start at any of them,
+    // the earliest that a definition answers to.
+    let from =
+        |id: &str| (prefix.iter().rposition(|q| !qual_has(quals, id, q))).map_or(0, |i| i + 1);
+    let last = if sym.contains('\\') { prefix.len() } else { 0 };
+    let mut best = ((last + 1, 0), "");
+    for (k, index) in index.into_iter().enumerate() {
+        for id in ids(index, name).iter().filter(|id| !value.contains(*id)) {
+            let at = (from(id), k);
+            if at <= best.0 {
+                // Several definitions match equally: none is meant.
+                best = (at, if at == best.0 { "" } else { id });
             }
         }
-        if !hit.is_empty() || !sym.contains('\\') || prefix.is_empty() {
-            return hit.to_string();
-        }
-        prefix = &prefix[1..];
     }
+    best.1.to_string()
 }
 
 /// Go `resolveMDTarget` (`resolve.go:1356`): the corpus file a markdown link target names (an
@@ -11160,6 +11232,8 @@ struct Py<'a> {
     followed: &'a Followed,
     /// D-366: file, name -> what [`Py::bound_elsewhere`] found.
     elsewhere: &'a Mutex<HashMap<Key2, bool>>,
+    /// A file -> the modules of its star imports.
+    stars: &'a Mutex<HashMap<String, Arc<Vec<String>>>>,
 }
 
 /// A name on the way of [`Py::follow`].
@@ -11425,17 +11499,40 @@ impl Py<'_> {
             return PyName::Module(f);
         }
         // ponytail: `__all__` is not read.
-        let stars = (self.imps.get(file).into_iter().copied().flatten())
-            .filter(|im| im.from_import && im.names.is_empty() && !name.starts_with('_'));
-        let hits: Vec<PyName> = stars
-            .filter_map(|im| self.module(file, &im.spec))
-            .map(|f| self.attr(&f, name, seen))
+        let stars = if name.starts_with('_') {
+            Arc::default()
+        } else {
+            let mut all = self.stars.lock().unwrap_or_else(PoisonError::into_inner);
+            (all.entry(file.to_string())
+                .or_insert_with(|| self.star_files(file)))
+            .clone()
+        };
+        let hits: Vec<PyName> = (stars.iter())
+            .map(|f| self.attr(f, name, seen))
             .filter(|n| *n != PyName::Unknown)
             .collect();
         if hits.is_empty() {
             return PyName::Unknown;
         }
         agreed(hits)
+    }
+
+    /// The modules that the star imports of `file` are of. One can come twice: a name that a module
+    /// both defines and imports is only its definition at the second look. No later one differs.
+    fn star_files(&self, file: &str) -> Arc<Vec<String>> {
+        let imps = self.imps.get(file).into_iter().copied().flatten();
+        let mut times: HashMap<String, u8> = HashMap::default();
+        let mut files = Vec::new();
+        for im in imps.filter(|im| im.from_import && im.names.is_empty()) {
+            if let Some(f) = self.module(file, &im.spec) {
+                let n = times.entry(f.clone()).or_default();
+                if *n < 2 {
+                    *n += 1;
+                    files.push(f);
+                }
+            }
+        }
+        Arc::new(files)
     }
 
     /// D-235: what the from-import `a` of the file `from` binds.
@@ -12201,8 +12298,8 @@ struct CsScopes<'a> {
 #[derive(Default, PartialEq)]
 struct CsScope<'a> {
     ns: &'a str,
-    usings: HashSet<&'a str>,
-    aliases: HashSet<&'a str>,
+    usings: Rc<HashSet<&'a str>>,
+    aliases: Rc<HashSet<&'a str>>,
     /// #674: each `+using` and `&alias=type`, with the length of the name of the namespace whose
     /// declaration it is in (0 for the file): the longer, the nearer
     uses: Vec<(usize, &'a str)>,
@@ -12213,6 +12310,8 @@ struct CsScope<'a> {
 impl<'a> CsScopes<'a> {
     fn new(r: &'a Result) -> Self {
         let mut types: HashMap<&str, Vec<CsScope>> = HashMap::default();
+        // The `using`s in front of a type -> its sets: the types of a file share them.
+        let mut sets: HashMap<Vec<&str>, [Rc<HashSet<&str>>; 2]> = HashMap::default();
         for e in &r.cs_types {
             let mut f = e.split(' ');
             let id = f.next().unwrap_or("");
@@ -12221,6 +12320,7 @@ impl<'a> CsScopes<'a> {
                 ..CsScope::default()
             };
             let mut at = 0;
+            let mut used = Vec::new();
             for c in f {
                 if let Some(ns) = c.strip_prefix('|') {
                     at = ns.parse().unwrap_or(0);
@@ -12230,12 +12330,19 @@ impl<'a> CsScopes<'a> {
                 {
                     s.uses.push((at, c));
                 }
-                if let Some(u) = c.strip_prefix('+') {
-                    s.usings.insert(u);
-                } else if let Some((a, _)) = c.strip_prefix('&').and_then(|a| a.split_once('=')) {
-                    s.aliases.insert(a);
+                if c.starts_with(['+', '&']) {
+                    used.push(c);
                 }
             }
+            [s.usings, s.aliases] = (sets.entry(used))
+                .or_insert_with_key(|used| {
+                    let usings = used.iter().filter_map(|c| c.strip_prefix('+'));
+                    let aliases = used
+                        .iter()
+                        .filter_map(|c| c.strip_prefix('&')?.split_once('='));
+                    [usings.collect(), aliases.map(|a| a.0).collect()].map(Rc::new)
+                })
+                .clone();
             let bytes: usize = s.uses.iter().map(|(_, u)| u.len()).sum();
             s.long = s.uses.len() > CS_USES || bytes > CS_BYTES || s.ns.len() > CS_PATH;
             let at = types.entry(id).or_default();

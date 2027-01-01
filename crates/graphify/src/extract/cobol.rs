@@ -5,7 +5,7 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -656,28 +656,14 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         .filter(|e| e.relation == Relation::CALLS)
         .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
-    let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::default();
+    // Label -> its paragraphs, each with its owner.
+    let mut by_label: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
     for (&p, &scope) in &owner {
-        by_scope
-            .entry(scope)
-            .or_default()
-            .entry(labels[p].clone())
-            .or_default()
-            .push(p);
+        by_label.entry(&labels[p]).or_default().push((scope, p));
     }
-    let files_of = |root: &str| -> BTreeSet<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::from([root.to_string()]);
-        let mut stack = vec![root.to_string()];
-        while let Some(x) = stack.pop() {
-            for c in copied.get(&x).into_iter().flatten() {
-                if seen.insert(c.clone()) {
-                    stack.push(c.clone());
-                }
-            }
-        }
-        seen
-    };
-    let units: Vec<BTreeSet<String>> = programs.iter().map(|p| files_of(p)).collect();
+    let units: Vec<BTreeSet<&str>> = programs.iter().map(|p| files_of(p, &copied)).collect();
+    // The one paragraph of a name in each unit of a scope: many a `PERFORM` asks the same.
+    let mut found: HashMap<(&str, String), Vec<&str>> = HashMap::default();
     let mut made = Vec::new();
     for r in &cobol {
         for s in &r.cs_types {
@@ -686,34 +672,35 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
             };
             let p: Vec<&str> = rest.splitn(3, ' ').collect();
             let [caller, name, loc] = p[..] else { continue };
-            let name = to_upper(name);
             let scope = owner.get(caller).copied().unwrap_or(caller);
-            let mut pick: Vec<BTreeSet<String>> = units
-                .iter()
-                .filter(|u| u.contains(scope))
-                .cloned()
-                .collect();
-            if pick.is_empty() && files.contains(scope) {
-                pick.push(files_of(scope));
-            }
-            for u in pick {
-                let mut cand: Vec<&str> = u
-                    .iter()
-                    .filter(|o| o.as_str() != scope)
-                    .filter_map(|o| by_scope.get(o.as_str()))
-                    .flat_map(|m| m.get(&name).into_iter().flatten().copied())
-                    .collect();
-                cand.sort();
-                if cand.len() != 1 || cand[0] == caller {
-                    continue;
-                }
-                if !existing.insert((caller.to_string(), cand[0].to_string())) {
+            let targets = found
+                .entry((scope, to_upper(name)))
+                .or_insert_with_key(|key| {
+                    let Some(named) = by_label.get(key.1.as_str()) else {
+                        return Vec::new();
+                    };
+                    let one = |u: &BTreeSet<&str>| {
+                        let mut here = named.iter().filter(|(o, _)| *o != scope && u.contains(o));
+                        here.next().filter(|_| here.next().is_none()).map(|p| p.1)
+                    };
+                    let mut pick = units.iter().filter(|u| u.contains(scope)).peekable();
+                    let mut ids: Vec<&str> = if pick.peek().is_none() && files.contains(scope) {
+                        one(&files_of(scope, &copied)).into_iter().collect()
+                    } else {
+                        pick.filter_map(one).collect()
+                    };
+                    let mut seen: HashSet<&str> = HashSet::default();
+                    ids.retain(|id| seen.insert(id));
+                    ids
+                });
+            for &target in targets.iter() {
+                if target == caller || !existing.insert((caller.to_string(), target.to_string())) {
                     continue;
                 }
                 let n: i64 = loc.parse().unwrap_or(0);
                 made.push(Edge {
                     source: caller.into(),
-                    target: cand[0].into(),
+                    target: target.into(),
                     relation: Relation::CALLS,
                     confidence: Confidence::EXTRACTED,
                     confidence_score: 1.0,
@@ -726,4 +713,18 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         }
     }
     made
+}
+
+/// `root` and every file that it copies, theirs included.
+fn files_of<'a>(root: &'a str, copied: &'a HashMap<String, BTreeSet<String>>) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(x) = stack.pop() {
+        for c in copied.get(x).into_iter().flatten() {
+            if seen.insert(c) {
+                stack.push(c);
+            }
+        }
+    }
+    seen
 }

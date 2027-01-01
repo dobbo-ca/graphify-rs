@@ -977,9 +977,11 @@ pub(crate) fn ruby_const_calls(
                 continue;
             };
             let ns = path.strip_suffix(name).unwrap_or_default();
+            // Bounded so ids that own each other can't hang.
             let mut nesting = std::iter::successors(outer.get(c.caller_id.as_str()), |t| {
                 outer.get(**t).filter(|o| *o != *t)
-            });
+            })
+            .take(64);
             if !ns.is_empty() && !nesting.any(|t| labels.get(t).copied() == ns.strip_suffix("::")) {
                 continue;
             }

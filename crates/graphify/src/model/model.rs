@@ -165,6 +165,7 @@ pub fn context_of(s: &str) -> &'static str {
         "go_to",
         "macro_argument_call",
         "map",
+        "namespace_export",
         "package",
         "parameter_type",
         "partial_type_call",

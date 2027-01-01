@@ -418,6 +418,8 @@ pub(crate) fn resolve_pascal(
                 }
             }
         }
+        // The last class with a call, and the methods of its nearest ancestor that has the name.
+        let mut inherited: Option<(&str, HashMap<&str, &Vec<&str>>)> = None;
         for r in results.iter().filter(|r| is_raw_call_file(&r.file)) {
             for l in &r.pas {
                 let p: Vec<&str> = l.splitn(4, '\t').collect();
@@ -430,21 +432,27 @@ pub(crate) fn resolve_pascal(
                 let Some(&owner) = owner_of.get(caller) else {
                     continue;
                 };
-                let mut seen_bases: HashSet<&str> = HashSet::default();
-                let mut queue: std::collections::VecDeque<&str> = bases
-                    .get(owner)
-                    .map_or_else(Default::default, |b| b.iter().copied().collect());
-                let mut target = None;
-                while let Some(base) = queue.pop_front() {
-                    if !seen_bases.insert(base) {
-                        continue;
+                // The calls of one class come together.
+                if inherited.as_ref().is_none_or(|(o, _)| *o != owner) {
+                    let mut methods: HashMap<&str, &Vec<&str>> = HashMap::default();
+                    let mut seen_bases: HashSet<&str> = HashSet::default();
+                    let mut queue: std::collections::VecDeque<&str> =
+                        bases.get(owner).into_iter().flatten().copied().collect();
+                    while let Some(base) = queue.pop_front() {
+                        if !seen_bases.insert(base) {
+                            continue;
+                        }
+                        for (name, c) in procs.get(base).into_iter().flatten() {
+                            methods.entry(name).or_insert(c);
+                        }
+                        queue.extend(bases.get(base).into_iter().flatten().copied());
                     }
-                    if let Some(c) = procs.get(base).and_then(|m| m.get(callee)) {
-                        target = (c.len() == 1).then(|| c[0]);
-                        break;
-                    }
-                    queue.extend(bases.get(base).into_iter().flatten().copied());
+                    inherited = Some((owner, methods));
                 }
+                let target = (inherited.as_ref())
+                    .and_then(|(_, methods)| methods.get(callee))
+                    .filter(|c| c.len() == 1)
+                    .map(|c| c[0]);
                 let Some(target) = target.filter(|&t| t != caller) else {
                     continue;
                 };

@@ -1222,6 +1222,20 @@ fn test_binary_dfm_is_empty() {
     assert!(r.nodes.is_empty() && r.edges.is_empty());
 }
 
+/// A no-break space is white space of two bytes: the list of names starts inside it.
+#[test]
+fn test_uses_of_a_wide_space() {
+    kinds::register_kinds();
+    let of = |space: &str| {
+        let text = format!("unit U;\ninterface\nuses {space};\nimplementation\nend.\n");
+        let r = file_from_bytes("U.pas", text.as_bytes());
+        (r.nodes, r.pas)
+    };
+    for space in ["\u{a0}", "\u{2028}", " \u{3000}"] {
+        assert_eq!(of(space), of("  "), "{space:?}");
+    }
+}
+
 /// A form is read line by line (Python `str.splitlines`): `end` closes a block only alone on its
 /// line, `inherited` and `inline` open one, a handler outside any object is not one, and an
 /// object that repeats a class (a second `TButton`) is one node under each parent.
