@@ -3033,3 +3033,18 @@ fn test_a_function_does_not_hide_the_class_of_its_name_927() {
     let want = named([("use.php:C", "lib.php:Money()")]);
     assert_eq!(bound(&ext, "inherits"), want);
 }
+
+/// Each nested closure climbed to the file for its route, and each step walks down again.
+#[test]
+fn test_php_deep_closures_stay_fast() {
+    let n = 2500;
+    let src = format!(
+        "<?php $x = {}1{};\n",
+        "function(){ $a; return ".repeat(n),
+        ";}".repeat(n)
+    );
+    kinds::register_kinds();
+    let start = std::time::Instant::now();
+    crate::testutil::on_worker_stack(|| extract_php("a.php", src.as_bytes()).expect("parses"));
+    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+}

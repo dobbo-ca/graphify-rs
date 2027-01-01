@@ -9,7 +9,9 @@ use std::sync::OnceLock;
 use arborist::Node;
 use gostd::strings::{fields, to_lower, trim_space};
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk_kinds};
+use super::builder::{
+    Builder, Climber, climb, kids, line, named_kids, node_text, parse_root, recv_text, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use super::javascript::TS_TYPED_RECV;
@@ -102,20 +104,17 @@ pub(crate) fn extract_php(rel: &str, src: &[u8]) -> Option<Result> {
 /// body in the middle of its loop; the explicit stack keeps that order. Any other statement is
 /// searched for closures (B45) and for the declarations in it (#927).
 fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
-    let mut stack: Vec<(Node<'_>, u32)> = vec![(n, 0)];
+    let mut stack = vec![kids(n)];
     while let Some(top) = stack.last_mut() {
-        let (p, i) = *top;
-        if i >= p.child_count() {
+        let Some(c) = top.next() else {
             stack.pop();
             continue;
-        }
-        top.1 += 1;
-        let Some(c) = p.child(i) else { continue };
+        };
         match c.kind() {
             // D-198: upstream's generic walk reaches what tree-sitter left in an `ERROR` node (a
             // truncated or mutated file). A method there has no type, so it is a function.
             "function_definition" | "method_declaration" => php_func(b, cx, c, false, src),
-            "ERROR" => stack.push((c, 0)),
+            "ERROR" => stack.push(kids(c)),
             "class_declaration"
             | "interface_declaration"
             | "trait_declaration"
@@ -128,7 +127,7 @@ fn php_items(b: &mut Builder, cx: &mut Cx, n: Node<'_>, src: &[u8]) {
                 cx.ns = field_text(c, "name", src);
                 cx.uses.clear();
                 if let Some(body) = c.child_by_field_name("body") {
-                    stack.push((body, 0));
+                    stack.push(kids(body));
                 }
             }
             _ => php_closures(b, cx, Some(c), None, src),
@@ -172,8 +171,7 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, cond: bool, src: &[u8]) {
     let Some(body) = n.child_by_field_name("body") else {
         return;
     };
-    for i in 0..body.child_count() {
-        let Some(m) = body.child(i) else { continue };
+    for m in kids(body) {
         if m.kind() == "property_declaration" {
             php_type_refs(b, cx, &type_id, m.child_by_field_name("type"), src);
         }
@@ -224,14 +222,12 @@ fn php_type(b: &mut Builder, cx: &mut Cx, n: Node<'_>, cond: bool, src: &[u8]) {
 /// (e.g. `use App\Models\User;` records App\Models\User).
 fn php_use(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let other = |n: Node<'_>| kids(n).any(|c| matches!(c.kind(), "function" | "const"));
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind() != "namespace_use_clause" {
             continue;
         }
         let class = !other(n) && !other(c);
-        for j in 0..c.child_count() {
-            let Some(nm) = c.child(j) else { continue };
+        for nm in kids(c) {
             if nm.kind() == "qualified_name" || nm.kind() == "name" {
                 b.imp(&node_text(nm, src), line(n));
                 // #927: `use function f` names no class.
@@ -270,15 +266,19 @@ static PHP_CLOSURE_KINDS: OnceLock<u32> = OnceLock::new();
 /// call is named `VERB /path`, any other `{closure#N}`; both are labelled `name()`. `owner` is the
 /// class and the method around them. #927: a function or a type declared there (`if
 /// (!function_exists('f')) { function f() {} }`) is one of the file.
-fn php_closures(
+fn php_closures<'t>(
     b: &mut Builder,
     cx: &mut Cx,
-    n: Option<Node<'_>>,
-    owner: Option<(&str, Node<'_>)>,
+    n: Option<Node<'t>>,
+    owner: Option<(&str, Node<'t>)>,
     src: &[u8],
 ) {
+    let Some(top) = n else { return };
     let mask = *PHP_CLOSURE_KINDS.get().expect("register_kinds");
     let mut rebinds = None;
+    let mut climber = None;
+    // The closures around the walk.
+    let mut open: Vec<Around> = Vec::new();
     walk_kinds(n, mask, |c| {
         match c.kind() {
             "function_definition" => {
@@ -291,7 +291,8 @@ fn php_closures(
             }
             _ => {}
         }
-        let name = php_route_name(c, src).unwrap_or_else(|| {
+        let climber = climber.get_or_insert_with(|| Climber::new(top, climb(top)));
+        let name = php_route_name(climber.above(c), src).unwrap_or_else(|| {
             cx.closures += 1;
             format!("{{closure#{}}}", cx.closures)
         });
@@ -302,12 +303,16 @@ fn php_closures(
         php_signature(b, cx, &id, "", c, src);
         let scope = owner.and_then(|(name, method)| {
             let rebinds = rebinds.get_or_insert_with(|| php_rebinds(method, src));
-            php_scope(name, c, method, rebinds, src)
+            php_scope(name, c, climber, method, rebinds, &mut open, src)
         });
         php_calls(b, cx, c.child_by_field_name("body"), &id, scope, src);
         true
     });
 }
+
+/// A closure of a method: its end, whether it has the `$this` of the method, and what rebinds it or
+/// one around it. `None` when another class or function is between it and the method.
+type Around = (u32, Option<(bool, Rebound)>);
 
 /// The type around a closure and which receivers name it there (#869).
 struct Owner<'a> {
@@ -323,34 +328,46 @@ struct Owner<'a> {
 /// #869: what a closure of `method` sees of the type `name`. It has no `$this` when the method,
 /// the closure or one around it is `static`; what rebinds one around it rebinds it too. In a trait
 /// `self`, `static` and `parent` name the class that uses it. `None` when another class or
-/// function is between them.
-fn php_scope<'a>(
+/// function is between them. `open`: the closures of `method` around it.
+fn php_scope<'a, 't>(
     name: &'a str,
-    closure: Node<'_>,
+    closure: Node<'t>,
+    climber: &mut Climber<'t>,
     method: Node<'_>,
     rebinds: &Rebinds,
+    open: &mut Vec<Around>,
     src: &[u8],
 ) -> Option<Owner<'a>> {
     let is_static = |n: Node<'_>| kids(n).any(|c| c.kind() == "static_modifier");
-    let mut this = !is_static(method);
-    let mut rebound = Rebound::No;
-    let mut at = Some(closure);
-    while let Some(n) = at.filter(|n| n.start_byte() != method.start_byte()) {
+    while open.pop_if(|o| o.0 <= closure.start_byte()).is_some() {}
+    let mut around = Some((!is_static(method), Rebound::No));
+    for n in (climber.above(closure)).take_while(|n| n.start_byte() != method.start_byte()) {
         match n.kind() {
             "anonymous_function" | "arrow_function" => {
-                this &= !is_static(n);
-                rebound = rebound.max(rebinds.of(n, src));
+                around = open.last().and_then(|o| o.1);
+                break;
             }
             "anonymous_class"
             | "class_declaration"
             | "trait_declaration"
             | "enum_declaration"
             | "interface_declaration"
-            | "function_definition" => return None,
+            | "function_definition" => {
+                around = None;
+                break;
+            }
             _ => {}
         }
-        at = n.parent();
     }
+    let holder = climber
+        .above(closure)
+        .find(|n| n.kind() != "parenthesized_expression");
+    let around = around.map(|(this, rebound)| {
+        let own = rebinds.of(closure, holder, src);
+        (this && !is_static(closure), rebound.max(own))
+    });
+    open.push((closure.end_byte(), around));
+    let (this, rebound) = around?;
     let in_trait = method
         .parent()
         .and_then(|b| b.parent())
@@ -387,14 +404,10 @@ struct Rebinds {
 }
 
 impl Rebinds {
-    /// What happens to `closure` itself.
-    fn of(&self, closure: Node<'_>, src: &[u8]) -> Rebound {
+    /// What happens to `closure` itself; `holder` is the node around it and its parentheses.
+    fn of(&self, closure: Node<'_>, holder: Option<Node<'_>>, src: &[u8]) -> Rebound {
         let direct = self.direct.get(&closure.start_byte()).copied();
-        let mut p = closure.parent();
-        while let Some(n) = p.filter(|n| n.kind() == "parenthesized_expression") {
-            p = n.parent();
-        }
-        let held = p.map_or(Rebound::No, |p| match p.kind() {
+        let held = holder.map_or(Rebound::No, |p| match p.kind() {
             // Run, handed to a call or returned: no variable of the method holds it.
             "argument"
             | "return_statement"
@@ -539,8 +552,7 @@ fn php_rebinds(method: Node<'_>, src: &[u8]) -> Rebinds {
 
 /// The text of the first string child of `n`, without its quotes.
 fn php_str_child(n: Node<'_>, src: &[u8]) -> Option<String> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
+    kids(n)
         .find(|c| matches!(c.kind(), "string" | "encapsed_string"))
         .map(|c| node_text(c, src).trim_matches(['\'', '"']).to_string())
 }
@@ -548,17 +560,17 @@ fn php_str_child(n: Node<'_>, src: &[u8]) -> Option<String> {
 /// B45, upstream `_php_get_route_name`: `VERB /path` for a closure that is an argument of a
 /// routing call (get, post, put, patch, delete, options, any, match, map) whose path, a string
 /// before the closure starting with `/`, is joined with the prefixes of the calls around it
-/// (`group('/api', function () {...})`). `None` for any other closure.
-fn php_route_name(closure: Node<'_>, src: &[u8]) -> Option<String> {
+/// (`group('/api', function () {...})`). `None` for any other closure. `ups` are the nodes above it.
+fn php_route_name<'t>(ups: impl Iterator<Item = Node<'t>>, src: &[u8]) -> Option<String> {
     let mut prefixes: Vec<String> = Vec::new();
     let mut verb: Option<String> = None;
-    let mut curr = closure.parent();
-    while let Some(n) = curr {
+    let mut ups = ups.peekable();
+    while let Some(n) = ups.next() {
         match n.kind() {
             "function_definition" | "method_declaration" | "class_declaration" => break,
             "argument" => {
-                if let Some(args) = n.parent().filter(|p| p.kind() == "arguments")
-                    && let Some(call) = args.parent().filter(|c| {
+                if let Some(args) = ups.next_if(|p| p.kind() == "arguments")
+                    && let Some(call) = ups.next_if(|c| {
                         matches!(
                             c.kind(),
                             "member_call_expression"
@@ -575,8 +587,7 @@ fn php_route_name(closure: Node<'_>, src: &[u8]) -> Option<String> {
                         .unwrap_or_default();
                     // Only an argument before the closure can be the path.
                     let mut path = None;
-                    for i in 0..args.child_count() {
-                        let Some(sib) = args.child(i) else { continue };
+                    for sib in kids(args) {
                         if sib.kind() == n.kind()
                             && sib.start_byte() == n.start_byte()
                             && sib.end_byte() == n.end_byte()
@@ -629,9 +640,8 @@ fn php_route_name(closure: Node<'_>, src: &[u8]) -> Option<String> {
                         && f.kind() == "member_call_expression"
                     {
                         if let Some(fargs) = f.child_by_field_name("arguments") {
-                            for i in 0..fargs.child_count() {
-                                if let Some(a) = fargs.child(i)
-                                    && a.kind() == "argument"
+                            for a in kids(fargs) {
+                                if a.kind() == "argument"
                                     && let Some(p) = php_str_child(a, src).filter(|p| !p.is_empty())
                                 {
                                     prefixes.push(if p.starts_with('/') {
@@ -644,15 +654,12 @@ fn php_route_name(closure: Node<'_>, src: &[u8]) -> Option<String> {
                         }
                         fluent = f.child_by_field_name("object");
                     }
-                    curr = call.parent();
-                    continue;
                 }
             }
             // A closure inside a route closure that is not itself a route.
             "anonymous_function" | "arrow_function" if verb.is_none() => return None,
             _ => {}
         }
-        curr = n.parent();
     }
     let verb = verb?;
     // The innermost path comes first; the outermost prefix goes first in the name.
@@ -1195,11 +1202,6 @@ fn php_recv_types(root: Node<'_>, src: &[u8]) -> HashMap<u32, String> {
         .collect()
 }
 
-/// The children of `n`.
-fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
-}
-
 /// Go `phpName`: the simple callee name for a function call target, taking the trailing segment
 /// of qualified/relative names (e.g. "add" for `App\Math\add`).
 fn php_name(n: Node<'_>, src: &[u8]) -> String {
@@ -1207,10 +1209,8 @@ fn php_name(n: Node<'_>, src: &[u8]) -> String {
         "name" => node_text(n, src).into_owned(),
         "qualified_name" | "relative_name" => {
             let mut last = String::new();
-            for i in 0..n.child_count() {
-                if let Some(c) = n.child(i)
-                    && c.kind() == "name"
-                {
+            for c in kids(n) {
+                if c.kind() == "name" {
                     last = node_text(c, src).into_owned();
                 }
             }
@@ -1222,8 +1222,7 @@ fn php_name(n: Node<'_>, src: &[u8]) -> String {
 
 /// Go `phpBases`: records extends as inherits, implements, and trait use as mixes_in.
 fn php_bases(b: &mut Builder, cx: &Cx, type_id: &str, n: Node<'_>, src: &[u8]) {
-    for i in 0..n.named_child_count() {
-        let Some(c) = n.named_child(i) else { continue };
+    for c in named_kids(n) {
         match c.kind() {
             "base_clause" => php_base(b, cx, type_id, c, "inherits", src),
             "class_interface_clause" => php_base(b, cx, type_id, c, "implements", src),
@@ -1231,10 +1230,8 @@ fn php_bases(b: &mut Builder, cx: &Cx, type_id: &str, n: Node<'_>, src: &[u8]) {
         }
     }
     if let Some(body) = n.child_by_field_name("body") {
-        for i in 0..body.named_child_count() {
-            if let Some(c) = body.named_child(i)
-                && c.kind() == "use_declaration"
-            {
+        for c in named_kids(body) {
+            if c.kind() == "use_declaration" {
                 php_base(b, cx, type_id, c, "mixes_in", src);
             }
         }
@@ -1243,10 +1240,8 @@ fn php_bases(b: &mut Builder, cx: &Cx, type_id: &str, n: Node<'_>, src: &[u8]) {
 
 /// The `base` closure of Go `phpBases`: each name in `list` is a `rel` of `type_id`.
 fn php_base(b: &mut Builder, cx: &Cx, type_id: &str, list: Node<'_>, rel: &str, src: &[u8]) {
-    for i in 0..list.named_child_count() {
-        if let Some(c) = list.named_child(i)
-            && (c.kind() == "name" || c.kind() == "qualified_name")
-        {
+    for c in named_kids(list) {
+        if c.kind() == "name" || c.kind() == "qualified_name" {
             b.ref_q(
                 type_id,
                 &php_last(c, src),
@@ -1263,10 +1258,7 @@ fn php_base(b: &mut Builder, cx: &Cx, type_id: &str, list: Node<'_>, rel: &str, 
 /// default is outside the body: B46 records it from `owner_id`, or from `id` when there is none.
 fn php_signature(b: &mut Builder, cx: &mut Cx, id: &str, owner_id: &str, n: Node<'_>, src: &[u8]) {
     if let Some(params) = n.child_by_field_name("parameters") {
-        for i in 0..params.named_child_count() {
-            let Some(p) = params.named_child(i) else {
-                continue;
-            };
+        for p in named_kids(params) {
             match p.kind() {
                 "simple_parameter" | "variadic_parameter" => {}
                 // a promoted parameter is a field of the class (upstream `context`)
@@ -1312,11 +1304,9 @@ fn php_type_refs(b: &mut Builder, cx: &Cx, id: &str, t: Option<Node<'_>>, src: &
                 }
             }
             _ => {
-                for i in (0..t.named_child_count()).rev() {
-                    if let Some(c) = t.named_child(i) {
-                        stack.push(c);
-                    }
-                }
+                let first = stack.len();
+                stack.extend(named_kids(t));
+                stack[first..].reverse();
             }
         }
     }
