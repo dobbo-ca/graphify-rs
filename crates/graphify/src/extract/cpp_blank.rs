@@ -7,6 +7,8 @@
 
 use std::ops::Range;
 
+use crate::fasthash::HashMap;
+
 fn is_word(c: u8) -> bool {
     c == b'_' || c.is_ascii_alphanumeric()
 }
@@ -110,12 +112,19 @@ fn raw_open(s: &[u8], i: usize) -> Option<(usize, Range<usize>)> {
         return None;
     }
     let d0 = i + quote + 1;
-    let d1 = d0
-        + s[d0..]
-            .iter()
-            .take_while(|c| !b" ()\\\t\x0b\x0c\r\n".contains(c))
-            .count();
+    // one more than a delimiter can have
+    let len = s[d0..]
+        .iter()
+        .take(17)
+        .take_while(|&&c| is_delim(c))
+        .count();
+    let d1 = d0 + len;
     (d1 - d0 <= 16 && s.get(d1) == Some(&b'(')).then_some((d1 + 1, d0..d1))
+}
+
+/// Whether a raw string can have `c` in its delimiter.
+fn is_delim(c: u8) -> bool {
+    !b" ()\\\t\x0b\x0c\r\n".contains(&c)
 }
 
 /// End of a raw string whose body starts at `from`; `None` if unclosed.
@@ -127,6 +136,19 @@ fn raw_close(s: &[u8], from: usize, delim: &[u8]) -> Option<usize> {
         .windows(close.len())
         .position(|w| w == close)
         .map(|p| from + p + close.len())
+}
+
+/// The last place of each `)delim"` in `s`, by its delimiter.
+fn raw_closes(s: &[u8]) -> HashMap<&[u8], usize> {
+    let mut last = HashMap::default();
+    for p in (0..s.len()).filter(|&p| s[p] == b')') {
+        let text = &s[p + 1..];
+        let len = text.iter().take(17).take_while(|&&c| is_delim(c)).count();
+        for q in (0..len).filter(|&q| text[q] == b'"') {
+            last.insert(&text[..q], p);
+        }
+    }
+    last
 }
 
 fn block_end(s: &[u8], i: usize) -> Option<usize> {
@@ -211,19 +233,25 @@ fn next_tok(s: &[u8], from: usize, quotes: &mut Quotes) -> Option<(usize, usize,
 fn directive_toks(t: &[u8]) -> Vec<(usize, usize, Kind)> {
     let mut out = Vec::new();
     let mut quotes = Quotes::default();
-    // What was found to have no close has none further on either.
+    // What was found to have no close has none further on either. For raw strings this is
+    // `raw_closes`, read when the first one has none.
     let mut open_block = false;
-    let mut open_raw: Vec<&[u8]> = Vec::new();
+    let mut closes: Option<HashMap<&[u8], usize>> = None;
     let mut i = 0;
     while i < t.len() {
         let c = t[i];
         let tok = if let Some((open, d)) = raw_open(t, i) {
             let delim = &t[d];
-            let end = (!open_raw.contains(&delim)).then(|| raw_close(t, open, delim));
-            if end == Some(None) {
-                open_raw.push(delim);
+            let closed = |m: &HashMap<&[u8], usize>| m.get(delim).is_some_and(|&p| p >= open);
+            let end = if closes.as_ref().is_none_or(closed) {
+                raw_close(t, open, delim)
+            } else {
+                None
+            };
+            if end.is_none() {
+                closes.get_or_insert_with(|| raw_closes(t));
             }
-            end.flatten().map(|e| (e, Kind::Quote(false)))
+            end.map(|e| (e, Kind::Quote(false)))
         } else if c == b'"' || c == b'\'' {
             quotes.end(t, i).map(|(e, _)| (e, Kind::Quote(false)))
         } else if c.is_ascii_digit() && (i == 0 || !is_word(t[i - 1])) {
@@ -857,6 +885,28 @@ mod tests {
                     (end, text.contains(['\r', '\n']))
                 });
                 assert_eq!(quotes.end(&s, i), want, "{s:?} at {i}");
+            }
+        }
+    }
+
+    /// The closes that `raw_closes` keeps against a scan from each opening.
+    #[test]
+    fn a_raw_string_is_closed_when_its_last_close_is_after_it() {
+        let mut rng = crate::testutil::Rng::new(1);
+        for _ in 0..20_000 {
+            let s: Vec<u8> = (0..rng.intn(24))
+                .map(|_| b"RR\"\"\"(())a "[rng.intn(11)])
+                .collect();
+            let closes = raw_closes(&s);
+            for i in 0..s.len() {
+                if let Some((open, d)) = raw_open(&s, i) {
+                    let last = closes.get(&s[d.clone()]);
+                    assert_eq!(
+                        last.is_some_and(|&p| p >= open),
+                        raw_close(&s, open, &s[d]).is_some(),
+                        "{s:?} at {i}"
+                    );
+                }
             }
         }
     }
