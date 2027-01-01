@@ -8,10 +8,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gostd::json::Value;
 
+use super::main::read_file;
 use super::save_result::civil_from_days;
 use super::semantic::has_layer;
-use super::{Error, Out};
-use crate::fsutil::write_file_atomic;
+use super::{Error, Out, msg};
+use crate::fsutil::{remove_stale_temps, write_file_atomic};
 
 /// Upstream `_BACKUP_ARTIFACTS`.
 const ARTIFACTS: [&str; 7] = [
@@ -35,7 +36,7 @@ fn curated(labels: &Path) -> bool {
     if !is_file(labels) {
         return false;
     }
-    let Some(Value::Object(ref m)) = fs::read(labels)
+    let Some(Value::Object(ref m)) = read_file(labels)
         .ok()
         .and_then(|b| gostd::json::unmarshal::<Value>(&b).ok())
     else {
@@ -54,12 +55,12 @@ fn same_content(a: &Path, b: &Path) -> bool {
     };
     len(a).is_some()
         && len(a) == len(b)
-        && matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        && matches!((read_file(a), read_file(b)), (Ok(x), Ok(y)) if x == y)
 }
 
 /// Through a rename: a link at `to` is replaced, not written through.
 fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
-    write_file_atomic(to, &fs::read(from)?, 0o644)
+    write_file_atomic(to, &read_file(from)?, 0o644)
 }
 
 /// Copies the artifacts of `out` into `to`: how many, and the names that were not copied.
@@ -75,6 +76,8 @@ fn copy(out: &Path, to: &Path) -> io::Result<(usize, Vec<&'static str>)> {
             to.display()
         )));
     }
+    // Of a copy that was killed.
+    remove_stale_temps(to);
     let (mut copied, mut failed) = (0, Vec::new());
     for name in ARTIFACTS {
         let src = out.join(name);
@@ -89,43 +92,45 @@ fn copy(out: &Path, to: &Path) -> io::Result<(usize, Vec<&'static str>)> {
     Ok((copied, failed))
 }
 
-/// Copies the artifacts of `out_dir` to `<out_dir>/<YYYY-MM-DD>/` when its graph.json has a
-/// semantic layer or named communities. A failure warns and never stops the write.
-pub(super) fn backup_if_protected(
-    out_dir: &str,
-    stdout: Out<'_>,
-    stderr: Out<'_>,
-) -> Result<(), Error> {
+/// Why the graph of `out_dir` is copied before a new one replaces it: it has a semantic layer
+/// or named communities. Asked before the run writes anything there.
+pub(super) fn protected(out_dir: &str) -> Option<&'static str> {
     let out = Path::new(out_dir);
-    let graph = out.join("graph.json");
-    if std::env::var_os("GRAPHIFY_NO_BACKUP").is_some_and(|v| !v.is_empty()) || !is_file(&graph) {
-        return Ok(());
+    if std::env::var_os("GRAPHIFY_NO_BACKUP").is_some_and(|v| !v.is_empty())
+        || !is_file(&out.join("graph.json"))
+    {
+        return None;
     }
     let curated = curated(&out.join(".graphify_labels.json"));
     // graphify-rs writes no marker: its semantic layer is the cache or the concept nodes.
     let semantic = out.join(".graphify_semantic_marker").exists() || has_layer(out_dir);
-    let reason = match (semantic, curated) {
-        (true, true) => "semantic+curated",
-        (true, false) => "semantic",
-        (false, true) => "curated",
-        (false, false) => return Ok(()),
-    };
+    match (semantic, curated) {
+        (true, true) => Some("semantic+curated"),
+        (true, false) => Some("semantic"),
+        (false, true) => Some("curated"),
+        (false, false) => None,
+    }
+}
+
+/// Copies the artifacts of `out` to `<out>/<YYYY-MM-DD>/`. A failure warns, and so does not
+/// stop the write: nothing here is an error, a closed pipe included.
+fn backup(out: &Path, reason: &str, stdout: Out<'_>, stderr: Out<'_>) {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let (y, m, d) = civil_from_days((secs / 86_400) as i64);
     let day = format!("{y:04}-{m:02}-{d:02}");
     let to = out.join(&day);
-    // Today's copy is complete and of this graph: nothing to do.
+    // Today's copy holds every artifact as it is now: nothing to do.
     if fs::symlink_metadata(&to).is_ok_and(|m| m.is_dir())
-        && same_content(&graph, &to.join("graph.json"))
-        && ARTIFACTS
-            .iter()
-            .all(|n| !is_file(&out.join(n)) || is_file(&to.join(n)))
+        && ARTIFACTS.iter().all(|n| {
+            let src = out.join(n);
+            !is_file(&src) || same_content(&src, &to.join(n))
+        })
     {
-        return Ok(());
+        return;
     }
-    match copy(out, &to) {
+    let _ = match copy(out, &to) {
         Ok((copied, failed)) if failed.is_empty() => w!(
             stdout,
             "[graphify] backed up {reason} graph ({copied} files) -> {day}/\n"
@@ -139,5 +144,29 @@ pub(super) fn backup_if_protected(
             stderr,
             "[graphify] warning: backup failed ({e}) - continuing with overwrite\n"
         ),
+    };
+}
+
+/// Writes graph.json of `out_dir` with `write`. For a [`protected`] one the new graph is made
+/// beside it first, and the artifacts are copied only if it differs.
+pub(super) fn replace_graph(
+    out_dir: &str,
+    reason: Option<&str>,
+    write: impl FnOnce(&Path) -> Result<(), Error>,
+    stdout: Out<'_>,
+    stderr: Out<'_>,
+) -> Result<(), Error> {
+    let out = Path::new(out_dir);
+    let graph = out.join("graph.json");
+    let Some(reason) = reason else {
+        return write(&graph);
+    };
+    let next = out.join(".graph.json.next");
+    // One that a killed run left is no graph to compare with.
+    let _ = fs::remove_file(&next);
+    write(&next)?;
+    if !same_content(&next, &graph) {
+        backup(out, reason, stdout, stderr);
     }
+    fs::rename(&next, &graph).map_err(msg)
 }

@@ -252,7 +252,7 @@ usage:
   graphify update [path] [--cargo] [--force] [--no-cluster]  rebuild incrementally, re-parsing only changed files (--force ignores the cache and re-parses everything, also GRAPHIFY_FORCE=1)
   (build and update take [--no-dedup] [--resolution X --exclude-hubs P]: more, smaller communities above 1.0; degree-percentile hubs stay out of communities and god nodes)
   (build also takes [--exclude PATTERN]... [--no-gitignore] [--out DIR]: gitignore-style patterns to leave out; do not read .gitignore; write DIR/graphify-out. update, watch and the hooks keep the first two)
-  (graphify <dir> and graphify extract <dir> are build with the same options; --code-only is accepted and changes nothing)
+  (graphify <dir> and graphify extract <dir> are build with the same options; --code-only calls no model and keeps the semantic layer)
   (before build, update, watch or cluster-only replaces a semantic graph or one with named communities, they copy it to graphify-out/<YYYY-MM-DD>/; GRAPHIFY_NO_BACKUP=1 turns this off)
   graphify cluster-only [path] [--graph path] [--resolution X] [--exclude-hubs P] [--no-viz] [--no-hulls]  cluster graph.json again, keeping the community ids
   graphify watch [path]        rebuild incrementally as files change (Ctrl-C to stop)

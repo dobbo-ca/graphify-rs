@@ -7,8 +7,9 @@ mod common;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
-use common::{TempDir, ok_in};
+use common::{TempDir, ok_in, run_in};
 
 const LABELS: &str = r#"{"0":"Billing"}"#;
 
@@ -57,7 +58,8 @@ fn a_protected_graph_is_copied_before_build_update_and_cluster_only() {
         ] {
             let d = built();
             d.write(&format!("graphify-out/{file}"), text);
-            let old = rewrite(&d, args, &[]);
+            // The indented form: `cluster-only` then writes another graph.json too.
+            let old = rewrite(&d, args, &[("GRAPHIFY_PRETTY_JSON", "1")]);
             let to = copies(&d);
             assert_eq!(to.len(), 1, "{args:?} {file}");
             assert_eq!(read(to[0].join("graph.json")), old, "{args:?} {file}");
@@ -84,7 +86,7 @@ fn no_copy_without_a_reason_or_when_turned_off() {
 fn a_copy_is_not_scanned() {
     let d = built();
     d.write("graphify-out/.graphify_labels.json", LABELS);
-    ok_in(d.path(), &["build", "."], &[]);
+    rewrite(&d, &["build", "."], &[]);
     let to = copies(&d).remove(0);
     fs::write(to.join("stray.py"), "def stray():\n    pass\n").unwrap();
     // The memory walk enters graphify-out.
@@ -101,14 +103,17 @@ fn links_are_not_followed() {
     elsewhere.write("secret", "secret");
     let out = d.path().join("graphify-out");
     d.write("graphify-out/.graphify_labels.json", LABELS);
-    ok_in(d.path(), &["build", "."], &[]);
+    rewrite(&d, &["build", "."], &[]);
     let to = copies(&d).remove(0);
 
     // A link as an artifact is not read; one at a destination is replaced.
     symlink(elsewhere.path().join("secret"), out.join("manifest.json")).unwrap();
     fs::remove_file(to.join("graph.json")).unwrap();
     symlink(elsewhere.path().join("secret"), to.join("graph.json")).unwrap();
-    let old = rewrite(&d, &["build", "."], &[]);
+    let old = read(out.join("graph.json"));
+    d.write("e.py", "def e():\n    pass\n");
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    ok_in(d.path(), &["build", "."], &[]);
     assert_eq!(read(elsewhere.path().join("secret")), "secret");
     assert_eq!(read(to.join("graph.json")), old);
     assert!(!to.join("manifest.json").exists());
@@ -121,4 +126,77 @@ fn links_are_not_followed() {
     assert!(r.stderr.contains("backup failed"), "{}", r.stderr);
     assert!(!elsewhere.path().join("graph.json").exists());
     assert!(read(out.join("graph.json")).contains("c.py"));
+}
+
+/// A closed pipe at the message must not stop the write.
+#[test]
+fn a_closed_stdout_does_not_stop_the_write() {
+    for args in [&["build", "."][..], &["cluster-only", "."]] {
+        let d = built();
+        d.write("graphify-out/.graphify_labels.json", LABELS);
+        d.write("b.py", "def b():\n    pass\n");
+        let graph = d.path().join("graphify-out/graph.json");
+        let old = read(&graph);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_graphify"))
+            .args(args)
+            .current_dir(d.path())
+            .env("GRAPHIFY_PRETTY_JSON", "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        assert!(child.wait().unwrap().success());
+        assert_ne!(read(&graph), old, "{args:?}");
+        assert_eq!(copies(&d).len(), 1, "{args:?}");
+    }
+}
+
+#[test]
+fn todays_copy_takes_new_sidecars_and_loses_its_temp_files() {
+    let d = built();
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    rewrite(&d, &["build", "."], &[]);
+    let to = copies(&d).remove(0);
+    // The copy has this graph.json, but not these names.
+    fs::copy(
+        d.path().join("graphify-out/graph.json"),
+        to.join("graph.json"),
+    )
+    .unwrap();
+    d.write("graphify-out/.graphify_labels.json", r#"{"0":"Invoices"}"#);
+    fs::write(to.join(".gfy-123"), "left").unwrap();
+    d.write("c.py", "def c():\n    pass\n");
+    ok_in(d.path(), &["build", "."], &[]);
+    assert!(read(to.join(".graphify_labels.json")).contains("Invoices"));
+    assert!(!to.join(".gfy-123").exists());
+}
+
+#[test]
+fn a_run_that_changes_no_graph_keeps_the_copy() {
+    let d = built();
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    let old = rewrite(&d, &["build", "."], &[]);
+    let to = copies(&d).remove(0);
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    ok_in(d.path(), &["build", "."], &[]);
+    assert_eq!(read(to.join("graph.json")), old);
+}
+
+#[test]
+fn a_refused_cluster_only_keeps_the_copy() {
+    let d = built();
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    let old = rewrite(&d, &["build", "."], &[]);
+    let to = copies(&d).remove(0);
+    d.write(
+        "small.json",
+        r#"{"directed":false,"multigraph":false,"graph":{},"nodes":[],"links":[]}"#,
+    );
+    let r = run_in(
+        d.path(),
+        &["cluster-only", ".", "--graph", "small.json"],
+        &[],
+    );
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert_eq!(read(to.join("graph.json")), old);
 }

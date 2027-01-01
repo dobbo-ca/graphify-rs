@@ -657,7 +657,8 @@ fn test_keep_replays_a_note_over_the_size_limit() {
         ..Extraction::default()
     };
     let r = root.path().to_str().expect("UTF-8 temp path");
-    let (out, _) = keep(r, &Default::default(), &[], ext, "");
+    let out_dir = format!("{r}/graphify-out");
+    let (out, _) = keep(r, &Default::default(), &[], ext, &out_dir);
     assert!(out.nodes.iter().any(|n| n.id == "concept_flux"));
 }
 

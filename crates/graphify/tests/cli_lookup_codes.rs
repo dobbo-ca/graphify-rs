@@ -620,3 +620,34 @@ fn a_directory_is_built() {
     assert!(r.stdout.starts_with("graphify "), "{}", r.stdout);
     assert!(!t.path().join("version/graphify-out").exists());
 }
+
+/// D-1290: `--code-only` keeps the semantic layer, and is refused with `--semantic`.
+#[test]
+fn code_only_keeps_the_semantic_layer() {
+    let t = common::TempDir::new();
+    t.write("a.py", "def a():\n    pass\n");
+    t.write("n.md", "# Flux\n");
+    t.write(
+        "out/graphify-out/.graphify_semantic.json",
+        r#"{"n":{"hash":"h","file":"n.md","nodes":[{"id":"concept_flux","label":"Flux","file_type":"concept"}],"edges":[{"source":"n","target":"concept_flux","relation":"mentions","confidence":"INFERRED"}]}}"#,
+    );
+    let args = ["build", ".", "--out", "out", "--code-only"];
+    common::ok_in(t.path(), &args, &[]);
+    let graph = std::fs::read_to_string(t.path().join("out/graphify-out/graph.json")).unwrap();
+    assert!(graph.contains("concept_flux"), "{graph}");
+    let args = [
+        "build",
+        ".",
+        "--code-only",
+        "--semantic",
+        "--backend",
+        "bedrock",
+    ];
+    let r = common::run_in(t.path(), &args, &[]);
+    assert_eq!(r.code, Some(1), "{}", r.stderr);
+    assert!(
+        r.stderr.contains("cannot be used with --semantic"),
+        "{}",
+        r.stderr
+    );
+}

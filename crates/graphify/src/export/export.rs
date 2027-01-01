@@ -957,7 +957,7 @@ gostd::json_fields!(decode ExistingRaw, "struct { Nodes []jsontext.Value \"json:
 /// Go `guardNoShrink` (`export.go:417`): refuses to overwrite an existing graph.json at `path`
 /// when the new graph (`new_n` nodes) would drop nodes relative to what is on disk. An absent,
 /// unreadable, or empty file is treated as nothing-to-lose.
-fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
+pub fn guard_no_shrink(path: &Path, new_n: usize) -> Result<(), Error> {
     let Ok(raw) = fs::read(path) else {
         // Absent (or unreadable) target: no nodes to lose, write normally.
         return Ok(());
