@@ -489,13 +489,53 @@ fn a_comment_mark_in_a_slashy_string_hides_no_code() {
 }
 
 #[test]
+fn a_slash_in_the_code_of_a_string_hides_no_code() {
+    for a in [
+        r#"def a(l) { "<ul>${l.collect { "<li>${it}</li>" }.join()}</ul>" }"#,
+        r#"def a(l) { "${l ? "<b>x</b>" : ""}" }"#,
+        r#"def a(l) { "${l.replace(":/", "")}" }"#,
+        r#"def a(l) { "${l.p("jdbc:h2:/mem")}" }"#,
+        r#"def a(l) { out << "${l.b { "</td><td>" }}" }"#,
+        r#"def a(l) { """${l.b { """</td>""" }}""" }"#,
+        r#"def a(l) { /v ${l.replace("/", "")} w/ }"#,
+        r#"def a(l) { /v ${l.split(/"{/)} ${[1].each { "{" }} {/ }"#,
+        "def a(l) { /v ${l/l} {/ }",
+        "def a(l) { $/v ${l/l} $$ / {/$ }",
+    ] {
+        let src = format!(
+            "class A {{\n  {a}\n  void b() {{ y() }}\n  def p(p) {{ p + \"/x/\" }}\n  void c() {{}}\n}}"
+        );
+        let (nodes, _) = run(&[("A.groovy", &src)]);
+        has(
+            &nodes,
+            &["A@L1", ".a()@L2", ".b()@L3", ".p()@L4", ".c()@L5"],
+        );
+    }
+    let src =
+        "class A {\n  def a() { /\\.(${b().join('|')}) c()$/ }\n  def b() {}\n  def c() {}\n}";
+    let (_, edges) = run(&[("A.groovy", src)]);
+    has(&edges, &[".a() -calls-> .b()@L2"]);
+    assert!(!edges.contains(".a() -calls-> .c()@L2"), "{edges:?}");
+}
+
+#[test]
 fn unclosed_and_nested_type_arguments_stay_fast() {
     let (n, k) = (40_000, 30_000);
     let open = format!("class A {{\n{}", "a<\n".repeat(n));
     let nested = format!("class A extends {}{} {{}}", "A<".repeat(k), ">".repeat(k));
     let bare = "class A\n".repeat(n);
     let bases = format!("class A {} {{}}", "extends B ".repeat(k));
-    for src in [open, nested, bare, bases] {
+    let code = |s: &str| format!("class A {{\n x = {}", s.repeat(n));
+    let strings = ["\"${", "\"${\n", "/${", "/${\"${", "$/${(/", "(/a${b}"].map(code);
+    let closed = format!(
+        "class A {{ def a = {}{} }}",
+        "/${".repeat(n),
+        "}/".repeat(n)
+    );
+    for src in [open, nested, bare, bases, closed]
+        .into_iter()
+        .chain(strings)
+    {
         let start = std::time::Instant::now();
         crate::testutil::on_worker_stack(|| file_from_bytes("A.groovy", src.as_bytes()));
         assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());

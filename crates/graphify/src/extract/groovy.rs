@@ -94,7 +94,8 @@ pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
 }
 
 /// The text with comments and string contents blanked (newlines and delimiters kept), so a
-/// brace or parenthesis in either never counts.
+/// brace or parenthesis in either never counts. As to the grammar, a `"` string ends at the first
+/// quote in its `${...}`; the code in the `${...}` of a slashy string stays.
 fn mask(s: &[u8]) -> Vec<u8> {
     let mut o = s.to_vec();
     let blank = |o: &mut [u8], a: usize, z: usize| {
@@ -104,20 +105,16 @@ fn mask(s: &[u8]) -> Vec<u8> {
             }
         }
     };
-    // Whether a slashy or a dollar slashy string has no end: then no later one has.
-    let mut unclosed = [false; 2];
+    // The end of the string around `i`, with all its `${...}`: no slashy string starts before it.
+    let mut inside = 0;
+    // The texts of that string when it is a slashy one, the next one last.
+    let mut texts: Vec<Text> = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
-        if s[i..].starts_with(b"//") {
-            let z = s[i..]
-                .iter()
-                .position(|&c| c == b'\n')
-                .map_or(s.len(), |p| i + p);
-            blank(&mut o, i, z);
-            i = z;
-        } else if s[i..].starts_with(b"/*") {
-            let z = find(s, i + 2, b"*/").map_or(s.len(), |p| p + 2);
+        if let Some(t) = texts.pop_if(|t| t.from <= i) {
+            i = i.max(t.next);
+        } else if let Some(z) = comment_end(s, i) {
             blank(&mut o, i, z);
             i = z;
         } else if c == b'\'' || c == b'"' {
@@ -134,27 +131,117 @@ fn mask(s: &[u8]) -> Vec<u8> {
                 }
             }
             let j = j.min(s.len());
+            if c == b'"' && i >= inside && find(&s[..j], i + q, b"${").is_some() {
+                inside = string_end(s, i, &s[i..i + q]).map_or(s.len(), |(z, _)| z);
+            }
             blank(&mut o, i + q, j);
             i = (j + q).min(s.len());
-        } else if (c == b'/' || s[i..].starts_with(b"$/"))
-            && !unclosed[usize::from(c == b'$')]
+        } else if i >= inside
+            && let Some(open) = slashy_open(s, i)
             && slashy_can_start(&o[..i])
         {
             // A slashy or dollar slashy string, which can be on many lines.
-            let dollar = usize::from(c == b'$');
-            let from = i + 1 + dollar;
-            i = from;
-            if let Some(z) = slashy_end(s, from, dollar == 1) {
-                blank(&mut o, from, z);
-                i = z + 1 + dollar;
+            if let Some((z, t)) = string_end(s, i, open) {
+                for t in &t {
+                    blank(&mut o, t.from, t.to);
+                }
+                texts = t;
+                texts.reverse();
+                inside = z;
             } else {
-                unclosed[dollar] = true;
+                inside = s.len();
             }
         } else {
             i += 1;
         }
     }
     o
+}
+
+/// The end of the comment that starts at `i`.
+fn comment_end(s: &[u8], i: usize) -> Option<usize> {
+    if s[i..].starts_with(b"//") {
+        Some(find(s, i, b"\n").unwrap_or(s.len()))
+    } else if s[i..].starts_with(b"/*") {
+        Some(find(s, i + 2, b"*/").map_or(s.len(), |p| p + 2))
+    } else {
+        None
+    }
+}
+
+/// The `/` or `$/` at `i`.
+fn slashy_open(s: &[u8], i: usize) -> Option<&[u8]> {
+    let n = if s[i] == b'$' { 2 } else { 1 };
+    s.get(i..i + n).filter(|o| o.ends_with(b"/"))
+}
+
+/// A part of a slashy string outside its `${...}`, and where to read on after it.
+struct Text {
+    from: usize,
+    to: usize,
+    next: usize,
+}
+
+/// The index after the string that `open` starts at `i`, past the strings nested in its `${...}`,
+/// and the texts of the slashy strings in it. `None` when it has no end.
+fn string_end<'a>(s: &'a [u8], i: usize, open: &'a [u8]) -> Option<(usize, Vec<Text>)> {
+    let mut texts = Vec::new();
+    // What starts each string and block that is open.
+    let mut stack = vec![open];
+    let (mut from, mut j) = (i, i + open.len());
+    while let Some(&top) = stack.last() {
+        let rest = s.get(j..).filter(|r| !r.is_empty())?;
+        let c = rest[0];
+        if top == b"{" {
+            let open = match c {
+                b'\'' | b'"' if rest.starts_with(&[c, c, c]) => Some(&rest[..3]),
+                b'\'' | b'"' | b'{' => Some(&rest[..1]),
+                _ => slashy_open(s, j).filter(|_| slashy_can_start(&s[..j])),
+            };
+            if let Some(z) = comment_end(s, j) {
+                j = z;
+            } else if let Some(open) = open {
+                stack.push(open);
+                from = j;
+                j += open.len();
+            } else {
+                j += 1;
+                if c == b'}' {
+                    stack.pop();
+                    from = j;
+                }
+            }
+            continue;
+        }
+        // In a slashy string only a `/` (or `$`) is escaped.
+        let (close, escape): (&[u8], bool) = match top {
+            b"/" => (top, rest.starts_with(b"\\/")),
+            b"$/" => (b"/$", rest.starts_with(b"$/") || rest.starts_with(b"$$")),
+            _ => (top, c == b'\\'),
+        };
+        let code = c == b'$' && rest.get(1) == Some(&b'{') && top[0] != b'\'';
+        let next = if escape {
+            j += 2;
+            continue;
+        } else if code {
+            stack.push(&rest[1..2]);
+            j
+        } else if rest.starts_with(close) {
+            stack.pop();
+            j + close.len()
+        } else if c == b'\n' && matches!(top, b"'" | b"\"") {
+            stack.pop();
+            j
+        } else {
+            j += 1;
+            continue;
+        };
+        if top.ends_with(b"/") {
+            texts.push(Text { from, to: j, next });
+        }
+        j = if code { j + 2 } else { next };
+    }
+    Some((j, texts))
 }
 
 /// Whether a `/` or `$/` after `before` starts a string. Groovy's lexer takes it as an operator
@@ -173,27 +260,6 @@ fn slashy_can_start(before: &[u8]) -> bool {
             b"(,=~:[{!&|?;+-<>".contains(c) && !before.ends_with(b"++") && !before.ends_with(b"--")
         }
     }
-}
-
-/// The end of the content of the slashy string that starts at `from`, or of the dollar slashy one.
-/// Only a `/` (or `$`) is escaped.
-fn slashy_end(s: &[u8], from: usize, dollar: bool) -> Option<usize> {
-    let (end, escapes): (&[u8], [&[u8]; 2]) = if dollar {
-        (b"/$", [b"$/", b"$$"])
-    } else {
-        (b"/", [b"\\/", b"\\/"])
-    };
-    let mut j = from;
-    while j < s.len() {
-        if escapes.iter().any(|e| s[j..].starts_with(e)) {
-            j += 2;
-        } else if s[j..].starts_with(end) {
-            return Some(j);
-        } else {
-            j += 1;
-        }
-    }
-    None
 }
 
 /// For each bracket `({[<` of the masked text `m` the index after the one that closes it (the end
