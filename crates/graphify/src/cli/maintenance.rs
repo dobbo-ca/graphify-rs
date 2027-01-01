@@ -26,7 +26,7 @@ use super::semantic::{google_env, settle_google};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy, hardened_git, output_within};
-use crate::fsutil::write_file_atomic;
+use crate::fsutil::{rewrite_file, write_file_atomic};
 
 /// Go `hookMarker`: the first line of graphify's block in a hook script.
 const HOOK_MARKER: &str = "# graphify-managed hook";
@@ -324,17 +324,6 @@ fn write_hook(path: &Path, data: &[u8], stderr: Out<'_>) -> Result<(), Error> {
         )?;
     }
     let mode = old.map_or(0o755, |p| p.mode());
-    write_file_atomic(path, data, mode).map_err(msg)
-}
-
-/// [`write_file`] for the user's `.gitattributes`: through a rename, as [`write_hook`], so a write
-/// that fails leaves the old rules. One that cannot be opened for writing stays an error.
-fn write_attrs(path: &Path, data: &[u8]) -> Result<(), Error> {
-    let mode = match OpenOptions::new().write(true).open(path) {
-        Ok(f) => f.metadata().map_err(msg)?.permissions().mode(),
-        Err(e) if e.kind() == ErrorKind::NotFound => 0o644,
-        Err(e) => return Err(path_error("open", path, &e)),
-    };
     write_file_atomic(path, data, mode).map_err(msg)
 }
 
@@ -926,7 +915,7 @@ fn ensure_merge_attr(root: &str) -> Result<(), Error> {
     }
     data.extend_from_slice(want.as_bytes());
     data.push(b'\n');
-    write_attrs(path, &data)
+    rewrite_file(path, &data, 0o644).map_err(msg)
 }
 
 /// Go `gitConfig`: sets a local git config key in `root`'s repository.
@@ -1028,7 +1017,7 @@ fn remove_merge_attr(root: &str, stderr: Out<'_>) -> Result<(), Error> {
         }
         return Ok(());
     }
-    if let Err(e) = write_attrs(path, &joined) {
+    if let Err(e) = rewrite_file(path, &joined, 0o644) {
         w!(stderr, "  warning: could not update .gitattributes: {e}\n")?;
     }
     Ok(())

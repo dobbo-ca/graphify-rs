@@ -15,7 +15,7 @@ use gostd::strings::trim_space;
 
 use crate::cache::hash_bytes;
 use crate::cli::save_result::MEMORY_DIR_PATH;
-use crate::fsutil::write_file_atomic;
+use crate::fsutil::rewrite_file;
 use crate::query;
 use crate::security::sanitize_label;
 
@@ -505,14 +505,14 @@ pub fn reflect(o: &Options) -> std::io::Result<(usize, [usize; 4])> {
         fs::create_dir_all(dir)?;
     }
     // Through a rename: a write that stops partway must not leave a file `fresh` takes as current.
-    write_file_atomic(&o.out, md.as_bytes(), 0o644)?;
+    rewrite_file(&o.out, md.as_bytes(), 0o666)?;
 
     if let Some(path) = &o.graph {
         // Best-effort: the overlay must never break LESSONS.md.
         let overlay = overlay(&all, o.min_corroboration, nodes, path);
         if let Ok(mut data) = marshal_indent(&overlay, "", "  ") {
             data.push(b'\n');
-            let _ = write_file_atomic(&path.with_file_name(SIDECAR), &data, 0o644);
+            let _ = rewrite_file(&path.with_file_name(SIDECAR), &data, 0o666);
         }
     }
     Ok((docs.len(), all.counts))

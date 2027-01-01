@@ -210,3 +210,20 @@ fn okf_refuses_a_source_file_too_deep_to_write() {
     let plan = fs::metadata(dir.join("okf/.graphify_okf_manifest.json")).map_or(0, |m| m.len());
     assert!(plan < 1 << 20, "a 6 KB path was planned as {plan} bytes");
 }
+
+/// Each path can be made, but the list of all their ancestors has no end: 1.2 MB of them took
+/// more than 3 GB.
+#[test]
+fn okf_refuses_more_directories_than_memory_holds() {
+    let dir = TempDir::new();
+    let deep = "/a".repeat(2040);
+    let nodes: Vec<String> = (10..80)
+        .map(|i| format!(r#"{{"id":"n{i}","source_file":"d{i}{deep}"}}"#))
+        .collect();
+    let json = format!(r#"{{"nodes":[{}],"links":[]}}"#, nodes.join(","));
+    let json = dir.write("graph.json", json.as_bytes());
+    // Ends an export that gets past the plan before it makes 140,000 directories.
+    fs::create_dir_all(dir.join("okf/.graphify_okf_manifest.json")).expect("mkdir");
+    let err = okf_from_json(&json, &dir.join("okf")).expect_err("too many directories");
+    assert!(err.to_string().contains("bytes of names"), "{err}");
+}

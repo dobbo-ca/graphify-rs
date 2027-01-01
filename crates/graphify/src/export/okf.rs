@@ -26,6 +26,10 @@ const MANIFEST: &str = ".graphify_okf_manifest.json";
 /// each of its ancestors, which takes the square of its length.
 const MAX_DIR: usize = 4096;
 
+/// The most bytes in the names of all directories of a bundle, each from the root. A million source
+/// files stay below it; some hundred nodes just under [`MAX_DIR`] would take all memory.
+const MAX_PLAN: usize = 256 << 20;
+
 // --- OKF (Open Knowledge Format) bundle ---
 //
 // `okf_from_json` serializes the graph at a graph.json as an Open Knowledge Format bundle under
@@ -106,12 +110,16 @@ pub fn okf_from_json(json_path: &Path, out_dir: &Path) -> Result<(), Error> {
     let rels = relations_by_node(&g, &by_id);
 
     let mut dirs = BTreeSet::from([String::new()]);
+    let mut plan = 0;
     for c in &concepts {
         let mut d = c.dir.as_str();
-        loop {
-            dirs.insert(d.to_string());
-            if d.is_empty() {
-                break;
+        // A directory that is listed has its ancestors listed.
+        while dirs.insert(d.to_string()) {
+            plan += d.len();
+            if plan > MAX_PLAN {
+                return Err(Error::Other(format!(
+                    "export okf: the directories of the bundle have more than {MAX_PLAN} bytes of names"
+                )));
             }
             d = parent_dir(d);
         }
