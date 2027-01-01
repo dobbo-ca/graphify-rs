@@ -8,10 +8,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gostd::json::Value;
 
+use super::Out;
 use super::main::read_file;
 use super::save_result::civil_from_days;
 use super::semantic::has_layer;
-use super::{Error, Out, msg};
 use crate::fsutil::{remove_stale_temps, write_file_atomic};
 
 /// Upstream `_BACKUP_ARTIFACTS`.
@@ -147,26 +147,19 @@ fn backup(out: &Path, reason: &str, stdout: Out<'_>, stderr: Out<'_>) {
     };
 }
 
-/// Writes graph.json of `out_dir` with `write`. For a [`protected`] one the new graph is made
-/// beside it first, and the artifacts are copied only if it differs.
-pub(super) fn replace_graph(
+/// Called with the new graph.json of `out_dir` in `next`, before it replaces the old one: a
+/// [`protected`] one is copied if they differ.
+pub(super) fn before_replace(
     out_dir: &str,
     reason: Option<&str>,
-    write: impl FnOnce(&Path) -> Result<(), Error>,
+    next: &Path,
     stdout: Out<'_>,
     stderr: Out<'_>,
-) -> Result<(), Error> {
+) {
     let out = Path::new(out_dir);
-    let graph = out.join("graph.json");
-    let Some(reason) = reason else {
-        return write(&graph);
-    };
-    let next = out.join(".graph.json.next");
-    // One that a killed run left is no graph to compare with.
-    let _ = fs::remove_file(&next);
-    write(&next)?;
-    if !same_content(&next, &graph) {
+    if let Some(reason) = reason
+        && !same_content(next, &out.join("graph.json"))
+    {
         backup(out, reason, stdout, stderr);
     }
-    fs::rename(&next, &graph).map_err(msg)
 }

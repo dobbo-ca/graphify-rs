@@ -200,3 +200,18 @@ fn a_refused_cluster_only_keeps_the_copy() {
     assert_eq!(r.code, Some(1), "{}", r.stderr);
     assert_eq!(read(to.join("graph.json")), old);
 }
+
+/// The new graph is staged under no fixed name, which a repository could hold.
+#[test]
+fn a_directory_at_a_staging_name_does_not_stop_the_write() {
+    let d = built();
+    d.write("graphify-out/.graphify_labels.json", LABELS);
+    d.write("graphify-out/.graph.json.next/keep", "x");
+    let old = rewrite(&d, &["build", "."], &[]);
+    assert_eq!(read(copies(&d).remove(0).join("graph.json")), old);
+    assert!(read(d.path().join("graphify-out/graph.json")).contains("b.py"));
+    for e in fs::read_dir(d.path().join("graphify-out")).unwrap() {
+        let name = e.unwrap().file_name();
+        assert!(!name.to_str().unwrap().starts_with(".gfy-"), "{name:?}");
+    }
+}

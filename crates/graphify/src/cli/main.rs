@@ -1157,13 +1157,16 @@ pub(crate) fn write_outputs(
                 )
             })
             .unwrap_or_else(|e| panic!("start the report thread: {e}"));
-        let res = super::backup::replace_graph(
-            &out_dir,
-            protected,
-            |path| export::to_json(&g, &communities, path, &commit, true, workers).map_err(msg),
-            stdout,
-            stderr,
-        );
+        let res = export::to_json(
+            &g,
+            &communities,
+            Path::new(&graph_path),
+            &commit,
+            true,
+            workers,
+            |next| super::backup::before_replace(&out_dir, protected, next, stdout, stderr),
+        )
+        .map_err(msg);
         (res, joined(md.join()))
     });
     let json_sig = sig_of(Path::new(&graph_path));
@@ -2183,13 +2186,11 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     // Upstream #479: a smaller `--graph` never replaces a larger graph.json. Before the copy:
     // a refused run must leave the last one.
     export::guard_no_shrink(Path::new(&graph_path), g.num_nodes()).map_err(msg)?;
-    super::backup::replace_graph(
-        &out_dir,
-        super::backup::protected(&out_dir),
-        |path| export::write_communities(doc, &g, &communities, path).map_err(msg),
-        stdout,
-        stderr,
-    )?;
+    let protected = super::backup::protected(&out_dir);
+    export::write_communities(doc, &g, &communities, Path::new(&graph_path), |next| {
+        super::backup::before_replace(&out_dir, protected, next, stdout, stderr);
+    })
+    .map_err(msg)?;
     let md = md + &crate::reflect::report_section(Path::new(&graph_path), Path::new(&root));
     let report_path = join(&[&out_dir, "GRAPH_REPORT.md"]);
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;

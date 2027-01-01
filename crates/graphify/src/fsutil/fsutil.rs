@@ -27,10 +27,24 @@ pub fn write_atomic(
     perm: u32,
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    write_atomic_then(path, perm, write, |_| {})
+}
+
+/// [`write_atomic`] that gives the complete temp file to `before` ahead of the rename, while
+/// `path` still holds the old content.
+pub fn write_atomic_then(
+    path: &Path,
+    perm: u32,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    before: impl FnOnce(&Path),
+) -> io::Result<()> {
     write_temp(path, perm, |f| {
-        let mut bw = BufWriter::with_capacity(1 << 20, f);
+        let mut bw = BufWriter::with_capacity(1 << 20, &mut *f);
         write(&mut bw)?;
-        bw.flush()
+        bw.flush()?;
+        drop(bw);
+        before(&f.name);
+        Ok(())
     })
 }
 
