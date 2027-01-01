@@ -389,3 +389,14 @@ fn test_null_label_fixture() {
         "fixture ComputedName = {got:?}, want eg-ue1-prod-app-public"
     );
 }
+
+/// `label_order` can repeat a name, so the id can be the square of the source.
+#[test]
+fn test_compose_id_of_endless_text() {
+    let order = |n| {
+        let (name, order) = ("x".repeat(1000), "\"name\", ".repeat(n));
+        compose_from_hcl(&format!("name = \"{name}\"\nlabel_order = [{order}]"))
+    };
+    assert_eq!(order(2).len(), 2001);
+    assert_eq!(order(1000), "");
+}

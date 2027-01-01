@@ -79,6 +79,10 @@ const NOT_PARAGRAPHS: &[&str] = &[
     "END-EXEC",
 ];
 const PERFORM_MODIFIERS: &[&str] = &["UNTIL", "VARYING", "TIMES", "WITH", "TEST", "FOREVER"];
+/// The paragraphs that the `PERFORM A THRU Z` ranges of a file reach, per line of it. Every
+/// paragraph can perform all the others, which is a product of the two; past this a range reaches
+/// only its last one.
+const RANGE_PER_LINE: usize = 16;
 /// The verbs a statement begins with (`_STATEMENT`; `NEXT SENTENCE` is [`NEXT_SENTENCE`]).
 const STATEMENTS: &[&str] = &[
     "ACCEPT",
@@ -202,16 +206,11 @@ fn code_lines(source: &str) -> Vec<(usize, String)> {
         }
         match logical.last_mut() {
             Some((_, prior)) if indicator == '-' => {
-                let joiner = if rstrip(prior).ends_with('-') {
-                    ""
-                } else {
-                    " "
-                };
-                let head = rstrip(prior).to_string();
-                *prior = format!(
-                    "{head}{joiner}{}",
-                    code.trim_start_matches(gostd::unicode::is_space)
-                );
+                prior.truncate(rstrip(prior).len());
+                if !prior.ends_with('-') {
+                    prior.push(' ');
+                }
+                prior.push_str(code.trim_start_matches(gostd::unicode::is_space));
             }
             _ => logical.push((number, code)),
         }
@@ -269,14 +268,6 @@ fn procedure_copybook_start(lines: &[(usize, String)]) -> Option<usize> {
         }
     }
     if has_statement { start } else { None }
-}
-
-/// Whether `offset` lies inside a COBOL quoted literal.
-fn starts_inside_string(code: &str, offset: usize) -> bool {
-    LITERALS
-        .find_all_string_index(code, -1)
-        .iter()
-        .any(|&(s, e)| s <= offset && offset < e)
 }
 
 /// Upstream `_go_to_targets`: the procedure names a GO TO jumps to, from the words after it.
@@ -536,8 +527,16 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
                 ));
             }
         }
-        for m in CALL.find_all_submatch_index(upper.as_bytes(), -1) {
-            if starts_inside_string(&upper, m[0].map_or(0, |g| g.0)) {
+        let calls = CALL.find_all_submatch_index(upper.as_bytes(), -1);
+        let literals = match calls[..] {
+            [] => Vec::new(),
+            _ => LITERALS.find_all_string_index(&upper, -1),
+        };
+        for m in calls {
+            // Not one written inside a quoted literal.
+            let at = m[0].map_or(0, |g| g.0);
+            let literal = literals.get(literals.partition_point(|l| l.1 <= at));
+            if literal.is_some_and(|l| l.0 <= at) {
                 continue;
             }
             let g = m[1].or(m[2]).map_or("", |(a, z)| &upper[a..z]);
@@ -557,6 +556,18 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
             c.jump(&caller, &t, ln, "go_to");
         }
     }
+    // Of each paragraph, its place in its program and the last place of its section.
+    let mut places: HashMap<(&str, &str), (usize, usize)> = HashMap::default();
+    for (program, ord) in &order {
+        let mut end = ord.len().saturating_sub(1);
+        for (i, (p, section)) in ord.iter().enumerate().rev() {
+            places.insert((program, p), (i, if *section { end } else { i }));
+            if *section {
+                end = i.saturating_sub(1);
+            }
+        }
+    }
+    let mut left = RANGE_PER_LINE * lines.len();
     for (caller, program, first, last, ln) in ranges {
         let (Some(s), Some(e)) = (
             paragraphs.get(&(program.clone(), to_lower(&first))),
@@ -564,23 +575,20 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
         ) else {
             continue;
         };
-        let ord = order.get(&program).cloned().unwrap_or_default();
-        let ids: Vec<&str> = ord.iter().map(|(p, _)| p.as_str()).collect();
-        let (Some(start), Some(mut end)) = (
-            ids.iter().position(|p| p == s),
-            ids.iter().position(|p| p == e),
-        ) else {
-            continue;
-        };
-        if end <= start {
+        let place = |p: &str| places[&(program.as_str(), p)];
+        let ((start, _), (at, end)) = (place(s), place(e));
+        if at <= start {
             continue;
         }
-        if ord[end].1 {
-            while end + 1 < ord.len() && !ord[end + 1].1 {
-                end += 1;
+        let reached = &order[&program][start + 1..=end];
+        let reached = match left.checked_sub(reached.len()) {
+            Some(n) => {
+                left = n;
+                reached
             }
-        }
-        for p in &ids[start + 1..=end] {
+            None => &reached[reached.len() - 1..],
+        };
+        for (p, _) in reached {
             c.jump(&caller, p, ln, "perform_range");
         }
     }

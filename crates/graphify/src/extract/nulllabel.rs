@@ -30,6 +30,9 @@ pub(crate) enum SegState {
 
 /// Go `labelScalars`.
 pub(super) const LABEL_SCALARS: [&str; 5] = ["namespace", "tenant", "environment", "stage", "name"];
+/// The most text a label is composed of: no cloud takes a name that long. `label_order` can repeat
+/// a name, and every label of a context takes its values, so the ids grow with their product.
+const MAX_ID_TEXT: usize = 4096;
 /// Go `defaultLabelOrder`.
 const DEFAULT_LABEL_ORDER: [&str; 5] = ["namespace", "environment", "stage", "name", "attributes"];
 
@@ -142,9 +145,9 @@ pub(super) fn null_label_inputs(body: Option<Node<'_>>, src: &[u8]) -> LabelInpu
     inp
 }
 
-/// Go `composeID`: the cloudposse id from captured inputs. "" when the shape is unresolved or
-/// nothing is known; a partial id (with "{seg}" sentinels and a " (partial)" suffix) when some
-/// segments are unknown; or the exact id.
+/// Go `composeID`: the cloudposse id from captured inputs. "" when the shape is unresolved,
+/// nothing is known or the text is over [`MAX_ID_TEXT`]; a partial id (with "{seg}" sentinels and
+/// a " (partial)" suffix) when some segments are unknown; or the exact id.
 pub(super) fn compose_id(inp: &LabelInputs) -> String {
     if inp.unresolved {
         return String::new();
@@ -152,7 +155,19 @@ pub(super) fn compose_id(inp: &LabelInputs) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut known = 0;
     let mut partial = inp.has_context; // context may add inherited segments not visible here
+    let mut text = 0;
     for key in &inp.label_order {
+        text += 1 + inp.delimiter.len();
+        text += match inp.scalars.get(key) {
+            Some(sv) => sv.val.len(),
+            None if key == "attributes" => (inp.attrs.iter())
+                .map(|a| a.len() + 1 + inp.delimiter.len())
+                .sum(),
+            None => 0,
+        };
+        if text > MAX_ID_TEXT {
+            return String::new();
+        }
         if key == "attributes" {
             match inp.attr_state {
                 SegState::Unknown => {

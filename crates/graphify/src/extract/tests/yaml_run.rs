@@ -132,3 +132,25 @@ jobs:
         ext.edges
     );
 }
+
+/// A step behind an alias was read as bash for each alias.
+#[test]
+fn run_steps_of_one_alias_are_read_once() {
+    kinds::register_kinds();
+    let ci = format!(
+        "on: push\nx:\n{}jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - &s\n        \
+         run: |\n{}{}  c:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        \
+         working-directory: d\n    steps:\n      - *s\n",
+        "  - a\n".repeat(4000), // so that the aliases are no expansion bomb
+        "          ./a.sh\n".repeat(4000),
+        "      - *s\n".repeat(4000)
+    );
+    let start = std::time::Instant::now();
+    let res = file_from_bytes(".github/workflows/a.yml", ci.as_bytes());
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    // In another directory it runs another script.
+    let paths: Vec<_> = (res.path_refs.iter())
+        .filter_map(|p| p.split_once('\t').map(|p| p.1))
+        .collect();
+    assert_eq!(paths, ["a.sh", "d/a.sh"]);
+}
