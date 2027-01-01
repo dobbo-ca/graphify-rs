@@ -1035,3 +1035,15 @@ fn credential_refresh_always_failing_reports_go_text() {
     assert_eq!(lines_in(&count), 4, "new + 3 attempts (2 retries)");
     assert!(server.requests().is_empty(), "no request is sent");
 }
+
+/// The API stops an answer at `max_tokens`: the caller must not get it as a complete one.
+#[test]
+fn complete_does_not_pass_off_a_truncated_answer() {
+    let text = "#1 \u{2014} merge it\n#2 \u{2014} ask for";
+    let body = format!(
+        r#"{{"id":"m","type":"message","role":"assistant","content":[{{"type":"text","text":{text:?}}}],"stop_reason":"max_tokens"}}"#
+    );
+    let (_server, client) = setup(vec![MockReply::json(200, &body)], KEY);
+    let answer = client.complete("rank these");
+    assert_ne!(answer.ok().as_deref(), Some(text));
+}

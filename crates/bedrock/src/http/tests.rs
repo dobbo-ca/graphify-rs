@@ -277,3 +277,13 @@ fn http_through_proxy_absolute_form() {
     );
     assert_eq!(srv.requests()[0].path, "/v1/messages");
 }
+
+/// The kernel gives up on a connection (ETIMEDOUT) long before the attempt's deadline: a
+/// connection error, which is retried, not the deadline, which is not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn kernel_connect_timeout_is_io() {
+    let etimedout = if cfg!(target_os = "linux") { 110 } else { 60 };
+    let e = SendError::from(std::io::Error::from_raw_os_error(etimedout));
+    assert!(matches!(e, SendError::Io(_)), "got {e:?}");
+}
