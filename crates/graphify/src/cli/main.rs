@@ -937,6 +937,7 @@ pub(crate) fn write_outputs(
     let skipped = skipped_files(files, &new_cache);
     let mut over_budget = 0;
     let mut over_budget_dart = 0;
+    let mut too_deep = 0;
     for r in &results {
         if r.over_budget {
             over_budget += 1;
@@ -950,6 +951,17 @@ pub(crate) fn write_outputs(
                 )?;
                 continue;
             }
+            if r.error_line > 0 {
+                too_deep += 1;
+                w!(
+                    stderr,
+                    "  warning: skipped {} (the code at line {} is more than {} levels deep)\n",
+                    r.file,
+                    r.error_line,
+                    ts::MAX_DEPTH
+                )?;
+                continue;
+            }
             w!(
                 stderr,
                 "  warning: skipped {} (parser made no progress, GRAPHIFY_PARSE_BUDGET={}; 0 turns the limit off)\n",
@@ -960,7 +972,7 @@ pub(crate) fn write_outputs(
     }
     let partial: BTreeMap<String, (u32, usize)> = results
         .iter()
-        .filter(|r| r.error_line > 0)
+        .filter(|r| r.error_line > 0 && !r.over_budget)
         .map(|r| {
             let kept = r.nodes.len().saturating_sub(1);
             (r.file.clone(), (r.error_line, kept))
@@ -1081,6 +1093,7 @@ pub(crate) fn write_outputs(
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
     g.over_budget_dart = over_budget_dart;
+    g.too_deep = too_deep;
     g.partial = partial;
     carried.retain(|h| {
         let source = export::hyperedge_source(h);

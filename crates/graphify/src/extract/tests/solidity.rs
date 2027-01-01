@@ -337,7 +337,7 @@ fn solidity_generated_code_takes_linear_time() {
     let chain = format!(
         "contract C {{ function f(I x) public {{ g(); x{}; }} function g() public {{}} }}
 interface I {{ function f() external; }}\n",
-        ".f()".repeat(100_000)
+        ".f()".repeat(50_000)
     );
     let mut deep = String::from("contract D0 { function f() public {} }\n");
     for i in 1..3000 {

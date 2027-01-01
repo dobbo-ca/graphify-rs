@@ -169,6 +169,14 @@ fn test_generate_over_budget_line() {
     assert!(out.contains(
         "- 2 Dart file(s) skipped: unclosed brackets past the Dart extractor's fixed limit\n"
     ));
+    // D-1362: nor does a file that is nested too deep.
+    (g.over_budget_dart, g.too_deep) = (0, 2);
+    let out = generate(&g, &communities, "testroot", "", &Corpus::default());
+    assert!(!out.contains("GRAPHIFY_PARSE_BUDGET"), "{out}");
+    assert!(
+        out.contains("- 2 file(s) skipped: nested too deep\n"),
+        "{out}"
+    );
 }
 
 // Upstream `test_report.py`. Python builds its graph from `fixtures/extraction.json` and passes

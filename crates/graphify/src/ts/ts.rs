@@ -72,12 +72,51 @@ pub fn parse<R>(src: &[u8], lang: &'static Language, f: impl FnOnce(Node<'_>) ->
         // Go ignores the error too: every grammar here has a supported ABI version.
         let _ = p.set_language(lang);
     }
-    let out = p
-        .parse_budget(src, limit(src.len()))
-        .map(|tree| f(tree.root_node()));
+    TOO_DEEP.set(None);
+    let out = p.parse_budget(src, limit(src.len())).and_then(|tree| {
+        let root = tree.root_node();
+        let deep = find_too_deep(root);
+        TOO_DEEP.set(deep);
+        deep.is_none().then(|| f(root))
+    });
     p.reset();
     PARSERS.with(|ps| ps.borrow_mut().push((Some(lang), p)));
     out
+}
+
+/// The most levels of a syntax tree (D-1362). The extractors walk a tree with recursion: in a release
+/// build the largest frame, of a Rust `mod` in a `mod`, fills [`crate::STACK_BYTES`] at about
+/// 360,000 levels, and that of most languages at more than 400,000.
+pub(crate) const MAX_DEPTH: u32 = 1 << 18;
+
+thread_local! {
+    static TOO_DEEP: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+/// The line at which the tree of this thread's last [`parse`] passes [`MAX_DEPTH`], the reason
+/// for its `None`; `None` when the budget is.
+pub(crate) fn too_deep_line() -> Option<u32> {
+    TOO_DEEP.get()
+}
+
+/// The line of a node below [`MAX_DEPTH`] levels. A node of `n` bytes has less than `32 * (n + 1)`
+/// levels (the most of any grammar here is 15 for each byte, in PowerShell), so only the large
+/// nodes are opened, and none of a file of less than 9 KB.
+fn find_too_deep(root: Node<'_>) -> Option<u32> {
+    let mut stack = vec![(root, 1)];
+    let mut kids = Vec::new();
+    while let Some((n, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Some(n.start_position().row + 1);
+        }
+        let levels = 32 * (n.end_byte() as u64 - n.start_byte() as u64 + 1);
+        if u64::from(depth) + levels > u64::from(MAX_DEPTH) {
+            kids.clear();
+            n.children(&mut kids);
+            stack.extend(kids.iter().map(|&c| (c, depth + 1)));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
