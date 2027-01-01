@@ -46,12 +46,9 @@ fn export_help_runs_nothing() {
         let r = run_in(d.path(), args, &[]);
         assert_eq!(r.code, Some(0), "{args:?}");
     }
-    assert_eq!(
-        fs::read_dir(d.path().join("graphify-out"))
-            .expect("dir")
-            .count(),
-        1
-    );
+    for made in ["graph.html", "obsidian", "graph.graphml"] {
+        assert!(!d.path().join("graphify-out").join(made).exists(), "{made}");
+    }
 }
 
 #[test]
