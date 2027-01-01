@@ -1524,3 +1524,17 @@ fn test_a_type_header_ends_before_the_implementation() {
         assert_eq!(found("F()"), src.contains("F("), "{src}");
     }
 }
+
+/// A call or a typecast in a default value does not end the header: `Low(Integer); Count: ..`.
+#[test]
+fn test_a_default_value_with_parentheses() {
+    let r = pas("unit U;\ninterface\ntype\n  TFoo = class\n    \
+         procedure Delete(Index: Integer = Low(Integer); Count: Integer = High(Integer));\n    \
+         function Find(const S: string; Opt: TOpts = TOpts(0); N: Integer = 1): Boolean;\n  \
+         end;\nimplementation\n\
+         procedure Log(Level: Integer = Ord(llInfo); const Msg: string = '');\nbegin\nend;\n\
+         procedure Each(procedure P(A: Integer); N: Integer);\nbegin\n  Log(1);\nend;\nend.\n");
+    let methods = pairs(&r, "method");
+    assert!(methods.contains("TFoo->Delete()") && methods.contains("TFoo->Find()"));
+    assert!(pairs(&r, "calls").contains("Each()->Log()"));
+}

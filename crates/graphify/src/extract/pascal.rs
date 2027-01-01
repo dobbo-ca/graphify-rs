@@ -25,11 +25,15 @@ static MODULE: LazyLock<PyRe> =
     LazyLock::new(|| py_regex(r"(?i)\b(unit|program|library)\s+([A-Za-z_][\w.]*)\s*;"));
 static USES: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"(?is)\buses\b\s*([^;]+);"));
 /// `_PAS_TYPE_HEADER_RE`: the name (1), the kind (2) and the bases (3).
-const TYPE_HEADER_PAT: &str = r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^<>]+>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*([^()]*)\s*\))?";
+/// Here and below a `(` or `<` ends at the first `)` or `>`, as upstream, also after a nested opener:
+/// `Index: Integer = Low(Integer); ..`. Past eight of these it has no end, so that each of many
+/// unclosed ones does not read the rest of the file.
+const TYPE_HEADER_PAT: &str = r"(?i)\b([A-Za-z_]\w*)(?:\s*<[^>][^<>]*(?:<[^<>]*){0,8}>)?\s*=\s*(?:packed\s+)?(class|interface|record)\b(?:\s+(?:abstract|sealed)\b)?(?:\s*\(\s*([^()]*(?:\([^()]*){0,8})\s*\))?";
 static TYPE_HEADER: LazyLock<PyRe> = LazyLock::new(|| py_regex(TYPE_HEADER_PAT));
 /// `_PAS_NO_TYPE_BODY_RE`: a forward or one-line declaration, or `class of T` (1).
-static NO_TYPE_BODY: LazyLock<PyRe> =
-    LazyLock::new(|| py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^<>]+>)?\s*)?;"));
+static NO_TYPE_BODY: LazyLock<PyRe> = LazyLock::new(|| {
+    py_regex(r"(?i)^\s*(of\s+[A-Za-z_][\w.]*(?:\s*<[^>][^<>]*(?:<[^<>]*){0,8}>)?\s*)?;")
+});
 /// `_PAS_END_SEMI_RE`, and the hint directives and the `align` of a record, which upstream misses.
 static END_SEMI: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
@@ -43,12 +47,12 @@ static CONSTRAINT: LazyLock<PyRe> = LazyLock::new(|| py_regex(r"^\s*[>,]"));
 static TYPE_BODY: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(&format!(
         "{TYPE_HEADER_PAT}{}",
-        r"|\brecord\b|[:=]\s*(?:packed\s+)?object\b|\b(end)\b|\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^()]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
+        r"|\brecord\b|[:=]\s*(?:packed\s+)?object\b|\b(end)\b|\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*)(?:\s*\([^()]*(?:\([^()]*){0,8}\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;"
     ))
 });
 static IMPL_HEADER: LazyLock<PyRe> = LazyLock::new(|| {
     py_regex(
-        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^<>]+>)?(?:\s*\([^()]*\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
+        r"(?i)\b(?:procedure|function|constructor|destructor|operator)\s+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?)(?:\s*<[^>][^<>]*(?:<[^<>]*){0,8}>)?(?:\s*\([^()]*(?:\([^()]*){0,8}\))?(?:\s*:\s*[\w<>,\s.]+)?\s*;",
     )
 });
 static BEGIN_END: LazyLock<PyRe> =
