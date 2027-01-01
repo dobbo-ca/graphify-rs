@@ -25,7 +25,7 @@ use crate::query;
 const HELP: &str = "graphify prs — graph-aware PR dashboard.
 
 Usage:
-  graphify prs                   # dashboard of all open PRs
+  graphify prs                   # dashboard of the open PRs (the newest 50)
   graphify prs <number>          # deep dive on one PR
   graphify prs --triage          # Claude on Bedrock ranks your review queue
   graphify prs --worktrees       # show worktree → branch → PR mapping
@@ -46,6 +46,8 @@ const STATUS_ORDER: [&str; 8] = [
     "APPROVED",
     "READY",
 ];
+/// The open PRs that are read, the newest first.
+const MAX_PRS: usize = 50;
 const PR_JSON_FIELDS: &str = "number,title,state,headRefName,baseRefName,author,isDraft,reviewDecision,statusCheckRollup,updatedAt";
 const NO_GH: &str = "gh CLI not found or not authenticated. Run: gh auth login";
 
@@ -132,7 +134,7 @@ impl Pr {
 }
 
 /// An untrusted string without its control characters (terminal escapes, newlines).
-fn clean(s: &str) -> String {
+pub(super) fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
@@ -293,15 +295,22 @@ fn parse_pr(item: &Value, expected_base: &str) -> Option<Pr> {
     })
 }
 
-/// The open PRs, each with the worktree that has its branch.
-fn fetch_prs(repo: Option<&str>, base: &str, cwd: Option<&Path>) -> Option<Vec<Pr>> {
+/// Said where a list of PRs is not all of them.
+fn cut_note() -> String {
+    format!("More than {MAX_PRS} open PRs: only the newest {MAX_PRS} are read.")
+}
+
+/// The newest open PRs, each with the worktree that has its branch, and whether there are more.
+fn fetch_prs(repo: Option<&str>, base: &str, cwd: Option<&Path>) -> Option<(Vec<Pr>, bool)> {
+    // One more than is read tells whether that is all.
+    let limit = (MAX_PRS + 1).to_string();
     let args = [
         "pr",
         "list",
         "--state",
         "open",
         "--limit",
-        "50",
+        &limit,
         "--json",
         PR_JSON_FIELDS,
     ];
@@ -310,15 +319,19 @@ fn fetch_prs(repo: Option<&str>, base: &str, cwd: Option<&Path>) -> Option<Vec<P
         return None;
     };
     let worktrees = fetch_worktrees(cwd);
-    let mut prs: Vec<Pr> = raw.iter().filter_map(|i| parse_pr(i, base)).collect();
+    let mut prs: Vec<Pr> = raw
+        .iter()
+        .take(MAX_PRS)
+        .filter_map(|i| parse_pr(i, base))
+        .collect();
     for p in &mut prs {
         p.worktree = worktrees.get(&p.branch).cloned();
     }
-    Some(prs)
+    Some((prs, raw.len() > MAX_PRS))
 }
 
 /// A path as a git diff header writes it: C-quoted when it has unusual bytes.
-fn unquote(s: &str) -> String {
+pub(super) fn unquote(s: &str) -> String {
     let Some(q) = s.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return s.to_string();
     };
@@ -683,6 +696,7 @@ fn render_conflicts(
     prs: &[Pr],
     base: &str,
     labels: &BTreeMap<i64, Vec<String>>,
+    cut: bool,
 ) -> Result<(), Error> {
     // In order of first appearance, as a Python dict.
     let mut by_community: Vec<(i64, Vec<&Pr>)> = Vec::new();
@@ -723,6 +737,10 @@ fn render_conflicts(
     if by_community.is_empty() {
         if !unread.is_empty() {
             let t = "\n  No community overlap between the other open PRs.\n";
+            return w!(out, "{}\n", p.dim(t));
+        }
+        if cut {
+            let t = "\n  No community overlap between the PRs that were read.\n";
             return w!(out, "{}\n", p.dim(t));
         }
         let t = "\n  No community overlap between open PRs - safe to merge in any order.\n";
@@ -845,26 +863,26 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
         (false, false, false, false);
     let mut args = super::main::strs(args).into_iter();
     while let Some(a) = args.next() {
+        let value = |v: Option<String>| v.ok_or_else(|| super::msg(format!("{a} needs a value")));
         match a.as_str() {
             "--triage" => do_triage = true,
             "--worktrees" => do_worktrees = true,
             "--conflicts" => do_conflicts = true,
             "--wrong-base" => wrong = true,
-            "--base" | "-b" => base = args.next().or(base),
-            "--repo" | "-R" => repo = args.next().or(repo),
-            "--graph" => graph = args.next().or(graph),
+            "--base" | "-b" => base = Some(value(args.next())?),
+            "--repo" | "-R" => repo = Some(value(args.next())?),
+            "--graph" => graph = Some(value(args.next())?),
             "-h" | "--help" => return w!(out, "{HELP}\n"),
-            _ => {
-                if let Some(v) = a.strip_prefix("--base=") {
-                    base = Some(v.to_string());
-                } else if let Some(v) = a.strip_prefix("--graph=") {
-                    graph = Some(v.to_string());
-                } else if let Ok(n) = a.trim_start_matches('#').parse::<i64>()
-                    && n >= 0
-                {
-                    number = Some(n);
-                }
-            }
+            _ => match a.split_once('=') {
+                Some(("--base", v)) => base = Some(v.to_string()),
+                Some(("--repo", v)) => repo = Some(v.to_string()),
+                Some(("--graph", v)) => graph = Some(v.to_string()),
+                // Upstream ignores any other argument: the report is then not the one asked for.
+                _ => match a.trim_start_matches('#').parse::<i64>() {
+                    Ok(n) if n >= 0 => number = Some(n),
+                    _ => return Err(super::msg(format!("unknown argument {a}"))),
+                },
+            },
         }
     }
     let p = Paint(
@@ -874,7 +892,7 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
     let repo = repo.as_deref();
     let graph = PathBuf::from(graph.unwrap_or_else(super::main::default_graph_path));
     let base = base.unwrap_or_else(|| default_branch(repo, None));
-    let Some(mut prs) = fetch_prs(repo, &base, None) else {
+    let Some((mut prs, cut)) = fetch_prs(repo, &base, None) else {
         w!(stderr, "{}\n", p.red(&format!("  Error: {NO_GH}")))?;
         return Err(Error::Exit(1));
     };
@@ -915,6 +933,9 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
         return render_detail(out, p, &pr);
     }
 
+    if cut {
+        w!(out, "\n{}\n", p.yellow(&format!("  {}", cut_note())))?;
+    }
     // One `gh pr diff` per PR: only for the views that show impact.
     let mut labels = BTreeMap::new();
     if (do_triage || do_conflicts)
@@ -935,7 +956,7 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
         render_worktrees(out, p, &prs, &fetch_worktrees(None))
     } else if do_conflicts {
         render_dashboard(out, p, &prs, &base, wrong)?;
-        render_conflicts(out, p, &prs, &base, &labels)
+        render_conflicts(out, p, &prs, &base, &labels, cut)
     } else {
         render_dashboard(out, p, &prs, &base, wrong)
     }
@@ -944,7 +965,7 @@ pub fn cmd_prs(args: &[OsString], out: Out<'_>, stderr: Out<'_>) -> Result<(), E
 /// MCP `list_prs`.
 pub(super) fn list_text(repo: Option<&str>, base: Option<&str>, cwd: Option<&Path>) -> String {
     let base = base.map_or_else(|| default_branch(repo, cwd), str::to_string);
-    let Some(prs) = fetch_prs(repo, &base, cwd) else {
+    let Some((prs, cut)) = fetch_prs(repo, &base, cwd) else {
         return format!("Error: {NO_GH}");
     };
     let mut actionable: Vec<&Pr> = prs.iter().filter(|p| p.base == base).collect();
@@ -954,6 +975,9 @@ pub(super) fn list_text(repo: Option<&str>, base: Option<&str>, cwd: Option<&Pat
         actionable.len(),
         prs.len() - actionable.len()
     )];
+    if cut {
+        lines.push(cut_note());
+    }
     lines.extend(
         actionable
             .iter()
@@ -1019,7 +1043,7 @@ pub(super) fn triage_text(
     host_paths: bool,
 ) -> String {
     let base = base.map_or_else(|| default_branch(repo, cwd), str::to_string);
-    let Some(mut prs) = fetch_prs(repo, &base, cwd) else {
+    let Some((mut prs, cut)) = fetch_prs(repo, &base, cwd) else {
         return format!("Error: {NO_GH}");
     };
     let mut actionable: Vec<&mut Pr> = prs
@@ -1027,7 +1051,9 @@ pub(super) fn triage_text(
         .filter(|p| p.base == base && !["WRONG-BASE", "STALE"].contains(&p.status()))
         .collect();
     if actionable.is_empty() {
-        return format!("No actionable PRs targeting {base}.");
+        let note = if cut { cut_note() } else { String::new() };
+        let t = format!("No actionable PRs targeting {base}. {note}");
+        return t.trim_end().to_string();
     }
     attach_impact(&mut actionable, &g.nodes, repo, cwd);
     actionable.sort_by_key(|p| p.rank());
@@ -1035,6 +1061,9 @@ pub(super) fn triage_text(
         "Actionable PRs targeting {base}: {}\nRank these by review priority. Higher blast_radius = more graph communities affected = higher merge risk.\n",
         actionable.len()
     )];
+    if cut {
+        lines.push(cut_note());
+    }
     lines.extend(actionable.iter().map(|p| {
         let wt = p
             .worktree

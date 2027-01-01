@@ -200,3 +200,36 @@ fn pulls_a_clone_with_the_keys_a_users_git_config_adds() {
     assert_eq!((r.code, r.stderr.as_str()), (Some(0), ""));
     assert!(dest.join("b").exists());
 }
+
+#[test]
+fn takes_the_equals_form_of_its_options() {
+    let t = TempDir::new();
+    let src = t.join("src/o/r.git");
+    std::fs::create_dir_all(&src).expect("src");
+    git(&src, &["init", "-q", "-b", "main"]);
+    commit(&src, "a");
+    git(&src, &["checkout", "-q", "-b", "dev"]);
+    commit(&src, "b");
+    git(&src, &["checkout", "-q", "main"]);
+    std::fs::create_dir_all(t.join("home")).expect("home");
+    write(
+        &t.join("home/.gitconfig"),
+        &format!(
+            "[url \"file://{}/\"]\n\tinsteadOf = https://github.com/\n",
+            t.join("src").display()
+        ),
+    );
+    let r = run(&t, &["clone", URL, "--branch=dev", "--out=here"]);
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(t.join("here/b").exists(), "{}", r.stdout);
+}
+
+/// An option that is not read must not leave the clone of another branch or directory.
+#[test]
+fn an_unknown_argument_is_an_error() {
+    let t = TempDir::new();
+    for args in [&["--brnch=dev"][..], &["here"], &["--out"]] {
+        let r = run(&t, &[&["clone", URL], args].concat());
+        assert_eq!((r.code, r.stdout.as_str()), (Some(1), ""), "{args:?}");
+    }
+}

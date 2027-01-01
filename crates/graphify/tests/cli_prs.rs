@@ -264,3 +264,60 @@ fn prs_dashboard_conflicts_triage_and_mcp() {
     );
     assert!(out.contains("Actionable PRs targeting main: 4"), "{out}");
 }
+
+/// `graphify args` with the fake `gh` script, a `git` that fails and the graph `SERVED`:
+/// its stdout, and the calls of `gh`.
+fn with_gh(gh: &str, args: &[&str]) -> (String, String) {
+    let dir = TempDir::new();
+    let root = dir.path();
+    for (name, script) in [("gh", gh), ("git", GIT)] {
+        let p = root.join("bin").join(name);
+        write(&p, script);
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    write(&root.join("graphify-out/graph.json"), SERVED);
+    let path = std::env::var("PATH").unwrap_or_default();
+    let out = graphify(args)
+        .current_dir(root)
+        .env("HOME", root)
+        .env("PATH", format!("{}:{path}", s(&root.join("bin"))))
+        .env_remove("GRAPHIFY_OUT")
+        .output()
+        .expect("run graphify");
+    assert!(out.status.success(), "{args:?}: {out:?}");
+    let log = std::fs::read_to_string(root.join("calls.log")).expect("log");
+    let calls: Vec<&str> = log.lines().filter(|l| l.starts_with("gh ")).collect();
+    (
+        String::from_utf8(out.stdout).expect("UTF-8"),
+        calls.join("\n"),
+    )
+}
+
+#[test]
+fn prs_takes_the_equals_form_of_repo() {
+    let (_, calls) = with_gh(GH, &["prs", "--base=main", "--repo=o/r"]);
+    assert!(calls.contains("--repo o/r"), "{calls}");
+}
+
+/// PR 51 touches the file of PR 1: a list that `--limit` cut must not be called safe.
+#[test]
+fn conflicts_do_not_call_a_cut_list_safe() {
+    let gh = r#"#!/bin/sh
+echo "gh $*" >> "$HOME/calls.log"
+case "$1 $2" in
+"pr list")
+  while [ "$1" != --limit ]; do shift; done
+  n=1; sep='['
+  while [ $n -le 51 ] && [ $n -le "$2" ]; do
+    printf '%s{"number":%d,"title":"t","headRefName":"b%d","baseRefName":"main"}' "$sep" $n $n
+    n=$((n+1)); sep=,
+  done
+  echo ']' ;;
+"pr diff") f=other; case $3 in 1|51) f=a ;; esac
+  echo "diff --git a/src/$f.py b/src/$f.py" ;;
+*) exit 1 ;;
+esac
+"#;
+    let (out, _) = with_gh(gh, &["prs", "--conflicts", "--base", "main"]);
+    assert!(!out.contains("safe to merge"), "{out}");
+}
