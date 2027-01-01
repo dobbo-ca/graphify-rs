@@ -17,7 +17,10 @@ use crate::model::{Attributes, Confidence, Edge, Loc, NODE_KIND, Node, Relation,
 /// Go `mdLink`: an inline link `[text](target)`; the target is `<...>` or runs to the first
 /// space or `)`. With the first group it is an image embed, no link (#872).
 static MD_LINK: LazyLock<Regexp> =
-    LazyLock::new(|| Regexp::must_compile(r"(!)?\[[^\]]*\]\((?:<([^>]+)>|([^)\s]+))"));
+    LazyLock::new(|| Regexp::must_compile(r"(!)?\[[^\]]*\]\((?:<([^<>]+)>|([^)\s]+))"));
+
+/// The longest path of a file, in bytes: a longer text names none, and is not copied for each use.
+pub(super) const MAX_PATH: usize = 1024;
 
 /// Upstream `IMAGE_EXTENSIONS`.
 const IMAGE_EXTS: [&str; 6] = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"];
@@ -142,12 +145,14 @@ pub(crate) fn extract_markdown(rel: &str, src: &[u8]) -> Result {
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut block = Block::default();
     let mut defs_block = Block::default();
-    let ref_defs: BTreeMap<String, String> = body
+    let mut ref_defs: BTreeMap<String, String> = body
         .split('\n')
         .filter(|l| defs_block.read(l).is_some())
         .filter_map(|l| MD_REF_DEF.find_string_submatch(l))
         .map(|m| (to_lower(m[1].unwrap_or("")), m[2].unwrap_or("").to_string()))
         .collect();
+    // The last definition of a label counts, also where its target is too long.
+    ref_defs.retain(|_, target| target.len() <= MAX_PATH);
 
     // #934: the links in the frontmatter (`related: "[[plan]]"`) are the page's.
     for (i, line_text) in s.split('\n').take(offset).enumerate() {

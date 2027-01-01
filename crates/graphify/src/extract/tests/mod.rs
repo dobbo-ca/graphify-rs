@@ -42,6 +42,7 @@ mod go_var_recv;
 mod gotargets;
 mod gpu_dialects;
 mod groovy;
+mod hostile_scripts;
 mod idsalt;
 mod indirect_call;
 mod inherits;

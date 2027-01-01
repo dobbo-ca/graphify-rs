@@ -1,0 +1,45 @@
+//! A source file of any content costs its extractor time and memory in proportion to its size.
+//! Each file here took quadratic time or memory, or ended the process.
+
+use std::time::Instant;
+
+use crate::extract::{Result, file_from_bytes, kinds};
+
+/// The facts of `src`, which took minutes where the time is far over linear.
+fn read(rel: &str, src: &str) -> Result {
+    kinds::register_kinds();
+    let start = Instant::now();
+    let r = file_from_bytes(rel, src.as_bytes());
+    let took = start.elapsed();
+    assert!(
+        took.as_secs() < 10,
+        "{} bytes of {rel}: {took:?}",
+        src.len()
+    );
+    r
+}
+
+#[test]
+fn markdown_a_long_target_is_not_copied_for_each_use() {
+    for link in ["[a][] ", "[a] "] {
+        let src = format!("[a]: {}\n\n{}\n", "x".repeat(50_000), link.repeat(500));
+        let r = read("a.md", &src);
+        let size: usize = r.md_refs.iter().map(|m| m.target.len()).sum();
+        assert!(size < 2 * src.len(), "{size} of {}", src.len());
+    }
+}
+
+#[test]
+fn markdown_unclosed_link_targets_on_one_line() {
+    read("a.md", &format!("{}\n", "[](<a ".repeat(15_000)));
+}
+
+#[test]
+fn lua_a_long_module_is_not_copied_for_each_require() {
+    let name = "x".repeat(50_000);
+    let more = ",require\"b\"".repeat(200);
+    let src = format!("local a = require(\"{name}\"){more}\n");
+    let r = read("a.lua", &src);
+    let size: usize = r.imps.iter().flat_map(|im| &im.up).map(String::len).sum();
+    assert!(size < 2 * src.len(), "{size} of {}", src.len());
+}

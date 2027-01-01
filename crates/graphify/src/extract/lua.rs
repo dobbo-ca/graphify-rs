@@ -16,6 +16,7 @@ use gostd::unicode::is_space;
 
 use super::builder::{Builder, line, node_text, parse_root, short_text, walk, walk_kinds};
 use super::extract::Result;
+use super::markdown::MAX_PATH;
 use crate::idutil::normalize_id;
 
 /// Go `luaCallKinds` (`lua.go:137`): the mask of `function_call`.
@@ -141,6 +142,7 @@ fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) 
 /// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
 /// declaration, which takes the first `require` of it, and a `require` statement the same way
 /// over itself (`require(p .. ".x")` is `p`). `None`: the call's own string.
+/// A longer name than [`MAX_PATH`] is none (empty): each `require` of a declaration copies it.
 fn lua_upstream(
     b: &Builder,
     c: Node<'_>,
@@ -154,8 +156,11 @@ fn lua_upstream(
     let Some((n, first)) = decl else {
         return lua_first_require(&node_text(c, src));
     };
-    let first =
-        first.get_or_insert_with(|| lua_first_require(&node_text(*n, src)).unwrap_or_default());
+    let first = first.get_or_insert_with(|| {
+        let name = lua_first_require(&node_text(*n, src));
+        name.filter(|name| name.len() <= MAX_PATH)
+            .unwrap_or_default()
+    });
     Some(first.clone())
 }
 
