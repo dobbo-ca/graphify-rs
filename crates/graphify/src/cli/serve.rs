@@ -1,5 +1,5 @@
 //! Port of `serve.go`: `serve [graph.json] [--graph path]`, a minimal MCP server speaking
-//! newline-delimited JSON-RPC 2.0 over stdio. Owner: graphify-rs-ihc.22 (plan Task 22).
+//! newline-delimited JSON-RPC 2.0 over stdio, or over HTTP (`serve_http.rs`). Owner: graphify-rs-ihc.22 (plan Task 22).
 //!
 //! `renderPathChain`, `modelOf` and `parseGraphFlag` are also ported in `main.rs`
 //! (graphify-rs-ihc.20) for `path` and `god-nodes`; the copies here leave that file alone.
@@ -15,6 +15,9 @@ use gostd::filepath::{abs, base, dir, join};
 use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
 use gostd::strings::{to_lower, trim_space};
 
+#[path = "serve_http.rs"]
+mod http;
+
 use super::githead::git_head;
 use super::{Error, Out, msg, path_error, querylog};
 use crate::detect::{git_may_fetch, go_lossy, hardened_git, output_within};
@@ -26,6 +29,15 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Go `maxContexts`: how many other projects' graphs stay loaded.
 const MAX_CONTEXTS: usize = 8;
+
+/// Upstream `_max_server_contexts`: `GRAPHIFY_MAX_CONTEXTS`, at least 1; [`MAX_CONTEXTS`] when
+/// blank or no integer.
+fn max_contexts(env: Option<&str>) -> usize {
+    env.and_then(|v| trim_space(v).parse::<i64>().ok())
+        .map_or(MAX_CONTEXTS, |n| {
+            usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+        })
+}
 
 /// Go `nodeArgHelp`.
 const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
@@ -73,12 +85,15 @@ const RESOURCES: [(&str, &str, &str, &str); 6] = [
 /// A tool call's arguments (Go `map[string]any`).
 type Args = BTreeMap<String, Value>;
 
-/// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout.
+/// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout, or
+/// over HTTP with `--transport http`.
 pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let args = args
         .iter()
         .map(|a| go_lossy(a.as_encoded_bytes()))
         .collect();
+    let env_key = std::env::var("GRAPHIFY_API_KEY").ok();
+    let (http, args) = http::parse_http_args(args, env_key)?;
     let (positionals, mut graph_path) = parse_graph_flag(args);
     if positionals.len() > 1 {
         return Err(Error::Msg(
@@ -95,7 +110,10 @@ pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
             }
         }
     }
-    serve(Path::new(&graph_path), io::stdin().lock(), stdout)
+    match http {
+        Some(opts) => http::serve_http(Path::new(&graph_path), opts, stderr),
+        None => serve(Path::new(&graph_path), io::stdin().lock(), stdout),
+    }
 }
 
 /// Go `cmdServe` after its argument parsing: answers the requests on `stdin` about `graph`
@@ -197,6 +215,9 @@ struct McpServer {
     launch: Option<(PathBuf, Option<Cached>)>,
     /// Absolute project directory to its loaded graph.
     contexts: BTreeMap<PathBuf, Cached>,
+    max_contexts: usize,
+    /// The directory a `project_path` must stay under; `None` (stdio) takes any.
+    root: Option<PathBuf>,
 }
 
 /// Go `rpcRequest`: `id` is kept raw so it round-trips unchanged.
@@ -286,6 +307,8 @@ impl McpServer {
             ctx: Rc::new(GraphCtx::new(g)),
             launch: None,
             contexts: BTreeMap::new(),
+            max_contexts: max_contexts(std::env::var("GRAPHIFY_MAX_CONTEXTS").ok().as_deref()),
+            root: None,
         }
     }
 
@@ -296,6 +319,34 @@ impl McpServer {
         // Each call tries again and reports the error.
         let _ = server.refresh();
         server
+    }
+
+    /// Keeps `project_path` inside the launch graph's project: for a client on the network.
+    fn restrict_to_launch_root(&mut self) {
+        if let Some((graph, _)) = &self.launch {
+            let graph = std::path::absolute(graph).unwrap_or_else(|_| graph.clone());
+            let out = crate::detect::graphify_out_env();
+            self.root = Some(http::served_root(&graph, out.as_deref()));
+        }
+    }
+
+    /// The graph.json of `project` when both are inside `root`, symlinks resolved.
+    fn graph_under_root(root: &Path, project: &Path) -> Result<PathBuf, Error> {
+        // One answer for "outside" and "missing": a client learns nothing about other paths.
+        let outside = || Error::Msg("project_path is outside the served root".to_string());
+        let root = root.canonicalize().map_err(|_| outside())?;
+        let project = project.canonicalize().map_err(|_| outside())?;
+        if !project.starts_with(&root) {
+            return Err(outside());
+        }
+        let graph = project_graph(&project, crate::detect::graphify_out_env().as_deref());
+        match graph.canonicalize() {
+            Ok(g) if g.starts_with(&root) && g.is_file() => Ok(g),
+            Ok(_) => Err(outside()),
+            Err(_) => Err(super::main::no_graph(&go_lossy(
+                graph.as_os_str().as_encoded_bytes(),
+            ))),
+        }
     }
 
     /// Puts the launch graph, as its file is now, in `ctx`.
@@ -312,8 +363,11 @@ impl McpServer {
     /// `graph.json` in the output directory keeps a `project_path` from reaching any other JSON.
     fn context_for(&mut self, project: &str) -> Result<Rc<GraphCtx>, Error> {
         let key = abs(Path::new(project)).map_err(msg)?;
-        let graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
-        if !graph.is_file() {
+        let mut graph = project_graph(&key, crate::detect::graphify_out_env().as_deref());
+        // A network client reads what is built; it never makes the server build.
+        if let Some(root) = &self.root {
+            graph = Self::graph_under_root(root, Path::new(project))?;
+        } else if !graph.is_file() {
             // D-310: a graphless worktree passed as `project_path` is built as a read there is.
             // Never with GRAPHIFY_OUT set.
             let root = go_lossy(key.as_os_str().as_encoded_bytes());
@@ -322,7 +376,7 @@ impl McpServer {
             }
         }
         let c = fresh(&graph, self.contexts.get(&key))?;
-        if self.contexts.len() >= MAX_CONTEXTS && !self.contexts.contains_key(&key) {
+        if self.contexts.len() >= self.max_contexts && !self.contexts.contains_key(&key) {
             // Go's own shortcut: flush all instead of LRU eviction.
             self.contexts.clear();
         }

@@ -13,7 +13,7 @@ use gostd::strings::trim_space;
 
 use super::{
     Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, commit_line,
-    explain_error, tool_defs,
+    explain_error, max_contexts, tool_defs,
 };
 use crate::query;
 use crate::testutil::TempDir;
@@ -1213,4 +1213,18 @@ fn test_tool_query_graph_demote_docs() {
     assert_eq!(q(Value::Bool(true)), plain);
     assert_ne!(q(Value::Bool(false)), plain);
     assert_eq!(q(s("No")), q(Value::Bool(false)));
+}
+
+#[test]
+fn test_max_contexts_env() {
+    for (env, want) in [
+        (None, 8),
+        (Some(""), 8),
+        (Some("bad"), 8),
+        (Some("0"), 1),
+        (Some("-4"), 1),
+        (Some(" 3 "), 3),
+    ] {
+        assert_eq!(max_contexts(env), want, "{env:?}");
+    }
 }
