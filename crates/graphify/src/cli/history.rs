@@ -144,7 +144,18 @@ fn read_graph(path: &str) -> Result<Obj, Error> {
     // Any other object would read as an empty graph, and a full ingest would remove all facts.
     let list = |m: &Obj, k: &str| matches!(m.get(k), Some(Value::Array(_)));
     match &mut v {
-        Value::Object(m) if list(m, "nodes") && (list(m, "links") || list(m, "edges")) => {
+        // The edge list is the one `History::ingest` reads: `edges` only without `links`.
+        Value::Object(m)
+            if list(m, "nodes")
+                && list(
+                    m,
+                    if m.contains_key("links") {
+                        "links"
+                    } else {
+                        "edges"
+                    },
+                ) =>
+        {
             Ok(std::mem::take(m))
         }
         _ => Err(Error::Msg(format!(

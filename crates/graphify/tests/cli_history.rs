@@ -315,3 +315,14 @@ fn a_run_that_waited_for_the_lock_reads_the_graph_after_it() {
         "{saved}"
     );
 }
+
+#[test]
+fn ingest_takes_links_over_edges() {
+    let t = TempDir::new();
+    let d = t.path();
+    t.write("bad.json", r#"{"nodes":[],"links":{},"edges":[]}"#);
+    let r = history(d, &["ingest", "bad.json", "--history", "h.json"]);
+    assert_eq!(r.code, Some(1), "{}", r.stdout);
+    t.write("ok.json", r#"{"nodes":[],"edges":[]}"#);
+    ok(history(d, &["ingest", "ok.json", "--history", "h.json"]));
+}

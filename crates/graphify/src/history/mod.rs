@@ -424,6 +424,7 @@ fn sync_commit(
     same: impl Fn(&Obj, &Obj) -> bool,
     run: &Ingest<'_>,
     seq: Option<i64>,
+    older: bool,
 ) {
     if seq.is_none() {
         return;
@@ -433,7 +434,7 @@ fn sync_commit(
         match want {
             Some(a) if !kept && attrs(v).is_some_and(|old| same(old, a)) => {
                 kept = true;
-                note_location(v, a, run, seq);
+                note_location(v, a, run, seq, older);
             }
             _ => close_commit(v, seq),
         }
@@ -450,7 +451,13 @@ fn sync_commit(
 
 /// Records a move of an unchanged fact: a `loc` entry when this run's location is not the one
 /// its own views show now.
-fn note_location(version: &mut Obj, a: &Obj, run: &Ingest<'_>, seq: Option<i64>) -> bool {
+fn note_location(
+    version: &mut Obj,
+    a: &Obj,
+    run: &Ingest<'_>,
+    seq: Option<i64>,
+    older: bool,
+) -> bool {
     let new = a.get(LOC);
     let latest = loc_log(version)
         .filter(|e| text(e, "axis") != Some("commit"))
@@ -459,8 +466,8 @@ fn note_location(version: &mut Obj, a: &Obj, run: &Ingest<'_>, seq: Option<i64>)
         .max()
         .unwrap_or_default();
     // An older snapshot cannot know when its line stopped being true: commit axis only.
-    let backfill = run.valid < latest.as_str();
-    if run.valid > latest.as_str() {
+    let backfill = older || run.valid < latest.as_str();
+    if !backfill && run.valid > latest.as_str() {
         version.insert("seen".into(), str_value(run.valid));
     }
     let now_view = View::At {
@@ -512,6 +519,7 @@ fn ingest_bucket(
     skip: &[&str],
     run: &Ingest<'_>,
     seq: Option<i64>,
+    older: bool,
     report: &mut Report,
 ) {
     let material = |a: &Obj, b: &Obj| {
@@ -520,54 +528,48 @@ fn ingest_bucket(
     };
     for (id, &a) in incoming {
         let versions = bucket.entry(id.clone()).or_default();
+        let live = versions.iter().position(is_live);
+        if older {
+            // An older snapshot writes the commit axis only, for every fact.
+            let same =
+                live.is_some_and(|i| attrs(&versions[i]).is_some_and(|old| material(old, a)));
+            if same {
+                report.unchanged += 1;
+            } else {
+                report.kept += 1;
+            }
+            sync_commit(versions, Some(a), material, run, seq, older);
+            continue;
+        }
         let mut want = a.clone();
-        if let Some(i) = versions.iter().position(is_live) {
+        if let Some(i) = live {
             let cur = &mut versions[i];
             let old = attrs(cur);
             if old.is_some_and(|old| material(old, a)) {
                 report.unchanged += 1;
-                if note_location(cur, a, run, seq) {
+                if note_location(cur, a, run, seq, older) {
                     report.relocated += 1;
                 }
+            } else if run.policy == Policy::Confidence && old.is_some_and(|old| rank(a) < rank(old))
+            {
+                report.kept += 1;
+                want = view_attrs(cur, &View::Live);
             } else {
-                let from = key(text(cur, "valid_from"));
-                let wins = match run.policy {
-                    Policy::TxLatest => true,
-                    Policy::Confidence => old.is_none_or(|old| rank(a) >= rank(old)),
-                    Policy::ValidLatest => run.valid >= from.as_str(),
-                };
-                if !wins {
-                    report.kept += 1;
-                    want = old.cloned().unwrap_or_default();
-                } else if run.valid < from.as_str() {
-                    // An older snapshot says nothing about the valid axis from `from` on.
-                    report.kept += 1;
-                    sync_commit(versions, Some(a), material, run, seq);
+                if run.valid > key(text(cur, "valid_from")).as_str() {
+                    // The code changed: the old value was true until now.
+                    cur.insert("valid_to".into(), str_value(run.valid));
+                    report.revised += 1;
                 } else {
-                    if run.valid > from.as_str() {
-                        // The code changed: the old value was true until now.
-                        cur.insert("valid_to".into(), str_value(run.valid));
-                        report.revised += 1;
-                    } else {
-                        // The same snapshot gave another answer: correct the belief.
-                        cur.insert("tx_to".into(), str_value(run.tx));
-                        report.superseded += 1;
-                    }
-                    close_commit(cur, seq);
-                    versions.push(new_version(a, run, seq));
+                    // The same snapshot gave another answer: correct the belief.
+                    cur.insert("tx_to".into(), str_value(run.tx));
+                    report.superseded += 1;
                 }
+                close_commit(cur, seq);
+                versions.push(new_version(a, run, seq));
             }
-        } else if versions
-            .iter()
-            .filter(|v| !commit_only(v))
-            .any(|v| run.valid < key(text(v, "valid_to")).as_str())
-        {
-            // Older than the removal of this fact: it does not bring the fact back.
-            report.kept += 1;
-            sync_commit(versions, Some(a), material, run, seq);
         } else {
             // Never reopen a closed interval: the fact was absent in the gap.
-            if versions.is_empty() {
+            if versions.iter().all(commit_only) {
                 report.added += 1;
             } else {
                 report.reappeared += 1;
@@ -581,7 +583,7 @@ fn ingest_bucket(
                 .iter()
                 .any(|v| is_live(v) && v.contains_key("commit_from") && !commit_open(v));
         if parted {
-            sync_commit(versions, Some(&want), material, run, seq);
+            sync_commit(versions, Some(&want), material, run, seq, older);
         }
     }
     if run.full {
@@ -590,20 +592,22 @@ fn ingest_bucket(
                 continue;
             }
             if let Some(cur) = versions.iter_mut().find(|v| is_live(v)) {
-                let from = key(text(cur, "valid_from"));
-                if run.valid > from.as_str() {
-                    cur.insert("valid_to".into(), str_value(run.valid));
-                    report.tombstoned += 1;
-                } else if run.valid == from.as_str() {
-                    cur.insert("tx_to".into(), str_value(run.tx));
-                    report.tombstoned += 1;
-                } else {
+                if older {
                     report.kept += 1;
+                } else {
+                    if run.valid > key(text(cur, "valid_from")).as_str() {
+                        cur.insert("valid_to".into(), str_value(run.valid));
+                    } else {
+                        cur.insert("tx_to".into(), str_value(run.tx));
+                    }
+                    report.tombstoned += 1;
                 }
             }
             versions.iter_mut().for_each(|v| close_commit(v, seq));
         }
     }
+    // An older run with no commit leaves nothing of a new fact.
+    bucket.retain(|_, versions| !versions.is_empty());
 }
 
 /// `source\x1ftarget\x1frelation`.
@@ -705,9 +709,24 @@ impl History {
         gostd::json::marshal(&Value::Object(root))
     }
 
+    /// The newest valid time ingested so far, by a run with a commit or without.
+    fn newest(&self) -> Option<String> {
+        let versions = (self.nodes.values().chain(self.edges.values()))
+            .flatten()
+            .flat_map(|v| ["valid_from", "valid_to", "seen"].map(|k| text(v, k)));
+        let commits = self.commits.iter().map(|c| text(c, "valid_time"));
+        versions
+            .chain(commits)
+            .flatten()
+            .filter_map(normalize)
+            .max()
+    }
+
     /// Folds the graph.json object `graph` into the store.
     pub(crate) fn ingest(&mut self, graph: &Obj, run: &Ingest<'_>) -> Report {
         let mut report = Report::default();
+        // Decided once for the run, before it records anything.
+        let older = self.newest().is_some_and(|t| run.valid < t.as_str());
         let seq = run.commit.filter(|c| !c.is_empty()).map(|sha| {
             let seq = i64::try_from(self.commits.len()).unwrap_or(i64::MAX);
             let mut c = Obj::new();
@@ -731,8 +750,12 @@ impl History {
             "edges"
         };
         let edges = objects(graph, links).map(|e| (edge_key(e), e)).collect();
-        ingest_bucket(&mut self.nodes, &nodes, &NODE_SKIP, run, seq, &mut report);
-        ingest_bucket(&mut self.edges, &edges, &EDGE_SKIP, run, seq, &mut report);
+        for (bucket, incoming, skip) in [
+            (&mut self.nodes, &nodes, &NODE_SKIP[..]),
+            (&mut self.edges, &edges, &EDGE_SKIP[..]),
+        ] {
+            ingest_bucket(bucket, incoming, skip, run, seq, older, &mut report);
+        }
         report
     }
 

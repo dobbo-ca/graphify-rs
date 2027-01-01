@@ -249,3 +249,93 @@ fn a_save_keeps_unknown_keys_and_another_schema_is_refused() {
         assert!(History::parse(data.as_bytes()).is_none(), "{schema}");
     }
 }
+
+fn live_at_t3(h: &History) -> Vec<String> {
+    let now = View::At {
+        valid: T3.into(),
+        tx: T3.into(),
+    };
+    assert_eq!(labels(h, &now), labels(h, &View::Live));
+    labels(h, &View::Live)
+}
+
+#[test]
+fn an_older_run_adds_a_new_id_on_the_commit_axis_only() {
+    let mut h = History::default();
+    h.ingest(&graph(&[("a", "a", "L1")]), &run(T2, T1, "c2"));
+    h.ingest(
+        &graph(&[("a", "a", "L1"), ("b", "b", "L2")]),
+        &run(T1, T2, "c1"),
+    );
+    assert_eq!(live_at_t3(&h), ["a@L1"]);
+    assert_eq!(labels(&h, &View::Commit(0)), ["a@L1"]);
+    assert_eq!(labels(&h, &View::Commit(1)), ["a@L1", "b@L2"]);
+    // Without a commit there is no commit axis: the new id leaves nothing.
+    let bare = Ingest {
+        commit: None,
+        ..run(T1, T3, "")
+    };
+    h.ingest(&graph(&[("c", "c", "L3")]), &bare);
+    assert_eq!(h.counts()[0], (2, 2, 1));
+}
+
+#[test]
+fn a_run_between_the_first_and_the_last_sight_is_older() {
+    for commit in [Some("c3"), None] {
+        let mut h = History::default();
+        h.ingest(&graph(&[("a", "a", "L1")]), &run(T1, T1, "c1"));
+        let last = Ingest {
+            commit,
+            ..run(T3, T1, "")
+        };
+        h.ingest(&graph(&[("a", "a", "L1")]), &last);
+        let seq = i64::try_from(h.commits.len()).unwrap();
+        h.ingest(&graph(&[]), &run(T2, T2, "gone"));
+        h.ingest(&graph(&[("a", "changed", "L7")]), &run(T2, T3, "edit"));
+        assert_eq!(live_at_t3(&h), ["a@L1"], "{commit:?}");
+        assert!(labels(&h, &View::Commit(seq)).is_empty());
+        assert_eq!(labels(&h, &View::Commit(seq + 1)), ["changed@L7"]);
+        assert_eq!(labels(&h, &View::Commit(0)), ["a@L1"]);
+    }
+}
+
+#[test]
+fn an_older_run_after_a_correction_does_not_bring_the_fact_back() {
+    let mut h = History::default();
+    h.ingest(&graph(&[("a", "a", "L1")]), &run(T2, T1, "c2"));
+    h.ingest(&graph(&[]), &run(T2, T2, "c2"));
+    h.ingest(&graph(&[("a", "a", "L1")]), &run(T1, T3, "c1"));
+    assert!(live_at_t3(&h).is_empty());
+    assert!(labels(&h, &View::Commit(1)).is_empty());
+    assert_eq!(labels(&h, &View::Commit(2)), ["a@L1"]);
+}
+
+#[test]
+fn a_kept_fact_keeps_its_current_line_on_the_commit_axis() {
+    let mut h = History::default();
+    let mut sure = graph(&[("a", "a", "L1")]);
+    let confidence = |g: &mut Obj, c: &str| {
+        let Some(Value::Array(nodes)) = g.get_mut("nodes") else {
+            unreachable!()
+        };
+        let Value::Object(node) = &mut nodes[0] else {
+            unreachable!()
+        };
+        node.insert("confidence".into(), Value::String(c.into()));
+    };
+    confidence(&mut sure, "EXTRACTED");
+    h.ingest(&sure, &run(T2, T1, "c2"));
+    let mut moved = graph(&[("a", "a", "L5")]);
+    confidence(&mut moved, "EXTRACTED");
+    h.ingest(&moved, &run(T2, T2, "c3"));
+    // The older snapshot parts the axes, so the next run writes the commit axis again.
+    h.ingest(&graph(&[]), &run(T1, T2, "c1"));
+    let mut guess = graph(&[("a", "guess", "L1")]);
+    confidence(&mut guess, "INFERRED");
+    let weak = Ingest {
+        policy: Policy::Confidence,
+        ..run(T3, T3, "c4")
+    };
+    assert_eq!(h.ingest(&guess, &weak).kept, 1);
+    assert_eq!(labels(&h, &View::Commit(3)), ["a@L5"]);
+}
