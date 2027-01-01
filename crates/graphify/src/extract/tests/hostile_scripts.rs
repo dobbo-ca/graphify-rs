@@ -81,3 +81,38 @@ fn lua_a_long_module_is_not_copied_for_each_require() {
     let size: usize = r.imps.iter().flat_map(|im| &im.up).map(String::len).sum();
     assert!(size < 2 * src.len(), "{size} of {}", src.len());
 }
+
+#[test]
+fn sql_triggers_after_a_letter_that_is_not_ascii() {
+    let glued = "éCREATE TRIGGER x ".repeat(2500);
+    let r = read(
+        "a.sql",
+        &format!("{glued};\nCREATE TRIGGER y %%% after insert ON t"),
+    );
+    assert!(r.nodes.iter().any(|n| n.label == "y"));
+    assert!(!r.nodes.iter().any(|n| n.label == "x"));
+    // No head has a table.
+    read(
+        "a.sql",
+        &format!("%%% {}", "CREATE TRIGGER x ".repeat(2500)),
+    );
+}
+
+#[test]
+fn sql_unclosed_top() {
+    let updates = "UPDATE TOP ( INTO a ".repeat(3000);
+    read(
+        "a.sql",
+        &format!("CREATE PROCEDURE p AS BEGIN {updates} %%% END"),
+    );
+}
+
+/// The name was read by a recursion for each `@`.
+#[test]
+fn sql_name_of_many_links() {
+    let name = "@".repeat(200_000);
+    read(
+        "a.sql",
+        &format!("CREATE PROCEDURE p AS BEGIN UPDATE \"{name}\" SET a=1 %%% END"),
+    );
+}

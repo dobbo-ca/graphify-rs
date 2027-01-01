@@ -27,6 +27,9 @@ const PART: &str = r#"(?:"(?:[^"\n]|"")+"|\[(?:[^\]\n]|\]\])+\]|[\p{L}\p{N}_$]+)
 /// cannot.
 const CREATE_SCHEMA: &str = r"CREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:TRANSIENT|EXTERNAL)\s+)?SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:AUTHORIZATION\s+)?((?:`[^`\n]+`|IDENT)(?:\s*\.\s*`[^`\n]+`)*)";
 
+/// A `CREATE TRIGGER` up to the name, which is the group.
+const CREATE_TRIGGER: &str = r"\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
+
 /// The characters of Python's `\s`; RE2's is ASCII, without `\v`.
 const SPACE: &str = r"\t-\r\x1c-\x1f \x{85}\p{Z}";
 
@@ -71,13 +74,14 @@ patterns! {
     SCHEMA_EXEC = &format!(r"(?i)\bEXEC(?:UTE)?\s*(?:IMMEDIATE\s+)?\(?\s*(?:(?:\[?sys\]?\s*\.\s*)?\[?sp_executesql\]?\s+)?N?'\s*{CREATE_SCHEMA}");
     DOTTED = r"^IDENT";
     ROUTINE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:FUNCTION|PROC(?:EDURE)?)\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
-    TRIGGER = r"(?is)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)(?:\b|.*?NONWORD)ON\s+(IDENT)";
+    TRIGGER_HEAD = &format!("(?i){CREATE_TRIGGER}");
+    TRIGGER = &format!(r"(?is){CREATE_TRIGGER}(?:\b|.*?NONWORD)ON\s+(IDENT)");
     TABLE = r"(?i)\bCREATE\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
     PACKAGE = r"(?i)\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE\s+(BODY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(IDENT)";
     BODY_END = r"(?im)^[ \t]*(?:GO(?:[ \t]+\p{Nd}+)?[ \t\r]*;?[ \t\r]*$|CREATE|ALTER)";
     TEMP_TABLE = r"(?i)^\s+TABLE\s+[#@]";
     BODY_READ = r"(?i)\b(?:FROM|JOIN)\s+(TABLE_NAME)";
-    BODY_WRITE = r"(?i)\b(INSERT(?:\s+INTO)?|UPDATE(?:\s+TOP\s*\([^)]*\))?|DELETE(?:\s+TOP\s*\([^)]*\))?(?:\s+FROM)?|MERGE(?:\s+INTO)?|INTO)\s+(TABLE_NAME)";
+    BODY_WRITE = r"(?i)\b(INSERT(?:\s+INTO)?|UPDATE(?:\s+TOP\s*\([^()]*\))?|DELETE(?:\s+TOP\s*\([^()]*\))?(?:\s+FROM)?|MERGE(?:\s+INTO)?|INTO)\s+(TABLE_NAME)";
     BODY_COMMA_TABLE = r"(?i)^\s*,\s*(TABLE_NAME)";
     BODY_ALIAS = r"(?i)^\s+(?:AS\s+)?([A-Za-z_]WORD*)";
     CTE = r"(?i)(?:\bWITH\s+(?:RECURSIVE\s+)?|,\s*)(WORD+)\s*(?:\([^()]*\))?\s+AS\s*\(";
@@ -143,6 +147,23 @@ fn captures(re: &Regexp, s: &str) -> Vec<Vec<Option<Span>>> {
     find_all(re, s, 0, |m| {
         out.push(m.to_vec());
         m[0].map(|(_, end)| end)
+    });
+    out
+}
+
+/// The matches of `TRIGGER`. Its table can be far from the head, so it is read only for a head
+/// that counts.
+fn triggers(s: &str) -> Vec<Vec<Option<Span>>> {
+    let mut out = Vec::new();
+    find_all(&TRIGGER_HEAD, s, 0, |head| {
+        // A head with no table after it is followed by none that has one.
+        let m = find(&TRIGGER, s, head[0]?.0);
+        let end = m
+            .as_ref()
+            .and_then(|m| m[0])
+            .map_or(s.len(), |(_, end)| end);
+        out.extend(m);
+        Some(end)
     });
     out
 }
@@ -371,9 +392,12 @@ fn clean_ident(name: &str) -> String {
 
 /// Upstream `_norm_ident`: the key a reference finds a definition by.
 fn norm_ident(name: &str) -> String {
-    if let Some((table, link)) = name.split_once('@') {
-        return format!("{}@{}", norm_ident(table), norm_ident(link));
-    }
+    let links: Vec<String> = name.split('@').map(norm_link).collect();
+    links.join("@")
+}
+
+/// [`norm_ident`] of a name with no `@`.
+fn norm_link(name: &str) -> String {
     let parts: Vec<String> = name
         .split('.')
         .map(trim_space)
@@ -1552,7 +1576,7 @@ impl<'s> Sql<'s> {
             }
         }
 
-        for m in captures(&TRIGGER, masked) {
+        for m in triggers(masked) {
             if in_ident(idents, &m) {
                 continue;
             }
