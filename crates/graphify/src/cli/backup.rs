@@ -57,6 +57,11 @@ fn same_content(a: &Path, b: &Path) -> bool {
         && matches!((fs::read(a), fs::read(b)), (Ok(x), Ok(y)) if x == y)
 }
 
+/// Through a rename: a link at `to` is replaced, not written through.
+fn copy_file(from: &Path, to: &Path) -> io::Result<()> {
+    write_file_atomic(to, &fs::read(from)?, 0o644)
+}
+
 /// Copies the artifacts of `out` into `to`: how many, and the names that were not copied.
 fn copy(out: &Path, to: &Path) -> io::Result<(usize, Vec<&'static str>)> {
     // Not `create_dir_all`: a link at the dated name must not be followed.
@@ -76,9 +81,7 @@ fn copy(out: &Path, to: &Path) -> io::Result<(usize, Vec<&'static str>)> {
         if !is_file(&src) {
             continue;
         }
-        // Through a rename: a link at the destination is replaced, not written through.
-        let done = fs::read(&src).and_then(|data| write_file_atomic(&to.join(name), &data, 0o644));
-        match done {
+        match copy_file(&src, &to.join(name)) {
             Ok(()) => copied += 1,
             Err(_) => failed.push(name),
         }
