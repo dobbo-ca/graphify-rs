@@ -1231,6 +1231,12 @@ fn test_max_contexts_env() {
 
 #[test]
 fn test_clamp_network_args() {
+    // Past i64 too.
+    for huge in [n(1e19), n(1e300), n(9.3e18)] {
+        let mut a = args(&[("top_n", huge)]);
+        clamp_args(&mut a);
+        assert_eq!(a["top_n"], n(100.0));
+    }
     let words = "w ".repeat(200);
     let mut a = args(&[
         ("max_cycle_length", n(1e18)),
@@ -1288,4 +1294,27 @@ fn test_loops_stop_at_the_deadline() {
     assert_eq!(cycles(), "No circular import dependencies detected.");
     assert_eq!(ask(), "No matching nodes found.");
     crate::deadline::set(None);
+}
+
+#[test]
+fn test_scrub_replaces_only_the_root_path() {
+    let mut srv = new_server();
+    srv.root = Some("/src".into());
+    for (text, want) in [
+        (
+            "crates/graphify/src/cli/serve.rs",
+            "crates/graphify/src/cli/serve.rs",
+        ),
+        ("a/src/b.rs", "a/src/b.rs"),
+        (
+            "/srcs/b.rs /src-old /src.bak x/src",
+            "/srcs/b.rs /src-old /src.bak x/src",
+        ),
+        ("/src/a/src/b.rs", "a/src/b.rs"),
+        ("at (/src/b.rs:3) in '/src'.", "at (b.rs:3) in '.'."),
+        ("file:///src/b.rs and /src", "file://b.rs and ."),
+        ("root=/src, then /src.", "root=., then .."),
+    ] {
+        assert_eq!(srv.scrub(text.to_string()), want, "{text}");
+    }
 }

@@ -78,11 +78,48 @@ fn clamp_args(args: &mut Args) {
         }
     }
     for (key, max) in MAX_NUMBERS {
-        // A value that is no integer is left for the tool to refuse.
-        if args.contains_key(key) && safe_int_arg(args, key, 0).is_ok_and(|n| n > max) {
+        // A value that is no number is left for the tool to refuse.
+        let n = match args.get(key) {
+            Some(Value::Number(v)) => *v,
+            Some(Value::String(v)) => v.parse::<i64>().map_or(0.0, |n| n as f64),
+            _ => continue,
+        };
+        if n > max as f64 {
             args.insert(key.to_string(), Value::Number(max as f64));
         }
     }
+}
+
+/// `text` with `root` taken out where it stands as a path: at the start of one, and up to the end
+/// of a component. The same letters inside another path stay.
+fn hide_root(text: &str, root: &str) -> String {
+    let word = |c: char| gostd::unicode::is_letter(c) || gostd::unicode::is_number(c);
+    let in_name = |c: char| word(c) || matches!(c, '_' | '-' | '.' | '/' | '\\');
+    let mut out = String::with_capacity(text.len());
+    let mut done = 0;
+    for (at, _) in text.match_indices(root) {
+        let before = &text[..at];
+        if !before.ends_with("://") && before.chars().next_back().is_some_and(in_name) {
+            continue;
+        }
+        let mut end = at + root.len();
+        let mut after = text[end..].chars();
+        let with = match after.next() {
+            Some('/') => {
+                end += 1;
+                ""
+            }
+            // The stop of a sentence.
+            Some('.') if !after.next().is_some_and(word) => ".",
+            Some(c) if in_name(c) => continue,
+            _ => ".",
+        };
+        out.push_str(before.get(done..).unwrap_or_default());
+        out.push_str(with);
+        done = end;
+    }
+    out.push_str(&text[done..]);
+    out
 }
 
 /// The answers that need no graph; `None` for any other method.
@@ -634,9 +671,7 @@ impl McpServer {
         {
             let root = go_lossy(root.as_os_str().as_encoded_bytes());
             if root.len() > 1 {
-                text = text
-                    .replace(&format!("{root}/"), "")
-                    .replace(root.as_str(), ".");
+                text = hide_root(&text, &root);
             }
         }
         text

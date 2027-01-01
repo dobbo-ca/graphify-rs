@@ -34,6 +34,9 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// The SDK's limit on a message.
 const MAX_BODY: usize = 4 * 1024 * 1024;
 /// The limit without a session, where only `initialize` is taken.
+/// Body bytes held at once, for all peers and for one.
+const MAX_IN_FLIGHT: usize = 4 * MAX_BODY;
+const MAX_PEER_IN_FLIGHT: usize = 2 * MAX_BODY;
 const MAX_FIRST_BODY: usize = 64 * 1024;
 /// The values of a message: each one costs far more memory decoded than its bytes.
 const MAX_VALUES: usize = 10_000;
@@ -65,6 +68,7 @@ pub(super) struct HttpOptions {
     /// The bytes of all bodies read and not yet answered.
     pub max_in_flight: usize,
     /// The connections of one address; below `max_connections`.
+    pub max_peer_in_flight: usize,
     pub max_per_peer: usize,
     pub max_connections: usize,
     pub max_sessions: usize,
@@ -87,7 +91,8 @@ impl Default for HttpOptions {
             io_timeout: Duration::from_secs(30),
             work_timeout: Duration::from_secs(30),
             request_timeout: Duration::from_secs(60),
-            max_in_flight: 4 * MAX_BODY,
+            max_in_flight: MAX_IN_FLIGHT,
+            max_peer_in_flight: MAX_PEER_IN_FLIGHT,
             max_per_peer: 32,
             max_connections: 64,
             max_sessions: 1024,
@@ -216,7 +221,8 @@ struct Shared {
     /// Open connections by address.
     peers: Mutex<HashMap<IpAddr, usize>>,
     refusing: AtomicUsize,
-    in_flight: AtomicUsize,
+    /// Body bytes held by address.
+    in_flight: Mutex<HashMap<IpAddr, usize>>,
     jobs: Sender<Job>,
 }
 
@@ -268,7 +274,7 @@ impl Server {
             ids: Default::default(),
             peers: Mutex::default(),
             refusing: AtomicUsize::new(0),
-            in_flight: AtomicUsize::new(0),
+            in_flight: Mutex::default(),
             jobs,
         });
         Ok(Server { listener, shared })
@@ -352,23 +358,34 @@ impl Drop for Slot {
     }
 }
 
-/// Body bytes counted against `max_in_flight` until this drops.
-struct Held(Arc<Shared>, usize);
+/// Body bytes of one peer, counted against `max_in_flight` and `max_peer_in_flight` until this
+/// drops.
+struct Held(Arc<Shared>, IpAddr, usize);
 
 impl Held {
     fn grow(&mut self, more: usize) -> Result<(), Fail> {
-        self.1 += more;
-        let before = self.0.in_flight.fetch_add(more, Ordering::SeqCst);
-        if before + more > self.0.opts.max_in_flight {
+        let opts = &self.0.opts;
+        let mut held = lock(&self.0.in_flight);
+        let all: usize = held.values().sum();
+        let mine = held.get(&self.1).copied().unwrap_or(0);
+        if all + more > opts.max_in_flight || mine + more > opts.max_peer_in_flight {
             return Err(Fail::Status(503));
         }
+        held.insert(self.1, mine + more);
+        self.2 += more;
         Ok(())
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(self.1, Ordering::SeqCst);
+        let mut held = lock(&self.0.in_flight);
+        if let Some(n) = held.get_mut(&self.1) {
+            *n -= self.2;
+            if *n == 0 {
+                held.remove(&self.1);
+            }
+        }
     }
 }
 
@@ -1001,8 +1018,7 @@ fn read_chunked(
         if size == 0 {
             break;
         }
-        held.grow(size)?;
-        read_exactly(conn, size, &mut body)?;
+        read_exactly(conn, size, &mut body, held)?;
         if !read_line(conn, 400)?.is_empty() {
             return Err(Fail::Status(400));
         }
@@ -1015,10 +1031,25 @@ fn read_chunked(
     Err(Fail::Status(431))
 }
 
-/// Appends the next `length` bytes of the connection to `body`.
-fn read_exactly(conn: &mut BufReader<Conn>, length: usize, body: &mut Vec<u8>) -> Result<(), Fail> {
-    if conn.take(length as u64).read_to_end(body)? < length {
-        return Err(Fail::Gone);
+/// Appends the next `length` bytes of the connection to `body`, each block counted as it arrives:
+/// a size that a peer only declares holds nothing.
+fn read_exactly(
+    conn: &mut BufReader<Conn>,
+    length: usize,
+    body: &mut Vec<u8>,
+    held: &mut Held,
+) -> Result<(), Fail> {
+    let mut left = length;
+    while left > 0 {
+        let block = conn.fill_buf()?;
+        if block.is_empty() {
+            return Err(Fail::Gone);
+        }
+        let n = block.len().min(left);
+        held.grow(n)?;
+        body.extend_from_slice(&block[..n]);
+        conn.consume(n);
+        left -= n;
     }
     Ok(())
 }
@@ -1045,13 +1076,11 @@ fn exchange(shared: &Arc<Shared>, conn: &mut BufReader<Conn>) -> Result<(Respons
         None if !shared.opts.stateless => MAX_FIRST_BODY,
         _ => MAX_BODY,
     };
-    let mut held = Held(Arc::clone(shared), 0);
-    if let Framing::Length(n) = framing {
-        if n > limit {
-            return Err(Fail::Status(413));
-        }
-        held.grow(n)?;
+    if matches!(framing, Framing::Length(n) if n > limit) {
+        return Err(Fail::Status(413));
     }
+    let peer = conn.get_ref().stream.peer_addr()?.ip();
+    let mut held = Held(Arc::clone(shared), peer, 0);
     conn.get_mut().deadline = Instant::now() + shared.opts.io_timeout;
     if head
         .get("expect")
@@ -1062,7 +1091,7 @@ fn exchange(shared: &Arc<Shared>, conn: &mut BufReader<Conn>) -> Result<(Respons
     let body = match framing {
         Framing::Length(n) => {
             let mut body = Vec::new();
-            read_exactly(conn, n, &mut body)?;
+            read_exactly(conn, n, &mut body, &mut held)?;
             body
         }
         Framing::Chunked => read_chunked(conn, limit, &mut held)?,

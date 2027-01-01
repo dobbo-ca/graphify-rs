@@ -675,6 +675,50 @@ fn bodies_are_bounded_before_they_are_decoded() {
 }
 
 #[test]
+fn declared_bytes_are_not_charged_and_one_peer_has_a_cap() {
+    const { assert!(super::MAX_PEER_IN_FLIGHT < super::MAX_IN_FLIGHT) };
+    let f = start(|o| {
+        o.stateless = true;
+        o.max_in_flight = 1000;
+        o.max_peer_in_flight = 600;
+    });
+    let head = |length: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{}\r\n{}\r\n{length}\r\n\r\n",
+            f.addr, TYPES[0], TYPES[1]
+        )
+    };
+    let open = |request: String| {
+        let mut s = connect(f.addr);
+        s.write_all(request.as_bytes()).unwrap();
+        s
+    };
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x":"{}"}}"#,
+        "a".repeat(300)
+    );
+
+    // Four bodies that are only declared leave the budget free.
+    let silent: Vec<TcpStream> = (0..4).map(|_| open(head("Content-Length: 500"))).collect();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(status(&post(f.addr, &[], &big)), 200);
+    drop(silent);
+
+    // Bytes that did arrive count against their peer, under the limit for all.
+    for request in [
+        head("Content-Length: 600") + &"a".repeat(500),
+        head("Transfer-Encoding: chunked") + "1F4\r\n" + &"a".repeat(500),
+    ] {
+        let held = open(request);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(status(&post(f.addr, &[], &big)), 503);
+        drop(held);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(status(&post(f.addr, &[], &big)), 200);
+    }
+}
+
+#[test]
 fn chunked_bodies() {
     let f = start(|o| o.stateless = true);
     let head = format!(
