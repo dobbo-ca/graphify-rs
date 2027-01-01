@@ -7,6 +7,7 @@ use crate::idutil::label_name;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -111,9 +112,19 @@ fn may_include(src: &[u8]) -> bool {
 
 /// `cpp -w -P` of `src` on its stdin, `None` when it fails, gives nothing or takes too long.
 fn run_cpp(src: Vec<u8>) -> Option<Vec<u8>> {
-    let mut child = Command::new("cpp")
+    // `cpp` starts a program that does the work: a group of their own ends both, and the limits
+    // (2 GB, and the time below) hold also when this process ends first. macOS has no `-v` limit.
+    let mut child = Command::new("sh")
+        .args([
+            "-c",
+            "ulimit -t 30; ulimit -v 2000000; exec cpp \"$@\"",
+            "sh",
+        ])
+        // As `gfortran` runs it: else `//`, which joins two strings, starts a comment.
+        .arg("-traditional-cpp")
         // One argument: Apple's `cpp` reads a `/dev/null` of its own as the input, and gives nothing.
         .args(["-w", "-P", "-nostdinc", "-I/dev/null"])
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -131,6 +142,11 @@ fn run_cpp(src: Vec<u8>) -> Option<Vec<u8>> {
     let out = out.ok().and_then(std::io::Result::ok);
     let out = out.filter(|o| !o.is_empty() && o.len() as u64 <= CPP_MAX);
     if out.is_none() {
+        // The shell's own `kill`: std cannot signal a group.
+        let group = format!("kill -9 -{}", child.id());
+        let _ = (Command::new("sh").args(["-c", &group]))
+            .stderr(Stdio::null())
+            .status();
         let _ = child.kill();
     }
     let ok = child.wait().is_ok_and(|s| s.success());

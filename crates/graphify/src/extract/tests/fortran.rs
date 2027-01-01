@@ -272,3 +272,64 @@ fn fortran_endless_tokens_are_not_parsed() {
     let r = file_from_bytes("a.f90", src.as_bytes());
     assert!(!r.over_budget && r.nodes.len() == 2);
 }
+
+/// `//` joins two strings; `cpp` took it for a comment and cut the line.
+#[test]
+fn fortran_capital_f_keeps_the_text_after_a_concatenation() {
+    let src = "subroutine s(a, b)\n  character(9) :: a, b\n  a = b // fmt(1)\n  if (a // b == 'x') then\n    \
+               call u()\n  end if\nend\nsubroutine t\n  call v()\nend\nfunction fmt(i)\nend\n";
+    let calls = |file: &str| {
+        let r = run(&[(file, src)]);
+        let calls = r.0.into_iter().filter(|e| e.0 == "calls");
+        let mut calls: Vec<String> = calls
+            .map(|e| format!("{} {}", e.1, e.2).replace(&format!("@{file}"), ""))
+            .collect();
+        calls.sort();
+        calls
+    };
+    assert_eq!(calls("m.f90"), ["s() fmt()", "s() u", "t() v"]);
+    assert_eq!(calls("m.F90"), calls("m.f90"));
+}
+
+/// The `cpp` of GCC is a driver: what it starts (`cc1`) must end with it. This text gives more
+/// than `CPP_MAX` at once and then keeps `cc1` busy without output.
+#[cfg(target_os = "linux")]
+#[test]
+fn fortran_a_stopped_cpp_leaves_no_process() {
+    // The `cc1` of this session that run.
+    let running = || {
+        let stat = |p: &std::path::Path| {
+            let s = std::fs::read_to_string(p).ok()?;
+            let (name, rest) = s.split_once('(')?.1.rsplit_once(") ")?;
+            let f: Vec<String> = rest.split(' ').map(str::to_string).collect();
+            Some((name.to_string(), f[0].clone(), f[3].clone()))
+        };
+        let session = stat("/proc/self/stat".as_ref()).unwrap().2;
+        gostd::filepath::glob("/proc/[0-9]*/stat".as_ref())
+            .unwrap()
+            .iter()
+            .filter_map(|p| stat(p))
+            .filter(|(name, state, sid)| name == "cc1" && state != "Z" && *sid == session)
+            .count()
+    };
+    // One write of `cc1` is past `CPP_MAX`, so that no later one meets the closed pipe.
+    let mut src = format!(
+        "#define z {}\n{}",
+        "x".repeat((1 << 20) - 1),
+        "z\n".repeat(32)
+    );
+    src.push_str(&"! a comment line\n".repeat(270));
+    src.push_str("#define a0\n");
+    for i in 1..7 {
+        let of = format!("a{} ", i - 1);
+        src.push_str(&format!("#define a{i} {}\n", of.repeat(8)));
+    }
+    src.push_str(&"a6\n".repeat(1200));
+    file_from_bytes("m.F90", src.as_bytes());
+    // Another test can run a `cpp` of its own for a moment.
+    let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    while running() > 0 {
+        assert!(std::time::Instant::now() < end, "cc1 still runs");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
