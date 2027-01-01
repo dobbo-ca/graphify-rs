@@ -141,6 +141,8 @@ done
 
 # graphify-out per corpus
 ex="--exclude=.graphify_cache.json --exclude=.graphify_stat.json --exclude=.graphify_root --exclude=nonutf8"
+# D-1320: `build` and `update` write graph.html, which Go does not
+ex="$ex --exclude=graph.html"
 # D-116: graph.json `multigraph` is true when links are parallel, where Go always writes false
 mg='^  "multigraph": '
 # D-241: graph.json nodes carry `community_name`, which Go does not write

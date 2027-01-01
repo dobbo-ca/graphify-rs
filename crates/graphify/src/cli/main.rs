@@ -917,6 +917,8 @@ pub(crate) fn write_outputs(
     sem: &SemanticOpts,
     force: bool,
     no_cluster: bool,
+    // `--no-viz`: no graph.html, and ours is removed.
+    no_viz: bool,
     knobs: Knobs,
     keep_cache: bool,
     flags: &str,
@@ -1212,11 +1214,9 @@ pub(crate) fn write_outputs(
     if let Some(old) = old.as_ref().filter(|_| !no_cluster) {
         prune_labels(&labels_path, &old.communities(), &communities, stderr)?;
     }
-    // `update` and `watch`, still under the lock. No page shows a graph with no community. Before
-    // the stat sidecar: a run stopped here is not current, so the next one renders again.
-    if sem.keep {
-        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, false, stderr)?;
-    }
+    // Still under the lock. No page shows a graph with no community. Before the stat sidecar: a
+    // run stopped here is not current, so the next one renders again.
+    super::pages::refresh(&out_dir, !no_cluster && !no_viz, !no_cluster, false, stderr)?;
     cache::save_stat(
         Path::new(&join(&[&out_dir, cache::STAT_FILE_NAME])),
         &cache_stamp(),
@@ -1436,6 +1436,7 @@ pub(crate) fn cmd_build_with(
         &sem,
         opts.force,
         opts.no_cluster,
+        opts.no_viz,
         opts.knobs,
         false,
         &flags,
@@ -1475,6 +1476,7 @@ pub(crate) struct BuildOpts {
     pub force: bool,
     pub no_cluster: bool,
     pub no_dedup: bool,
+    pub no_viz: bool,
     pub knobs: Knobs,
     /// `--exclude`, one pattern each.
     pub excludes: Vec<String>,
@@ -1588,6 +1590,7 @@ fn parse_build_opts_partial(args: &[OsString]) -> (BuildOpts, Option<Error>) {
             "--force" => opts.force = true,
             "--no-cluster" => opts.no_cluster = true,
             "--no-dedup" => opts.no_dedup = true,
+            "--no-viz" => opts.no_viz = true,
             "--semantic" => opts.semantic = true,
             "--google-workspace" => opts.google_workspace = true,
             _ if a == "--max-concurrency" || a.starts_with("--max-concurrency=") => {
@@ -1879,7 +1882,7 @@ fn reject_update_args(cmd: &str, args: &[OsString], stderr: Out<'_>) -> Result<(
                 return Err(Error::Exit(2));
             }
             "--cargo" | "--no-manifests" | "--force" | "--no-cluster" | "--no-dedup"
-            | "--semantic" => {}
+            | "--semantic" | "--no-viz" => {}
             "--backend" => i += 1,
             _ if a.starts_with("--backend=") => {}
             "--max-concurrency" if cmd != "update" => i += 1,
@@ -1972,10 +1975,18 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                 || (held.as_ref().is_some_and(|d| still_at(d, &out_dir))
                     // The call-flow page names the commit too.
                     && move_commit(&root, &rep, out, &prev_stat, &flags, || {
-                        super::pages::refresh(&out_dir, !no_cluster, !no_cluster, false, stderr).is_ok()
+                        super::pages::callflow_pages(&out_dir, !no_cluster, stderr).is_ok()
                     })))
         {
             warn_walk_report(&rep, &scope, stderr)?;
+            // Only under the lock: without it another writer is at work, and makes the page.
+            if held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
+                if opts.no_viz {
+                    super::pages::graph_page(&out_dir, false, false, stderr)?;
+                } else if !no_cluster {
+                    super::pages::unchanged(&out_dir, out.nodes, out.communities, stderr)?;
+                }
+            }
             w!(
                 stdout,
                 "updated graph: {} files (0 reparsed, {} reused, 0 removed) · {} nodes · {} edges · {} communities → {}\n",
@@ -2059,6 +2070,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
         },
         force,
         no_cluster,
+        opts.no_viz,
         opts.knobs,
         keep_cache,
         &flags,
@@ -2372,6 +2384,8 @@ pub(super) struct AskRc {
     demote_docs: Option<bool>,
     /// `export html`: whether the page starts with the hyperedges drawn.
     pub(super) viz_hulls: Option<bool>,
+    /// The `GRAPHIFY_VIZ_NODE_LIMIT` that `hook install` puts in the hooks.
+    pub(super) viz_node_limit: Option<usize>,
     /// `language.<ext>=`: a lowercased extension and the one its files are read as.
     languages: BTreeMap<String, &'static str>,
 }
@@ -2436,7 +2450,7 @@ pub(super) fn read_rc(path: &str) -> Result<String, String> {
     Ok(fs::read(path).map_or_else(|_| String::new(), |b| go_lossy(&b)))
 }
 
-fn ask_rc(path: &str) -> Result<AskRc, String> {
+pub(super) fn ask_rc(path: &str) -> Result<AskRc, String> {
     let mut rc = AskRc::default();
     let text = read_rc(path)?;
     let (mut demote, mut alias) = (None, None);
@@ -2459,6 +2473,11 @@ fn ask_rc(path: &str) -> Result<AskRc, String> {
             )
         };
         match key {
+            // Only `hook install` and `hook status` use it; a bad value counts as for them.
+            "viz_node_limit" => match super::pages::node_limit(val) {
+                Some((false, v)) => rc.viz_node_limit = Some(v),
+                _ => return Err(bad("a non-negative integer")),
+            },
             "query_budget" => match val.parse::<i64>() {
                 Ok(v) if v > 0 => rc.budget = Some(v),
                 _ => return Err(bad("a positive integer")),
@@ -3213,13 +3232,6 @@ pub fn cmd_export(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
                     Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(msg(e)),
                     _ => return w!(stdout, "--no-viz: skipped graph.html\n"),
                 }
-            }
-            if limit > export::MAX_NODES_FOR_VIZ {
-                w!(
-                    stderr,
-                    "--node-limit {limit} clamped to {}\n",
-                    export::MAX_NODES_FOR_VIZ
-                )?;
             }
             let hulls = if no_hulls {
                 Some(false)

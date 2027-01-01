@@ -18,7 +18,8 @@ use gostd::strconv::quote;
 use gostd::strings::{fields, trim_space};
 
 use super::main::{
-    activate_languages, cache_stamp, cmd_update, env_force, out_dir_for, read_scope, update_root,
+    activate_languages, ask_rc, cache_stamp, cmd_update, env_force, out_dir_for, read_scope,
+    update_root,
 };
 use super::outfp::sig_of;
 use super::semantic::{google_env, settle_google};
@@ -375,7 +376,7 @@ pub fn cmd_hook(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(
     match sub.as_encoded_bytes() {
         b"install" => hook_install(&root, stdout, stderr),
         b"uninstall" => hook_uninstall(&root, stdout, stderr),
-        b"status" => hook_status(&root, stdout),
+        b"status" => hook_status(&root, stdout, stderr),
         _ => Err(Error::Msg(HOOK_USAGE.to_string())),
     }
 }
@@ -487,6 +488,8 @@ pub(super) fn rebuild_watchdog(
 /// Go `cmdWatch`: `watch [path]` (`args[0]`, default `.`).
 pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     // #570, D-323: `watch` takes no option; Go watches a path named like one, or drops it.
+    let no_viz = args.iter().any(|a| a == "--no-viz");
+    let args: Vec<OsString> = args.iter().filter(|a| *a != "--no-viz").cloned().collect();
     let bad = args.iter().find(|a| a.as_encoded_bytes().starts_with(b"-"));
     if let Some(a) = bad {
         let a = go_lossy(a.as_encoded_bytes());
@@ -500,7 +503,7 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
     let arg = args
         .first()
         .map_or_else(String::new, |a| go_lossy(a.as_encoded_bytes()));
-    let (root, first) = if arg.is_empty() {
+    let (root, mut first) = if arg.is_empty() {
         // Same root as the first update, so the report title holds.
         (update_root("", false, env_force(), stderr)?, Vec::new())
     } else {
@@ -508,6 +511,8 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
         let first = vec![OsString::from(&root)];
         (root, first)
     };
+    let flag = no_viz.then(|| OsString::from("--no-viz"));
+    first.extend(flag.clone());
     // Before the first update, so that a document edited during it is flagged.
     let mut docs = HashMap::new();
     watch_tick(Path::new(&root), &mut docs, stderr)?;
@@ -537,7 +542,9 @@ pub fn cmd_watch(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<
                 let _ = notify_only(&at, &mut io::stderr());
             }
         });
-        let done = cmd_update(&[OsString::from(&root)], stdout, stderr);
+        let mut update = vec![OsString::from(&root)];
+        update.extend(flag.clone());
+        let done = cmd_update(&update, stdout, stderr);
         drop(limit);
         match done {
             Ok(()) | Err(Error::Exit(1)) => {}
@@ -652,7 +659,11 @@ fn insert_at(b: &[u8]) -> usize {
 
 /// Go `hookScript`, D-320/D-321: the block `hook_install` puts in hook `h`. `self_` is Go's
 /// `self`; `sub` is the directory to update, relative to the work tree (empty: all of it).
-fn hook_script(h: &str, self_: &str, sub: &str) -> String {
+fn hook_script(h: &str, self_: &str, sub: &str, viz_limit: Option<usize>) -> String {
+    // A number, so nothing to quote; a run's own variable wins.
+    let viz = viz_limit.map_or_else(String::new, |n| {
+        format!("export GRAPHIFY_VIZ_NODE_LIMIT=\"${{GRAPHIFY_VIZ_NODE_LIMIT:-{n}}}\"\n")
+    });
     let (args, state) = match h {
         "post-commit" => ("", COMMIT_GUARDS),
         "post-merge" => ("", MERGE_GUARDS),
@@ -676,7 +687,7 @@ if [ -n "${{GRAPHIFY_OUT:-}}" ]; then
   GRAPHIFY_OUT=${{GRAPHIFY_OUT%"${{GRAPHIFY_OUT##*[![:space:]]}}"}}
 fi
 case "${{GRAPHIFY_OUT:-}}" in *[!./[:space:]]*) ;; *) unset GRAPHIFY_OUT ;; esac
-{args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
+{viz}{args}{ROOT_SNIPPET}{state}_gfy_sub={sub}
 cd "$_gfy_root${{_gfy_sub:+/$_gfy_sub}}" 2>/dev/null || exit 0
 # Nothing to update until a graph was built here.
 [ -d "${{GRAPHIFY_OUT:-graphify-out}}" ] || exit 0
@@ -692,6 +703,19 @@ nohup /bin/sh -c '{RUNNER}' graphify-hook {exe} "$PWD" >>"$_gfy_log" 2>&1 </dev/
         sub = sh_quote(sub),
         exe = sh_quote(self_),
     )
+}
+
+/// The `viz_node_limit` of the `.graphifyrc` at the top of the work tree; a file that cannot be
+/// used is a warning and sets none.
+fn rc_viz_limit(root: &Path, stderr: Out<'_>) -> Result<Option<usize>, Error> {
+    let top = own_top(&s(root)).unwrap_or_else(|| s(root));
+    match ask_rc(&join(&[&top, ".graphifyrc"])) {
+        Ok(rc) => Ok(rc.viz_node_limit),
+        Err(e) => {
+            w!(stderr, "  warning: ignoring project settings: {e}\n")?;
+            Ok(None)
+        }
+    }
 }
 
 /// `root` relative to the top of its work tree, so `hook install pkg` updates `pkg` (#384).
@@ -719,9 +743,10 @@ fn hook_install(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Err
     } else {
         work_tree_prefix(&s(root))?
     };
+    let viz = rc_viz_limit(root, stderr)?;
     let mut installed = Vec::new();
     for h in MANAGED_GIT_HOOKS {
-        let block = hook_script(h, &self_, &sub);
+        let block = hook_script(h, &self_, &sub, viz);
         let path = hooks_dir.join(h);
         // Before the read: writing through a link changes a file the user shares.
         if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
@@ -999,10 +1024,11 @@ fn remove_merge_attr(root: &str, stderr: Out<'_>) -> Result<(), Error> {
 }
 
 /// Go `hookStatus`.
-fn hook_status(root: &Path, stdout: Out<'_>) -> Result<(), Error> {
+fn hook_status(root: &Path, stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
     let (hooks_dir, effective) = resolve_hooks_dir(root)?;
     let (hooks_dir, effective) = (s(&hooks_dir), s(&effective));
     let self_ = self_exe().unwrap_or_default();
+    let viz = rc_viz_limit(root, stderr)?;
     for h in MANAGED_GIT_HOOKS {
         let mut state = "not installed".to_string();
         if let Ok(existing) = fs::read(join(&[&hooks_dir, h]))
@@ -1010,14 +1036,28 @@ fn hook_status(root: &Path, stdout: Out<'_>) -> Result<(), Error> {
         {
             state = "installed".to_string();
             let block = &existing[from..to];
-            // The subdirectory of `hook install <dir>` is not part of being up to date.
+            // The subdirectory of `hook install <dir>` is not part of being up to date, and the
+            // limit is checked on its own.
+            const LIMIT: &[u8] = b"export GRAPHIFY_VIZ_NODE_LIMIT=\"${GRAPHIFY_VIZ_NODE_LIMIT:-";
+            let installed = block
+                .split(|&c| c == b'\n')
+                .find_map(|l| l.strip_prefix(LIMIT))
+                .map(|l| go_lossy(l).trim_end_matches(['}', '"']).to_string());
             let without_sub = |b: &[u8]| -> Vec<u8> {
                 b.split(|&c| c == b'\n')
-                    .filter(|l| !l.starts_with(b"_gfy_sub="))
+                    .filter(|l| !l.starts_with(b"_gfy_sub=") && !l.starts_with(LIMIT))
                     .collect::<Vec<_>>()
                     .join(&b'\n')
             };
-            if without_sub(block) != without_sub(hook_script(h, &self_, "").as_bytes()) {
+            if let Some(want) = viz
+                && installed.as_deref() != Some(want.to_string().as_str())
+            {
+                let has = installed.as_deref().unwrap_or("unset");
+                state += &format!(
+                    " (out of date: hook has limit {has}, .graphifyrc has {want}; run graphify hook install)"
+                );
+            } else if without_sub(block) != without_sub(hook_script(h, &self_, "", None).as_bytes())
+            {
                 state += " (out of date: run graphify hook install)";
             }
             if effective != hooks_dir {

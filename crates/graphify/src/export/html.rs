@@ -16,7 +16,8 @@ use crate::security::sanitize_label;
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
 pub(crate) const HTML_PAGE: &str = include_str!("graph.html");
 
-/// The most nodes the page draws one by one (upstream `MAX_NODES_FOR_VIZ`).
+/// The most nodes the vis-network page draws (upstream `MAX_NODES_FOR_VIZ`); above it, a
+/// higher limit selects the Canvas page.
 pub const MAX_NODES_FOR_VIZ: usize = 5000;
 
 /// From this many hyperedges on, the page starts with their hulls hidden (upstream
@@ -65,7 +66,7 @@ fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
 
-fn color(community: i64) -> String {
+pub(super) fn color(community: i64) -> String {
     format!("#{:06X}", COLORS[community.rem_euclid(10) as usize])
 }
 
@@ -85,7 +86,7 @@ pub(super) fn escape(s: &str) -> String {
 }
 
 /// The path from the output folder on, so the page does not hold the host's directories.
-fn title(out: &Path) -> String {
+pub(super) fn title(out: &Path) -> String {
     let parts: Vec<_> = out.iter().map(|p| p.to_string_lossy()).collect();
     let from = parts
         .iter()
@@ -266,6 +267,7 @@ fn render(
 }
 
 /// `export html`: over `limit` nodes, the page shows communities and the links between them.
+/// A graph over [`MAX_NODES_FOR_VIZ`] within a higher `limit` is the Canvas page.
 /// `hulls`: whether it starts with the hyperedges drawn; `None` decides by their number.
 pub fn html_from_json(
     json_path: &Path,
@@ -287,8 +289,7 @@ pub fn html_from_json(
         .map(|(&c, m)| (c, (v.community_name(c), m.len())))
         .collect();
 
-    // A graph with more nodes than the browser can draw is aggregated at any limit.
-    if v.nodes.len() > limit.min(MAX_NODES_FOR_VIZ) {
+    if v.nodes.len() > limit {
         let member: HashMap<&str, i64> = v
             .communities
             .iter()
@@ -307,11 +308,18 @@ pub fn html_from_json(
         if legend.len() <= 1 {
             return Ok(Html::Skipped);
         }
-        if legend.len() > MAX_NODES_FOR_VIZ {
+        let most = limit.max(MAX_NODES_FOR_VIZ);
+        if legend.len() > most {
             return Err(Error::Other(format!(
-                "graph has {} communities - too large for HTML viz (limit: {MAX_NODES_FOR_VIZ})",
+                "graph has {} communities - too large for HTML viz (limit: {most})",
                 legend.len()
             )));
+        }
+        // In one pass: a scan of the links for each community is quadratic.
+        let mut degrees: BTreeMap<i64, usize> = BTreeMap::new();
+        for &(a, b) in links.keys() {
+            *degrees.entry(a).or_default() += 1;
+            *degrees.entry(b).or_default() += 1;
         }
         let nodes: Vec<Node> = legend
             .iter()
@@ -322,7 +330,7 @@ pub fn html_from_json(
                 community_name: name.clone(),
                 source_file: String::new(),
                 file_type: String::new(),
-                degree: links.keys().filter(|(a, b)| *a == c || *b == c).count(),
+                degree: degrees.get(&c).copied().unwrap_or(0),
                 members: Some(*count),
                 lesson: None,
             })
@@ -363,11 +371,25 @@ pub fn html_from_json(
                 ]))
             })
             .collect();
-        render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
+        // More communities than the vis page draws, within the limit: their graph is the
+        // Canvas page, as upstream.
+        if nodes.len() > MAX_NODES_FOR_VIZ {
+            super::html_large::render_communities(
+                &v, &legend, &links, hyperedges, out, limit, hulls,
+            )?;
+        } else {
+            render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
+        }
         return Ok(Html::Aggregated {
             nodes: nodes.len(),
             edges: edges.len(),
         });
+    }
+
+    if v.nodes.len() > MAX_NODES_FOR_VIZ {
+        let lessons = load_overlay(json_path, None);
+        super::html_large::render(&v, &community, &lessons, None, out, limit, hulls)?;
+        return Ok(Html::Full);
     }
 
     let attr = |i: usize, k: &str| sanitize_label(&text(&v.nodes[i], k).unwrap_or_default());

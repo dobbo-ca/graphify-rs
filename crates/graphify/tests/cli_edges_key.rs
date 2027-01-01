@@ -70,13 +70,17 @@ fn null_links_reads_edges() {
     assert!(graphml.contains("<edge "), "{graphml}");
 }
 
+/// D-1321: a limit above 5000 selects the Canvas page, so it is not clamped; a small graph is
+/// the same page at either limit.
 #[test]
-fn a_clamped_node_limit_is_reported() {
+fn a_node_limit_above_5000_is_not_clamped() {
     let root = TempDir::new();
     let r = root.path();
     root.write("graphify-out/graph.json", GRAPH);
-    let run = ok_in(r, &["export", "html", "--node-limit", "6000"], &[]);
-    assert_eq!(run.stderr, "--node-limit 6000 clamped to 5000\n");
-    let run = ok_in(r, &["export", "html", "--node-limit", "5000"], &[]);
-    assert_eq!(run.stderr, "");
+    let page = |limit| {
+        let run = ok_in(r, &["export", "html", "--node-limit", limit], &[]);
+        assert_eq!(run.stderr, "");
+        read(&r.join("graphify-out/graph.html"))
+    };
+    assert_eq!(page("6000"), page("5000"));
 }

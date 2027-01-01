@@ -24,6 +24,7 @@ pub use client::Client;
 #[doc(hidden)]
 pub use client::request_body;
 pub use env::Env;
+pub use http::base64;
 
 /// Claude Opus 4.8 on Bedrock mantle (graphify-go bedrock.go:17).
 pub const MODEL: &str = "anthropic.claude-opus-4-8";

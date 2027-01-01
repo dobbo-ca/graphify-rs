@@ -318,6 +318,8 @@ pub(super) fn open(
     let out = build
         .arg("build")
         .arg(".")
+        // Only graph.json is kept.
+        .arg("--no-viz")
         .current_dir(&root)
         .env_remove("GRAPHIFY_OUT")
         .stdout(Stdio::null())

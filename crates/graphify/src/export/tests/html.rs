@@ -109,3 +109,106 @@ fn html_hulls_toggle_and_legend_groups() {
     assert!(html.contains("enableLegendGrouping(legendEl, toggleAllCommunities);"));
     assert!(html.contains(r"label.split(/\s+/, 2)"));
 }
+
+/// D-1321: over 5000 nodes within a higher limit the page is the Canvas one. No string of the
+/// graph is markup in it, and its script asks nothing of a network and parses no HTML.
+#[test]
+fn a_large_graph_within_the_limit_is_a_canvas_page() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let bad = "</script><img src=x onerror=alert(1)><!--@@payload@@";
+    let mut nodes: Vec<String> = (0..5000)
+        .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}","community":{}}}"#, i % 3))
+        .collect();
+    nodes.push(format!(
+        r#"{{"id":"{bad}","label":"{bad}","community":0,"community_name":"{bad}","source_file":"{bad}","file_type":"{bad}"}}"#
+    ));
+    fs::write(
+        p("graph.json"),
+        format!(
+            r#"{{"nodes":[{}],"links":[{{"source":"{bad}","target":"n1","relation":"{bad}","confidence":"{bad}"}}],
+            "hyperedges":[{{"id":"h","label":"{bad}","nodes":["{bad}","n1"]}}]}}"#,
+            nodes.join(",")
+        ),
+    )
+    .unwrap();
+    let out = p("graph.html");
+    let page = |limit| {
+        let done = html_from_json(&p("graph.json"), &p("none"), &out, limit, None).unwrap();
+        (done, fs::read_to_string(&out).unwrap())
+    };
+    let (done, html) = page(6000);
+    assert_eq!(done, Html::Full);
+    assert!(html.contains(r#"data-graphify-node-limit="6000""#));
+    assert!(html.contains("5,001 nodes &middot; 1 edges &middot; 3 communities"));
+    assert!(!html.contains("<img") && !html.contains("<!--"));
+    assert_eq!(html.matches("</script>").count(), 4);
+    assert!(html.contains(r"\u003c/script\u003e"));
+    for no in [
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacent",
+        "document.write",
+        "eval(",
+        "fetch(",
+        "XMLHttpRequest",
+        "WebSocket",
+        "sendBeacon",
+        "http://",
+        "https://",
+    ] {
+        assert!(!crate::export::HTML_LARGE_PAGE.contains(no), "{no}");
+    }
+
+    // The same graph at the default limit shows communities.
+    let (done, html) = page(5000);
+    assert!(matches!(done, Html::Aggregated { nodes: 3, .. }));
+    assert!(html.contains("vis-network"));
+}
+
+/// Upstream: over the limit with more than 5000 communities within it, the graph of the
+/// communities is the Canvas page. `hulls` off leaves its hyperedges out, as on any Canvas page.
+#[test]
+fn many_communities_within_the_limit_are_a_canvas_page() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let nodes: Vec<String> = (0..10_002)
+        .map(|i| format!(r#"{{"id":"n{i}","label":"n{i}","community":{}}}"#, i / 2))
+        .collect();
+    fs::write(
+        p("graph.json"),
+        format!(
+            r#"{{"nodes":[{}],"links":[{{"source":"n0","target":"n2","relation":"calls"}}],
+            "hyperedges":[{{"id":"h","label":"flow","nodes":["n0","n2","n4"]}}]}}"#,
+            nodes.join(",")
+        ),
+    )
+    .unwrap();
+    let out = p("graph.html");
+    let make = |limit, hulls| html_from_json(&p("graph.json"), &p("none"), &out, limit, hulls);
+    assert!(make(5000, None).is_err());
+    let want = Html::Aggregated {
+        nodes: 5001,
+        edges: 1,
+    };
+    assert_eq!(make(8000, None).unwrap(), want);
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains("5,001 nodes &middot; 1 edges &middot; 5,001 communities"));
+    assert!(page.contains(r#""count":2"#) && page.contains(r#""label":"flow""#));
+    make(8000, Some(false)).unwrap();
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains(r#""hyperedges":[]"#) && !page.contains(r#""label":"flow""#));
+    // The same for the graph itself.
+    make(20_000, Some(false)).unwrap();
+    let page = fs::read_to_string(&out).unwrap();
+    assert!(page.contains("10,002 nodes") && page.contains(r#""hyperedges":[]"#));
+}
+
+/// The script rings a stale lesson grey and dashed, and draws every hyperedge the page holds.
+#[test]
+fn the_canvas_script_marks_stale_lessons_and_draws_every_hyperedge() {
+    let page = crate::export::HTML_LARGE_PAGE;
+    assert!(page.contains("if (pass !== ((code & 4) ? 2 : status - 1)) continue;"));
+    assert!(page.contains("'#9ca3af'][pass]") && page.contains("pass === 2 ? [4, 4] : []"));
+    assert!(page.contains("h < meta.hyperedges.length; h++"));
+}

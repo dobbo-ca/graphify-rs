@@ -33,6 +33,16 @@ impl View {
     /// `labels` is `.graphify_labels.json`; a missing file leaves the names in graph.json.
     pub(super) fn load(json_path: &Path, labels: &Path) -> Result<View, Error> {
         let (top, rows, links) = read_graph(json_path)?;
+        View::from_rows(top, rows, links, labels)
+    }
+
+    /// [`View::load`] of a document already in parts.
+    pub(super) fn from_rows(
+        top: Row,
+        rows: Vec<Row>,
+        links: Vec<Row>,
+        labels: &Path,
+    ) -> Result<View, Error> {
         let flag = |k: &str| matches!(top.get(k), Some(Value::Bool(true)));
         let (directed, multigraph) = (flag("directed"), flag("multigraph"));
         let mut v = View {

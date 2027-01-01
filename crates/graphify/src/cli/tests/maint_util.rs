@@ -125,6 +125,9 @@ pub(crate) fn uninstall_ok(root: &Path) -> String {
 /// `hook_status(root)`, fatal on error; what it printed (Go's `captureStdout`).
 pub(crate) fn status_ok(root: &Path) -> String {
     let mut out = Vec::<u8>::new();
-    must("hookStatus", super::hook_status(root, &mut out));
+    must(
+        "hookStatus",
+        super::hook_status(root, &mut out, &mut std::io::sink()),
+    );
     text(out)
 }
