@@ -5,22 +5,23 @@
 //! The server answers requests only: it sends no notifications and takes no requests of its
 //! own, so there is no GET stream, no resumability and no JSON-RPC batch.
 //!
-//! One thread reads each connection; one thread owns the [`McpServer`] (it holds `Rc`s) and
-//! answers the messages in turn.
+//! One thread reads each connection and answers what needs no graph. One thread owns the
+//! [`McpServer`] (it holds `Rc`s) and answers the other messages in turn.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::ffi::OsString;
 use std::hash::BuildHasher;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use gostd::json::{Encoder, Value, unmarshal, unmarshal_into};
+use gostd::json::{Encoder, RawMessage, Value, unmarshal, unmarshal_into};
 use gostd::strings::trim_space;
 
 use super::{Args, McpServer, RpcRequest, RpcResponse};
@@ -32,6 +33,12 @@ const MAX_HEADERS: usize = 100;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// The SDK's limit on a message.
 const MAX_BODY: usize = 4 * 1024 * 1024;
+/// The limit without a session, where only `initialize` is taken.
+const MAX_FIRST_BODY: usize = 64 * 1024;
+/// The values of a message: each one costs far more memory decoded than its bytes.
+const MAX_VALUES: usize = 10_000;
+/// The threads that may wait for a refused connection to close.
+const MAX_REFUSING: usize = 16;
 const SSE: &str = "text/event-stream";
 const JSON: &str = "application/json";
 /// The revisions a client can ask for over HTTP; the last one answers any other.
@@ -47,10 +54,23 @@ pub(super) struct HttpOptions {
     pub stateless: bool,
     /// `None` keeps idle sessions.
     pub session_timeout: Option<Duration>,
-    /// The time to read one request, and again to write its answer.
+    /// The time to wait for a request and read its head.
+    pub head_timeout: Duration,
+    /// The time to read a body, and again to write an answer.
     pub io_timeout: Duration,
+    /// The time a tool call runs before its loops stop.
+    pub work_timeout: Duration,
+    /// The time a connection waits for an answer, the queue included.
+    pub request_timeout: Duration,
+    /// The bytes of all bodies read and not yet answered.
+    pub max_in_flight: usize,
+    /// The connections of one address; below `max_connections`.
+    pub max_per_peer: usize,
     pub max_connections: usize,
     pub max_sessions: usize,
+    /// Makes the graph thread slow.
+    #[cfg(test)]
+    pub delay: Duration,
 }
 
 impl Default for HttpOptions {
@@ -63,25 +83,41 @@ impl Default for HttpOptions {
             json_response: false,
             stateless: false,
             session_timeout: Some(Duration::from_secs(3600)),
+            head_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(30),
+            work_timeout: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(60),
+            max_in_flight: 4 * MAX_BODY,
+            max_per_peer: 32,
             max_connections: 64,
             max_sessions: 1024,
+            #[cfg(test)]
+            delay: Duration::ZERO,
         }
     }
 }
 
 /// The HTTP flags of `serve`: `None` for stdio, and the arguments left for the graph path.
 pub(super) fn parse_http_args(
-    args: Vec<String>,
-    env_key: Option<String>,
+    args: &[OsString],
+    env_key: Option<OsString>,
 ) -> Result<(Option<HttpOptions>, Vec<String>), super::Error> {
     let err = |m: String| super::Error::Msg(m);
+    // A key that cannot be compared with a header must not turn into no key.
+    let key_text = |v: &std::ffi::OsStr, from: &str| {
+        let v = v.to_str().map(|v| trim_space(v).to_string());
+        v.filter(|v| !v.is_empty())
+            .ok_or_else(|| err(format!("serve: {from} is blank or not UTF-8")))
+    };
     let mut opts = HttpOptions::default();
     let mut http = false;
-    let mut key = env_key;
+    // The first flag that means nothing without `--transport http`.
+    let mut only_http = None;
+    let mut key = None;
     let mut rest = Vec::new();
-    let mut args = args.into_iter();
-    while let Some(a) = args.next() {
+    let mut args = args.iter();
+    while let Some(raw) = args.next() {
+        let a = go_lossy(raw.as_encoded_bytes());
         let (name, inline) = match a.split_once('=') {
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
             _ => (a.as_str(), None),
@@ -90,8 +126,13 @@ pub(super) fn parse_http_args(
             "--json-response" if inline.is_none() => opts.json_response = true,
             "--stateless" if inline.is_none() => opts.stateless = true,
             "--transport" | "--host" | "--port" | "--api-key" | "--path" | "--session-timeout" => {
+                // The value as given, for the key.
+                let next = match &inline {
+                    Some(_) => None,
+                    None => args.next(),
+                };
                 let v = inline
-                    .or_else(|| args.next())
+                    .or_else(|| next.map(|v| go_lossy(v.as_encoded_bytes())))
                     .ok_or_else(|| err(format!("serve: {name} needs a value")))?;
                 let bad = || err(format!("serve: invalid {name} value"));
                 match name {
@@ -100,7 +141,12 @@ pub(super) fn parse_http_args(
                     "--transport" => return Err(bad()),
                     "--host" => opts.host = v,
                     "--port" => opts.port = v.parse().map_err(|_| bad())?,
-                    "--api-key" => key = Some(v),
+                    "--api-key" => {
+                        if next.unwrap_or(raw).to_str().is_none() {
+                            return Err(err("serve: --api-key is not UTF-8".to_string()));
+                        }
+                        key = Some(key_text(v.as_ref(), "--api-key")?);
+                    }
                     "--path" if v.starts_with('/') => opts.path = v,
                     "--path" => return Err(bad()),
                     _ => {
@@ -112,11 +158,20 @@ pub(super) fn parse_http_args(
                     }
                 }
             }
-            _ => rest.push(a),
+            _ => {
+                rest.push(a);
+                continue;
+            }
+        }
+        if name != "--transport" {
+            only_http.get_or_insert_with(|| name.to_string());
         }
     }
     if !http {
-        return Ok((None, rest));
+        return match only_http {
+            Some(name) => Err(err(format!("serve: {name} needs --transport http"))),
+            None => Ok((None, rest)),
+        };
     }
     // A mistyped `--api-key` must not be read as a graph path and start an open server.
     let mut skip = false;
@@ -127,24 +182,47 @@ pub(super) fn parse_http_args(
         }
         skip = !skip && a == "--graph";
     }
-    opts.api_key = key
-        .map(|k| trim_space(&k).to_string())
-        .filter(|k| !k.is_empty());
+    opts.api_key = match (key, env_key) {
+        (Some(k), _) => Some(k),
+        (None, Some(env)) => Some(key_text(&env, "GRAPHIFY_API_KEY")?),
+        (None, None) => None,
+    };
     Ok((Some(opts), rest))
 }
 
-/// One message for the thread that owns the graphs, and where its answer goes.
-type Job = (Vec<u8>, Sender<Option<RpcResponse>>);
+/// One message for the thread that owns the graphs.
+struct Job {
+    message: Vec<u8>,
+    reply: Sender<Option<RpcResponse>>,
+    /// Set when nobody waits for the answer.
+    cancelled: Arc<AtomicBool>,
+    deadline: Instant,
+    /// Counts the message against the limit until it is dropped.
+    _held: Held,
+}
+
+/// A session in use: it does not expire while a request of it runs.
+struct Session {
+    used: Instant,
+    running: usize,
+}
 
 struct Shared {
     opts: HttpOptions,
     /// The `Host` values taken; `None` on a wildcard bind, which takes any.
     hosts: Option<Vec<String>>,
-    /// Session id to its last use.
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, Session>>,
     ids: (RandomState, RandomState, AtomicUsize),
-    open: AtomicUsize,
+    /// Open connections by address.
+    peers: Mutex<HashMap<IpAddr, usize>>,
+    refusing: AtomicUsize,
+    in_flight: AtomicUsize,
     jobs: Sender<Job>,
+}
+
+/// A poisoned lock still guards a whole map.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(super) struct Server {
@@ -172,15 +250,25 @@ impl Server {
         });
         let (jobs, queue) = channel();
         let graph = graph.to_path_buf();
+        let work = opts.work_timeout;
+        #[cfg(test)]
+        let delay = opts.delay;
         std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
-            .spawn(move || answer(&graph, &queue))?;
+            .spawn(move || {
+                answer(&graph, &queue, work, || {
+                    #[cfg(test)]
+                    std::thread::sleep(delay);
+                });
+            })?;
         let shared = Arc::new(Shared {
             opts,
             hosts,
             sessions: Mutex::default(),
             ids: Default::default(),
-            open: AtomicUsize::new(0),
+            peers: Mutex::default(),
+            refusing: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             jobs,
         });
         Ok(Server { listener, shared })
@@ -201,47 +289,113 @@ impl Server {
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
+            let Ok(ip) = stream.peer_addr().map(|a| a.ip()) else {
+                continue;
+            };
             let shared = Arc::clone(&self.shared);
-            if shared.open.fetch_add(1, Ordering::SeqCst) >= shared.opts.max_connections {
-                shared.open.fetch_sub(1, Ordering::SeqCst);
-                // Short enough to fit the send buffer: the accept loop does not wait.
-                let mut conn = Conn::new(stream, Duration::from_millis(100));
-                let _ = Response::error(503, "Too many connections").write(&mut conn, true);
+            let admitted = {
+                let mut peers = lock(&shared.peers);
+                let open: usize = peers.values().sum();
+                let mine = peers.get(&ip).copied().unwrap_or(0);
+                let admit = open < shared.opts.max_connections && mine < shared.opts.max_per_peer;
+                if admit {
+                    peers.insert(ip, mine + 1);
+                }
+                admit
+            };
+            if !admitted {
+                refuse(shared, stream);
                 continue;
             }
-            let slot = Slot(shared);
+            let slot = Slot(shared, ip);
             // A refused spawn drops the slot and the stream.
             let _ = std::thread::Builder::new().spawn(move || serve_connection(&slot.0, stream));
         }
     }
 }
 
-/// A connection's place under the cap, given back however its thread ends.
-struct Slot(Arc<Shared>);
+/// Answers 503 to a connection over a cap, on a thread of its own: it has to take what the peer
+/// sends before it closes, or the answer is lost. Past [`MAX_REFUSING`] such threads it drops.
+fn refuse(shared: Arc<Shared>, stream: TcpStream) {
+    if shared.refusing.fetch_add(1, Ordering::SeqCst) >= MAX_REFUSING {
+        shared.refusing.fetch_sub(1, Ordering::SeqCst);
+        return;
+    }
+    let done = Arc::clone(&shared);
+    let spawned = std::thread::Builder::new().spawn(move || {
+        let mut conn = Conn::new(stream, Duration::from_secs(1));
+        if Response::error(503, "Too many connections")
+            .write(&mut conn, true)
+            .is_ok()
+        {
+            conn.close(Duration::from_secs(1));
+        }
+        done.refusing.fetch_sub(1, Ordering::SeqCst);
+    });
+    if spawned.is_err() {
+        shared.refusing.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A connection's place under the caps, given back however its thread ends.
+struct Slot(Arc<Shared>, IpAddr);
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.open.fetch_sub(1, Ordering::SeqCst);
+        let mut peers = lock(&self.0.peers);
+        if let Some(n) = peers.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                peers.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// Body bytes counted against `max_in_flight` until this drops.
+struct Held(Arc<Shared>, usize);
+
+impl Held {
+    fn grow(&mut self, more: usize) -> Result<(), Fail> {
+        self.1 += more;
+        let before = self.0.in_flight.fetch_add(more, Ordering::SeqCst);
+        if before + more > self.0.opts.max_in_flight {
+            return Err(Fail::Status(503));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(self.1, Ordering::SeqCst);
     }
 }
 
 /// Owns the graphs and answers one message at a time.
 // ponytail: one tool call runs at a time, as upstream's event loop does; a pool of servers if a
 // team needs more.
-fn answer(graph: &Path, queue: &Receiver<Job>) {
+fn answer(graph: &Path, queue: &Receiver<Job>, work: Duration, slow: impl Fn()) {
     let open = || {
         let mut server = McpServer::open(graph);
         server.restrict_to_launch_root();
         server
     };
     let mut server = open();
-    for (message, reply) in queue {
-        match catch_unwind(AssertUnwindSafe(|| server.handle(&message))) {
+    for job in queue {
+        if job.cancelled.load(Ordering::SeqCst) || Instant::now() >= job.deadline {
+            continue;
+        }
+        slow();
+        let limit = Instant::now() + work;
+        crate::deadline::set(Some(limit.min(job.deadline)));
+        match catch_unwind(AssertUnwindSafe(|| server.handle(&job.message))) {
             // A closed receiver is a client that left.
-            Ok(response) => drop(reply.send(response)),
+            Ok(response) => drop(job.reply.send(response)),
             // `reply` drops, which answers 500; the server may hold a half-done state.
             Err(_) => server = open(),
         }
+        crate::deadline::set(None);
     }
 }
 
@@ -258,6 +412,26 @@ impl Conn {
             stream,
             deadline: Instant::now() + time,
         }
+    }
+
+    /// Ends the sending side and takes what the peer still sends: closing with unread input
+    /// resets the connection, and the answer can be lost.
+    fn close(&mut self, time: Duration) {
+        let _ = self.stream.shutdown(Shutdown::Write);
+        self.deadline = Instant::now() + time;
+        let _ = io::copy(&mut self.take(2 * MAX_BODY as u64), &mut io::sink());
+    }
+
+    /// Whether the peer closed: looks at the socket without waiting.
+    fn left_by_peer(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let gone = match self.stream.peek(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => e.kind() != io::ErrorKind::WouldBlock,
+        };
+        self.stream.set_nonblocking(false).is_err() || gone
     }
 
     fn left(&self) -> io::Result<Option<Duration>> {
@@ -453,6 +627,7 @@ fn read_head(r: &mut impl BufRead) -> Result<Head, Fail> {
         let single = [
             "host",
             "content-length",
+            "transfer-encoding",
             "content-type",
             "authorization",
             "x-api-key",
@@ -471,22 +646,35 @@ fn read_head(r: &mut impl BufRead) -> Result<Head, Fail> {
     })
 }
 
-/// The body length the head states; no transfer coding is taken.
-fn body_length(head: &Head) -> Result<usize, Fail> {
-    if head.get("transfer-encoding").is_some() {
-        return Err(Fail::Status(501));
+/// How the head says the body ends.
+#[derive(Clone, Copy)]
+enum Framing {
+    Length(usize),
+    Chunked,
+}
+
+/// `chunked` and a length are the only framings; never both.
+fn framing(head: &Head) -> Result<Framing, Fail> {
+    if let Some(coding) = head.get("transfer-encoding") {
+        if !coding.eq_ignore_ascii_case("chunked") {
+            return Err(Fail::Status(501));
+        }
+        if head.http_10 || head.get("content-length").is_some() {
+            return Err(Fail::Status(400));
+        }
+        return Ok(Framing::Chunked);
     }
     let Some(v) = head.get("content-length") else {
         return match head.method.as_str() {
             "POST" => Err(Fail::Status(411)),
-            _ => Ok(0),
+            _ => Ok(Framing::Length(0)),
         };
     };
     if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
         return Err(Fail::Status(400));
     }
     match v.parse() {
-        Ok(n) if n <= MAX_BODY => Ok(n),
+        Ok(n) if n <= MAX_BODY => Ok(Framing::Length(n)),
         _ => Err(Fail::Status(413)),
     }
 }
@@ -575,11 +763,10 @@ fn check(shared: &Shared, head: &Head) -> Result<(), Response> {
 
 impl Shared {
     /// The sessions without the expired ones.
-    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
-        // A poisoned map is still a map of ids.
-        let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
+        let mut s = lock(&self.sessions);
         if let Some(t) = self.opts.session_timeout {
-            s.retain(|_, used| used.elapsed() < t);
+            s.retain(|_, s| s.running > 0 || s.used.elapsed() < t);
         }
         s
     }
@@ -595,69 +782,73 @@ impl Shared {
         );
         let mut sessions = self.sessions();
         while sessions.len() >= self.opts.max_sessions.max(1) {
-            let oldest = sessions.iter().min_by_key(|s| s.1).map(|s| s.0.clone());
+            let oldest = sessions
+                .iter()
+                .min_by_key(|(_, s)| (s.running > 0, s.used))
+                .map(|s| s.0.clone());
             let Some(oldest) = oldest else { break };
             sessions.remove(&oldest);
         }
-        sessions.insert(id.clone(), Instant::now());
+        let used = Instant::now();
+        sessions.insert(id.clone(), Session { used, running: 0 });
         id
     }
 
-    /// The response to one request whose head passed [`check`].
-    fn respond(&self, head: &Head, body: Vec<u8>) -> Response {
+    /// The response to one request whose head passed [`check`]; `None` when the client left.
+    fn respond(
+        &self,
+        sid: Option<&str>,
+        method: &str,
+        body: Vec<u8>,
+        held: Held,
+        left: &dyn Fn() -> bool,
+    ) -> Option<Response> {
         let stateful = !self.opts.stateless;
-        let sid = head.get("mcp-session-id").filter(|_| stateful);
-        if let Some(id) = sid {
-            let mut sessions = self.sessions();
-            let Some(used) = sessions.get_mut(id) else {
-                return Response::error(404, "Session not found");
-            };
-            *used = Instant::now();
-        }
-        if head.method == "DELETE" {
-            return match sid {
+        if method == "DELETE" {
+            return Some(match sid {
                 Some(id) => {
                     self.sessions().remove(id);
                     Response::empty(200)
                 }
                 None => Response::error(400, "Bad Request: Missing session ID"),
-            };
+            });
         }
-        let Ok(message) = unmarshal::<RpcRequest>(&body) else {
-            return Response::rpc_error(400, -32700, "Parse error");
+        if values(&body) > MAX_VALUES {
+            return Some(Response::error(400, "Validation error"));
+        }
+        // Only the envelope, undecoded: nothing of `params` is built here.
+        let (Ok(message), Ok(outcome)) =
+            (unmarshal::<RpcRequest>(&body), unmarshal::<Outcome>(&body))
+        else {
+            return Some(Response::rpc_error(400, -32700, "Parse error"));
         };
-        let mut members = Args::new();
-        if unmarshal_into(&body, &mut members).is_err() {
-            return Response::rpc_error(400, -32700, "Parse error");
-        }
-        let answers = members.contains_key("result") || members.contains_key("error");
-        if message.method.is_empty() && !(answers && members.contains_key("id")) {
-            return Response::error(400, "Validation error");
+        let answers = !outcome.result.0.is_empty() || !outcome.error.0.is_empty();
+        if message.method.is_empty() && !(answers && !message.id.0.is_empty()) {
+            return Some(Response::error(400, "Validation error"));
         }
         let request = !message.method.is_empty() && !message.id.0.is_empty();
         let initialize = request && message.method == "initialize";
         if stateful && sid.is_none() && !initialize {
-            return Response::error(400, "Bad Request: Missing session ID");
+            return Some(Response::error(400, "Bad Request: Missing session ID"));
         }
         // A notification, or a client's response: nothing to answer.
         if !request {
-            return Response::empty(202);
+            return Some(Response::empty(202));
         }
-        let (reply, answered) = channel();
-        let response = self
-            .jobs
-            .send((body, reply))
-            .ok()
-            .and_then(|()| answered.recv().ok());
-        let Some(Some(mut response)) = response else {
-            return Response::rpc_error(500, -32603, "Internal error");
+        let internal = || Response::rpc_error(500, -32603, "Internal error");
+        let mut response = match super::static_reply(&message) {
+            Some(response) => response,
+            None => match self.ask(body, held, left)? {
+                Ok(response) => response,
+                Err(refused) => return Some(refused),
+            },
         };
         if initialize {
             negotiate(&mut response, &message);
         }
         let mut json = Vec::new();
         if Encoder::new(&mut json).encode(&response).is_err() {
-            return Response::rpc_error(500, -32603, "Internal error");
+            return Some(internal());
         }
         let mut out = Response::empty(200);
         if self.opts.json_response {
@@ -674,8 +865,73 @@ impl Shared {
             let id = sid.map_or_else(|| self.new_session(), str::to_string);
             out.headers.push(("mcp-session-id", id));
         }
-        out
+        Some(out)
     }
+
+    /// Queues `body` for the graph thread and waits for its answer; `None` when the client left,
+    /// `Err` with the response when there is no answer.
+    fn ask(
+        &self,
+        message: Vec<u8>,
+        held: Held,
+        left: &dyn Fn() -> bool,
+    ) -> Option<Result<RpcResponse, Response>> {
+        let internal = || Response::rpc_error(500, -32603, "Internal error");
+        let (reply, answered) = channel();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let deadline = Instant::now() + self.opts.request_timeout;
+        let job = Job {
+            message,
+            reply,
+            cancelled: Arc::clone(&cancelled),
+            deadline,
+            _held: held,
+        };
+        if self.jobs.send(job).is_err() {
+            return Some(Err(internal()));
+        }
+        loop {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            match answered.recv_timeout(wait.min(Duration::from_millis(100))) {
+                Ok(response) => return Some(response.ok_or_else(internal)),
+                Err(RecvTimeoutError::Disconnected) => return Some(Err(internal())),
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            let gone = left();
+            if gone || Instant::now() >= deadline {
+                cancelled.store(true, Ordering::SeqCst);
+                return (!gone).then(|| Err(Response::error(503, "Request timed out")));
+            }
+        }
+    }
+}
+
+/// The members that make a message a response.
+#[derive(Default)]
+struct Outcome {
+    result: RawMessage,
+    error: RawMessage,
+}
+
+gostd::json_fields!(decode Outcome, "main.rpcOutcome", {
+    result => "result",
+    error => "error",
+});
+
+/// The objects, lists and elements of a JSON text, roughly: the brackets and commas outside its
+/// strings.
+fn values(json: &[u8]) -> usize {
+    let (mut count, mut in_string, mut escaped) = (0, false, false);
+    for &b in json {
+        if in_string {
+            in_string = escaped || b != b'"';
+            escaped = !escaped && b == b'\\';
+        } else {
+            in_string = b == b'"';
+            count += usize::from(matches!(b, b'{' | b'[' | b','));
+        }
+    }
+    count
 }
 
 /// Answers `initialize` with the client's revision when this transport knows it, as the SDK.
@@ -694,11 +950,11 @@ fn negotiate(response: &mut RpcResponse, request: &RpcRequest) {
 }
 
 /// Reads requests until the peer closes, a request is refused or the time runs out.
-fn serve_connection(shared: &Shared, stream: TcpStream) {
-    let time = shared.opts.io_timeout;
-    let mut conn = BufReader::new(Conn::new(stream, time));
+fn serve_connection(shared: &Arc<Shared>, stream: TcpStream) {
+    let (head_time, time) = (shared.opts.head_timeout, shared.opts.io_timeout);
+    let mut conn = BufReader::new(Conn::new(stream, head_time));
     loop {
-        conn.get_mut().deadline = Instant::now() + time;
+        conn.get_mut().deadline = Instant::now() + head_time;
         // A connection closed or idle between requests gets no answer.
         match conn.fill_buf() {
             Ok(b) if !b.is_empty() => {}
@@ -717,39 +973,133 @@ fn serve_connection(shared: &Shared, stream: TcpStream) {
             return;
         }
         if close {
-            // Closing with unread input resets the connection and can lose the answer.
-            let _ = out.stream.shutdown(std::net::Shutdown::Write);
-            out.deadline = Instant::now() + time.min(Duration::from_secs(1));
-            let _ = io::copy(&mut out.take(2 * MAX_BODY as u64), &mut io::sink());
+            out.close(time.min(Duration::from_secs(1)));
             return;
         }
     }
 }
 
+/// A chunked body of at most `limit` bytes; trailers are read and dropped.
+fn read_chunked(
+    conn: &mut BufReader<Conn>,
+    limit: usize,
+    held: &mut Held,
+) -> Result<Vec<u8>, Fail> {
+    let mut body = Vec::new();
+    loop {
+        let line = read_line(conn, 400)?;
+        // A chunk extension after `;` means nothing here.
+        let digits = line.split(|&b| b == b';').next().unwrap_or_default();
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(Fail::Status(400));
+        }
+        let size = std::str::from_utf8(digits)
+            .ok()
+            .and_then(|d| usize::from_str_radix(d, 16).ok())
+            .filter(|&n| n <= limit - body.len())
+            .ok_or(Fail::Status(413))?;
+        if size == 0 {
+            break;
+        }
+        held.grow(size)?;
+        read_exactly(conn, size, &mut body)?;
+        if !read_line(conn, 400)?.is_empty() {
+            return Err(Fail::Status(400));
+        }
+    }
+    for _ in 0..=MAX_HEADERS {
+        if read_line(conn, 431)?.is_empty() {
+            return Ok(body);
+        }
+    }
+    Err(Fail::Status(431))
+}
+
+/// Appends the next `length` bytes of the connection to `body`.
+fn read_exactly(conn: &mut BufReader<Conn>, length: usize, body: &mut Vec<u8>) -> Result<(), Fail> {
+    if conn.take(length as u64).read_to_end(body)? < length {
+        return Err(Fail::Gone);
+    }
+    Ok(())
+}
+
 /// Reads one request and makes its response, and says if the connection then closes.
-fn exchange(shared: &Shared, conn: &mut BufReader<Conn>) -> Result<(Response, bool), Fail> {
+fn exchange(shared: &Arc<Shared>, conn: &mut BufReader<Conn>) -> Result<(Response, bool), Fail> {
     let head = read_head(conn)?;
-    let length = body_length(&head)?;
-    // Before the body: an unknown caller does not get 4 MiB of memory.
+    let framing = framing(&head)?;
+    // Before the body: an unknown caller does not get memory.
     if let Err(refused) = check(shared, &head) {
         return Ok((refused, true));
     }
+    let sid = head
+        .get("mcp-session-id")
+        .filter(|_| !shared.opts.stateless);
+    let _running = match sid {
+        Some(id) => match Running::start(shared, id) {
+            Some(running) => Some(running),
+            None => return Ok((Response::error(404, "Session not found"), true)),
+        },
+        None => None,
+    };
+    let limit = match sid {
+        None if !shared.opts.stateless => MAX_FIRST_BODY,
+        _ => MAX_BODY,
+    };
+    let mut held = Held(Arc::clone(shared), 0);
+    if let Framing::Length(n) = framing {
+        if n > limit {
+            return Err(Fail::Status(413));
+        }
+        held.grow(n)?;
+    }
+    conn.get_mut().deadline = Instant::now() + shared.opts.io_timeout;
     if head
         .get("expect")
         .is_some_and(|e| e.eq_ignore_ascii_case("100-continue"))
     {
         conn.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n")?;
     }
-    let mut body = Vec::new();
-    conn.take(length as u64).read_to_end(&mut body)?;
-    if body.len() < length {
-        return Err(Fail::Gone);
-    }
+    let body = match framing {
+        Framing::Length(n) => {
+            let mut body = Vec::new();
+            read_exactly(conn, n, &mut body)?;
+            body
+        }
+        Framing::Chunked => read_chunked(conn, limit, &mut held)?,
+    };
     let close = head.http_10
         || head
             .get("connection")
             .is_some_and(|c| c.eq_ignore_ascii_case("close"));
-    Ok((shared.respond(&head, body), close))
+    // Bytes of a next request that are already here show a client that still waits.
+    let more = !conn.buffer().is_empty();
+    let stream = conn.get_ref();
+    let left = || !more && stream.left_by_peer();
+    match shared.respond(sid, &head.method, body, held, &left) {
+        Some(response) => Ok((response, close)),
+        None => Err(Fail::Gone),
+    }
+}
+
+/// A request of a session while it runs.
+struct Running<'a>(&'a Shared, &'a str);
+
+impl<'a> Running<'a> {
+    /// `None` when there is no such session.
+    fn start(shared: &'a Shared, id: &'a str) -> Option<Running<'a>> {
+        shared.sessions().get_mut(id)?.running += 1;
+        Some(Running(shared, id))
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // Gone after a DELETE.
+        if let Some(s) = lock(&self.0.sessions).get_mut(self.1) {
+            s.running -= 1;
+            s.used = Instant::now();
+        }
+    }
 }
 
 /// `serve --transport http`: binds, says where on `stderr`, and serves until the process ends.

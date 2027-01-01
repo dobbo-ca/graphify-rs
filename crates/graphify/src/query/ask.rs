@@ -537,7 +537,10 @@ fn compute_idf<'t>(g: &Graph, terms: &'t [String]) -> HashMap<&'t str, f64> {
         n = 1.0;
     }
     let mut df: HashMap<&str, i64> = terms.iter().map(|t| (t.as_str(), 0)).collect();
-    for nd in &g.nodes {
+    for (i, nd) in g.nodes.iter().enumerate() {
+        if i % 256 == 0 && crate::deadline::passed() {
+            break;
+        }
         let norm = norm_label(nd);
         for (t, d) in df.iter_mut() {
             if norm.contains(*t) {
@@ -652,12 +655,13 @@ fn path_weight(n: &Node, keep_tests: bool, keep_docs: bool) -> f64 {
 /// the words as typed.
 fn split_words(g: &Graph, terms: &[String]) -> Vec<String> {
     let held = |t: &str| {
-        g.nodes.iter().any(|n| {
-            norm_label(n).contains(t)
-                || fold(&n.source_file).contains(t)
-                || attributes_text(n).contains(t)
-                || fold(&n.id) == t
-        })
+        crate::deadline::passed()
+            || g.nodes.iter().any(|n| {
+                norm_label(n).contains(t)
+                    || fold(&n.source_file).contains(t)
+                    || attributes_text(n).contains(t)
+                    || fold(&n.id) == t
+            })
     };
     terms
         .iter()
@@ -723,7 +727,10 @@ pub(super) fn score_query(g: &Graph, terms: &[String], query: Option<(&str, bool
     // shorter label, id
     let mut best: HashMap<&str, (f64, usize, usize, &str)> = HashMap::new();
     let mut out = Vec::new();
-    for nd in &g.nodes {
+    for (i, nd) in g.nodes.iter().enumerate() {
+        if i % 256 == 0 && crate::deadline::passed() {
+            break;
+        }
         let norm = norm_label(nd);
         let bare = norm.trim_end_matches(['(', ')']);
         let source = fold(&nd.source_file);

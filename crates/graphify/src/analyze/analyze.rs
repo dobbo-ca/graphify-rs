@@ -422,7 +422,7 @@ pub fn import_cycles(g: &Graph, max_len: i64, top_n: i64) -> Vec<Cycle> {
     let full = |found: usize| found as i64 >= top_n;
     for len in 2..=longest {
         for start in 0..n {
-            if full(cycles.len()) {
+            if full(cycles.len()) || crate::deadline::passed() {
                 return cycles;
             }
             if size[comp[start] as usize] < len {
@@ -459,8 +459,11 @@ pub fn import_cycles(g: &Graph, max_len: i64, top_n: i64) -> Vec<Cycle> {
             // index) frames; when a frame is exhausted the parent un-marks it (`path.pop`,
             // `visited = false`). Neighbours are scanned in `adj` order.
             let mut frames: Vec<(usize, usize)> = vec![(start, 0)];
+            let mut steps = 0u32;
             while let Some(&(cur, i)) = frames.last() {
-                if full(cycles.len()) {
+                // Not every step: a step is a few instructions.
+                steps = steps.wrapping_add(1);
+                if full(cycles.len()) || steps.is_multiple_of(1024) && crate::deadline::passed() {
                     return cycles;
                 }
                 if i == adj[cur].len() {

@@ -12,8 +12,8 @@ use gostd::json::{RawMessage, Value, marshal, unmarshal};
 use gostd::strings::trim_space;
 
 use super::{
-    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, commit_line,
-    explain_error, max_contexts, tool_defs,
+    Args, MAX_CONTEXTS, MCP_PROTOCOL_VERSION, McpServer, RpcRequest, RpcResponse, clamp_args,
+    commit_line, explain_error, max_contexts, tool_defs,
 };
 use crate::query;
 use crate::testutil::TempDir;
@@ -1227,4 +1227,65 @@ fn test_max_contexts_env() {
     ] {
         assert_eq!(max_contexts(env), want, "{env:?}");
     }
+}
+
+#[test]
+fn test_clamp_network_args() {
+    let words = "w ".repeat(200);
+    let mut a = args(&[
+        ("max_cycle_length", n(1e18)),
+        ("top_n", s("999999999")),
+        ("token_budget", n(1e12)),
+        ("max_hops", n(3.0)),
+        ("question", s(&words)),
+        ("label", s(&"é".repeat(5000))),
+        ("seeds", Value::Array(vec![s("x"); 500])),
+    ]);
+    clamp_args(&mut a);
+    assert_eq!(a["max_cycle_length"], n(20.0));
+    assert_eq!(a["top_n"], n(100.0));
+    assert_eq!(a["token_budget"], n(100_000.0));
+    assert_eq!(a["max_hops"], n(3.0));
+    let text = |k: &str| match &a[k] {
+        Value::String(v) => v.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(text("question").split(' ').count(), 64);
+    assert_eq!(text("label").len(), 1024);
+    assert!(matches!(&a["seeds"], Value::Array(v) if v.len() == 32));
+}
+
+#[test]
+fn test_pr_cwd_ignores_the_root_marker_for_a_network_client() {
+    let dir = TempDir::new();
+    let graph = dir.write("root/graphify-out/graph.json", SERVE_GRAPH.as_bytes());
+    let outside = dir.write("outside/x", b"x");
+    let outside = outside.parent().unwrap().canonicalize().unwrap();
+    dir.write(
+        "root/graphify-out/.graphify_root",
+        outside.to_str().unwrap().as_bytes(),
+    );
+    let mut server = McpServer::open(&graph);
+    assert_eq!(server.gh_cwd(&args(&[])), Ok(Some(outside)));
+    server.restrict_to_launch_root();
+    let root = dir.path().join("root").canonicalize().unwrap();
+    assert_eq!(server.gh_cwd(&args(&[])), Ok(Some(root)));
+}
+
+#[test]
+fn test_loops_stop_at_the_deadline() {
+    let dir = TempDir::new();
+    let p = dir.write(
+        "graph.json",
+        br#"{"directed":true,"nodes":[{"id":"a","label":"a","source_file":"a.py"},{"id":"b","label":"b","source_file":"b.py"}],
+        "links":[{"source":"a","target":"b","relation":"imports_from"},{"source":"b","target":"a","relation":"imports_from"}]}"#,
+    );
+    let server = McpServer::open(&p);
+    let cycles = || server.tool_import_cycles(&args(&[]));
+    let ask = || server.tool_query_graph(&args(&[("question", s("alpha a b"))]));
+    assert!(cycles().starts_with("Import cycles (1 found)"));
+    crate::deadline::set(Some(std::time::Instant::now()));
+    assert_eq!(cycles(), "No circular import dependencies detected.");
+    assert_eq!(ask(), "No matching nodes found.");
+    crate::deadline::set(None);
 }

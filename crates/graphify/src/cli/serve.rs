@@ -39,6 +39,83 @@ fn max_contexts(env: Option<&str>) -> usize {
         })
 }
 
+/// The largest GRAPH_REPORT.md a network client is sent.
+const MAX_REPORT: u64 = 4 * 1024 * 1024;
+
+/// The limits of a `tools/call` from the network: numbers, then the length of a string, the words
+/// of `question` and the entries of a list.
+const MAX_NUMBERS: [(&str, i64); 4] = [
+    ("max_cycle_length", 20),
+    ("top_n", 100),
+    ("token_budget", 100_000),
+    ("max_hops", 64),
+];
+const MAX_TEXT: usize = 1024;
+const MAX_WORDS: usize = 64;
+const MAX_ITEMS: usize = 32;
+
+/// Cuts the work a network client can ask for down to the limits above.
+fn clamp_args(args: &mut Args) {
+    let cut = |s: &mut String| s.truncate(s.floor_char_boundary(MAX_TEXT));
+    for value in args.values_mut() {
+        match value {
+            Value::String(s) => cut(s),
+            Value::Array(a) => {
+                a.truncate(MAX_ITEMS);
+                for v in a {
+                    if let Value::String(s) = v {
+                        cut(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::String(q)) = args.get_mut("question") {
+        let words = gostd::strings::fields(q);
+        if words.len() > MAX_WORDS {
+            *q = words[..MAX_WORDS].join(" ");
+        }
+    }
+    for (key, max) in MAX_NUMBERS {
+        // A value that is no integer is left for the tool to refuse.
+        if args.contains_key(key) && safe_int_arg(args, key, 0).is_ok_and(|n| n > max) {
+            args.insert(key.to_string(), Value::Number(max as f64));
+        }
+    }
+}
+
+/// The answers that need no graph; `None` for any other method.
+fn static_reply(req: &RpcRequest) -> Option<RpcResponse> {
+    let result = match req.method.as_str() {
+        "initialize" => object(vec![
+            ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
+            (
+                "capabilities",
+                object(vec![
+                    ("tools", object(vec![])),
+                    ("resources", object(vec![])),
+                ]),
+            ),
+            (
+                "serverInfo",
+                object(vec![
+                    ("name", s("graphify")),
+                    ("version", s(super::main::VERSION)),
+                ]),
+            ),
+        ]),
+        "tools/list" => object(vec![(
+            "tools",
+            Value::Array(tool_defs().into_iter().map(Value::Object).collect()),
+        )]),
+        "resources/list" => resource_list(),
+        "ping" if !req.id.0.is_empty() => object(vec![]),
+        _ => return None,
+    };
+    Some(reply(req, result))
+}
+
 /// Go `nodeArgHelp`.
 const NODE_ARG_HELP: &str = "Provide a node label or id (accepted keys: label, node_id, id).";
 
@@ -88,12 +165,7 @@ type Args = BTreeMap<String, Value>;
 /// Go `cmdServe`: `serve [graph.json] [--graph path]` over the process's stdin and stdout, or
 /// over HTTP with `--transport http`.
 pub fn cmd_serve(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result<(), Error> {
-    let args = args
-        .iter()
-        .map(|a| go_lossy(a.as_encoded_bytes()))
-        .collect();
-    let env_key = std::env::var("GRAPHIFY_API_KEY").ok();
-    let (http, args) = http::parse_http_args(args, env_key)?;
+    let (http, args) = http::parse_http_args(args, std::env::var_os("GRAPHIFY_API_KEY"))?;
     let (positionals, mut graph_path) = parse_graph_flag(args);
     if positionals.len() > 1 {
         return Err(Error::Msg(
@@ -422,38 +494,12 @@ impl McpServer {
             });
         };
         let notification = req.id.0.is_empty();
+        if let Some(response) = static_reply(&req) {
+            return Some(response);
+        }
         match req.method.as_str() {
-            "initialize" => Some(reply(
-                &req,
-                object(vec![
-                    ("protocolVersion", s(MCP_PROTOCOL_VERSION)),
-                    (
-                        "capabilities",
-                        object(vec![
-                            ("tools", object(vec![])),
-                            ("resources", object(vec![])),
-                        ]),
-                    ),
-                    (
-                        "serverInfo",
-                        object(vec![
-                            ("name", s("graphify")),
-                            ("version", s(super::main::VERSION)),
-                        ]),
-                    ),
-                ]),
-            )),
-            "tools/list" => Some(reply(
-                &req,
-                object(vec![(
-                    "tools",
-                    Value::Array(tool_defs().into_iter().map(Value::Object).collect()),
-                )]),
-            )),
             "tools/call" => Some(self.call_tool(&req)),
-            "resources/list" => Some(reply(&req, resource_list())),
             "resources/read" => Some(self.read_resource(&req)),
-            "ping" if !notification => Some(reply(&req, object(vec![]))),
             "notifications/initialized" | "notifications/cancelled" => None,
             _ if notification => None,
             m => Some(fail(&req, -32601, &format!("method not found: {m}"))),
@@ -473,20 +519,38 @@ impl McpServer {
         if !p.arguments.0.is_empty() && unmarshal_into(&p.arguments.0, &mut args).is_err() {
             return fail(req, -32602, "invalid arguments");
         }
+        let network = self.root.is_some();
+        if network {
+            // `repo` would point the server's `gh` login at any repository it can read.
+            if matches!(p.name.as_str(), "list_prs" | "get_pr_impact" | "triage_prs")
+                && !matches!(args.get("repo"), None | Some(Value::Null))
+            {
+                return text_result(req, "Error: repo is not accepted over HTTP".to_string());
+            }
+            // `project_path` is checked as it is.
+            let project = args.remove("project_path");
+            clamp_args(&mut args);
+            args.extend(project.map(|p| ("project_path".to_string(), p)));
+        }
         let project = arg_string(&args, "project_path").to_string();
         let prev = if project.is_empty() {
             if let Err(e) = self.refresh() {
-                return text_result(req, format!("Error: {e}"));
+                return text_result(req, self.scrub(format!("Error: {e}")));
             }
             None
         } else {
             match self.context_for(&project) {
                 Ok(c) => Some(std::mem::replace(&mut self.ctx, c)),
-                Err(e) => return text_result(req, format!("Error: {e}")),
+                Err(e) => return text_result(req, self.scrub(format!("Error: {e}"))),
             }
         };
         args.remove("project_path");
-        let text = h(self, &args);
+        let mut text = h(self, &args);
+        // A loop that stopped left a partial answer.
+        if crate::deadline::cut() {
+            text = "Error: the call took longer than the server allows; narrow it".to_string();
+        }
+        let text = self.scrub(text);
         if let Some(prev) = prev {
             self.ctx = prev;
         }
@@ -536,11 +600,46 @@ impl McpServer {
     fn report_text(&self) -> String {
         self.launch
             .as_ref()
-            .and_then(|(graph, _)| std::fs::read(graph.with_file_name("GRAPH_REPORT.md")).ok())
+            .and_then(|(graph, _)| self.read_report(&graph.with_file_name("GRAPH_REPORT.md")))
             .map_or_else(
                 || "GRAPH_REPORT.md not found. Run graphify build first.".to_string(),
                 |b| go_lossy(&b),
             )
+    }
+
+    /// The report file; for a network client only a regular file under the root, of at most
+    /// [`MAX_REPORT`] bytes: a committed link could name any file of the host.
+    fn read_report(&self, path: &Path) -> Option<Vec<u8>> {
+        let Some(root) = &self.root else {
+            return std::fs::read(path).ok();
+        };
+        let path = path.canonicalize().ok()?;
+        let meta = std::fs::metadata(&path).ok()?;
+        if !path.starts_with(root.canonicalize().ok()?)
+            || !meta.is_file()
+            || meta.len() > MAX_REPORT
+        {
+            return None;
+        }
+        std::fs::read(path).ok()
+    }
+
+    /// `text` without the root of a network server: its clients need no path of this host.
+    fn scrub(&self, text: String) -> String {
+        let Some(root) = &self.root else { return text };
+        let mut text = text;
+        for root in [root.canonicalize().ok(), Some(root.clone())]
+            .into_iter()
+            .flatten()
+        {
+            let root = go_lossy(root.as_os_str().as_encoded_bytes());
+            if root.len() > 1 {
+                text = text
+                    .replace(&format!("{root}/"), "")
+                    .replace(root.as_str(), ".");
+            }
+        }
+        text
     }
 
     fn surprises_text(&self) -> String {
@@ -936,33 +1035,44 @@ impl McpServer {
     }
 
     /// Where `gh` and `git` run for the PR tools: the project of the graph in scope, as the server
-    /// may start elsewhere; `None` with `repo`.
-    fn gh_cwd(&self, args: &Args) -> Option<PathBuf> {
+    /// may start elsewhere; `None` with `repo`. For a network client it is the directory of that
+    /// graph, under the root: the root marker could name any directory.
+    fn gh_cwd(&self, args: &Args) -> Result<Option<PathBuf>, String> {
         if !arg_string(args, "repo").is_empty() {
-            return None;
+            return Ok(None);
         }
-        let graph = std::path::absolute(&self.ctx.g.path).ok()?;
-        Some(super::main::graph_root_for(graph.to_str()?).into())
+        let graph = std::path::absolute(&self.ctx.g.path).ok();
+        let Some(root) = &self.root else {
+            return Ok(graph.and_then(|g| Some(super::main::graph_root_for(g.to_str()?).into())));
+        };
+        let out = crate::detect::graphify_out_env();
+        graph
+            .map(|g| http::served_root(&g, out.as_deref()))
+            .and_then(|d| d.canonicalize().ok())
+            .filter(|d| root.canonicalize().is_ok_and(|r| d.starts_with(r)))
+            .map(Some)
+            .ok_or_else(|| "Error: the project is outside the served root".to_string())
     }
 
     /// Upstream `_tool_list_prs`.
     fn tool_list_prs(&self, args: &Args) -> String {
-        super::prs::list_text(
-            opt_arg(args, "repo"),
-            opt_arg(args, "base"),
-            self.gh_cwd(args).as_deref(),
-        )
+        match self.gh_cwd(args) {
+            Ok(cwd) => {
+                super::prs::list_text(opt_arg(args, "repo"), opt_arg(args, "base"), cwd.as_deref())
+            }
+            Err(e) => e,
+        }
     }
 
     /// Upstream `_tool_get_pr_impact`.
     fn tool_get_pr_impact(&self, args: &Args) -> String {
         match safe_int_arg(args, "pr_number", 0) {
-            Ok(n) if n > 0 => super::prs::impact_text(
-                n,
-                opt_arg(args, "repo"),
-                self.gh_cwd(args).as_deref(),
-                &self.ctx.g,
-            ),
+            Ok(n) if n > 0 => match self.gh_cwd(args) {
+                Ok(cwd) => {
+                    super::prs::impact_text(n, opt_arg(args, "repo"), cwd.as_deref(), &self.ctx.g)
+                }
+                Err(e) => e,
+            },
             Ok(_) => "Error: pr_number is required.".to_string(),
             Err(e) => e,
         }
@@ -970,12 +1080,16 @@ impl McpServer {
 
     /// Upstream `_tool_triage_prs`.
     fn tool_triage_prs(&self, args: &Args) -> String {
-        super::prs::triage_text(
-            opt_arg(args, "repo"),
-            opt_arg(args, "base"),
-            self.gh_cwd(args).as_deref(),
-            &self.ctx.g,
-        )
+        match self.gh_cwd(args) {
+            Ok(cwd) => super::prs::triage_text(
+                opt_arg(args, "repo"),
+                opt_arg(args, "base"),
+                cwd.as_deref(),
+                &self.ctx.g,
+                self.root.is_none(),
+            ),
+            Err(e) => e,
+        }
     }
 
     /// Go `toolShortestPath`.

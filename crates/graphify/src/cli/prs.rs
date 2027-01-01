@@ -1015,6 +1015,8 @@ pub(super) fn triage_text(
     base: Option<&str>,
     cwd: Option<&Path>,
     g: &query::Graph,
+    // The paths of this host, not for a client on the network.
+    host_paths: bool,
 ) -> String {
     let base = base.map_or_else(|| default_branch(repo, cwd), str::to_string);
     let Some(mut prs) = fetch_prs(repo, &base, cwd) else {
@@ -1037,6 +1039,7 @@ pub(super) fn triage_text(
         let wt = p
             .worktree
             .as_ref()
+            .filter(|_| host_paths)
             .map_or_else(String::new, |w| format!("  worktree={w}"));
         format!("PR {}{wt}\n  title: {}", p.summary(), p.title)
     }));

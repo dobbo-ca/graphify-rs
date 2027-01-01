@@ -1,6 +1,7 @@
 //! `serve --transport http` (#1024) over a real loopback socket. Cases follow upstream
 //! `tests/test_serve_http.py`, plus the limits of this server.
 
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
@@ -319,10 +320,15 @@ fn bad_framing_is_refused() {
         (post("Content-Length : 2\r\n"), 400),
         (post("Content-Length: 99999999999999999999999\r\n"), 413),
         (post("Content-Length: 4194305\r\n"), 413),
-        (post("Transfer-Encoding: chunked\r\n"), 501),
+        (post("Transfer-Encoding: gzip\r\n"), 501),
+        (post("Transfer-Encoding: gzip, chunked\r\n"), 501),
         (
             post("Transfer-Encoding: chunked\r\nContent-Length: 2\r\n"),
-            501,
+            400,
+        ),
+        (
+            post("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n"),
+            400,
         ),
         (post("Host: second\r\n"), 400),
         (post("X: a\r\n folded\r\n"), 400),
@@ -347,7 +353,8 @@ fn bad_framing_is_refused() {
         );
     }
     // A second request hidden behind a refused one is never run.
-    let smuggle = post("Transfer-Encoding: chunked\r\n") + "0\r\n\r\n" + &post("");
+    let smuggle =
+        post("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n") + "0\r\n\r\n" + &post("");
     let out = raw(f.addr, smuggle.as_bytes());
     assert_eq!(out.matches("HTTP/1.1 ").count(), 1, "{out}");
     assert_eq!(status(&self::post(f.addr, &[], LIST)), 200);
@@ -355,7 +362,10 @@ fn bad_framing_is_refused() {
 
 #[test]
 fn slow_and_idle_connections_are_closed() {
-    let f = start(|o| o.io_timeout = Duration::from_millis(200));
+    let f = start(|o| {
+        o.head_timeout = Duration::from_millis(200);
+        o.io_timeout = Duration::from_millis(200);
+    });
     // Idle: closed with no answer.
     assert_eq!(raw(f.addr, b""), "");
     // Half a request.
@@ -422,11 +432,11 @@ fn project_path_stays_under_the_served_root() {
 fn flags() {
     let parse = |args: &[&str], env: Option<&str>| {
         parse_http_args(
-            args.iter().map(|a| a.to_string()).collect(),
-            env.map(str::to_string),
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+            env.map(OsString::from),
         )
     };
-    let (http, rest) = parse(&["g.json", "--port", "9"], None).unwrap();
+    let (http, rest) = parse(&["g.json"], None).unwrap();
     assert!(http.is_none(), "stdio is the default");
     assert_eq!(rest, ["g.json"]);
 
@@ -473,11 +483,260 @@ fn flags() {
     );
     assert!(o.json_response && o.stateless && o.session_timeout.is_none());
 
-    let (http, _) = parse(&["--transport", "http", "--api-key", "  "], None).unwrap();
-    assert_eq!(http.unwrap().api_key, None);
+    // A blank key is an error, never a server with no key.
+    for (args, env) in [
+        (&["--transport", "http", "--api-key", "  "] as &[&str], None),
+        (&["--transport", "http", "--api-key="], Some("from-env")),
+        (&["--transport", "http"], Some("")),
+    ] {
+        assert!(parse(args, env).is_err(), "{args:?} {env:?}");
+    }
+    // stdio does not read the variable.
+    assert!(parse(&[], Some("")).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = || OsString::from_vec(vec![b'k', 0xff]);
+        let http = [OsString::from("--transport"), "http".into()];
+        assert!(parse_http_args(&http, Some(bad())).is_err());
+        let flag = [&http[..], &["--api-key".into(), bad()]].concat();
+        assert!(parse_http_args(&flag, None).is_err());
+        let mut inline = OsString::from("--api-key=").into_vec();
+        inline.push(0xff);
+        let inline = [&http[..], &[OsString::from_vec(inline)]].concat();
+        assert!(parse_http_args(&inline, None).is_err());
+    }
+    // HTTP flags mean nothing over stdio.
+    for flag in [
+        "--port=9",
+        "--api-key=k",
+        "--stateless",
+        "--host=0.0.0.0",
+        "--json-response",
+    ] {
+        assert!(parse(&["g.json", flag], None).is_err(), "{flag}");
+    }
     // A mistyped flag must not start a server without a key.
     assert!(parse(&["--transport", "http", "--apikey=x"], None).is_err());
     assert!(parse(&["--transport", "http", "--api-key"], None).is_err());
     assert!(parse(&["--transport", "http", "--port", "x"], None).is_err());
     assert!(parse(&["--transport", "sse"], None).is_err());
+}
+
+fn call(tool: &str, args: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"{tool}","arguments":{{{args}}}}}}}"#
+    )
+}
+
+#[test]
+fn pr_tools_take_no_repo() {
+    let f = start(|o| o.stateless = true);
+    for tool in ["list_prs", "get_pr_impact", "triage_prs"] {
+        let out = post(f.addr, &[], &call(tool, r#""repo":"o/r","pr_number":1"#));
+        assert!(
+            out.contains("repo is not accepted over HTTP"),
+            "{tool}: {out}"
+        );
+    }
+}
+
+#[test]
+fn errors_name_no_path_of_the_host() {
+    let f = start(|o| o.stateless = true);
+    std::fs::create_dir(f.dir.path().join("root/bare")).unwrap();
+    let bare = f.dir.path().join("root/bare");
+    let args = format!(r#""project_path":"{}""#, bare.display());
+    let out = post(f.addr, &[], &call("graph_stats", &args));
+    assert!(out.contains("Error:"), "{out}");
+    let host = f.dir.path().file_name().unwrap().to_str().unwrap();
+    assert!(!out.contains(host), "{out}");
+}
+
+#[test]
+fn a_slow_call_times_out_and_frees_its_connection() {
+    let f = start(|o| {
+        o.stateless = true;
+        o.max_connections = 1;
+        o.delay = Duration::from_millis(600);
+        o.request_timeout = Duration::from_millis(200);
+    });
+    assert_eq!(status(&post(f.addr, &[], &call("graph_stats", ""))), 503);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(status(&post(f.addr, &[], LIST)), 200);
+}
+
+#[test]
+fn a_call_over_its_work_time_is_an_error_not_a_partial_answer() {
+    let f = start(|o| {
+        o.stateless = true;
+        o.work_timeout = Duration::ZERO;
+    });
+    let out = post(f.addr, &[], &call("query_graph", r#""question":"n1""#));
+    assert!(out.contains("took longer than the server allows"), "{out}");
+}
+
+#[test]
+fn a_call_whose_client_left_is_not_run() {
+    let f = start(|o| {
+        o.stateless = true;
+        o.delay = Duration::from_millis(1000);
+    });
+    let body = call("graph_stats", "");
+    let send = || {
+        let mut s = connect(f.addr);
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{}\r\n{}\r\nContent-Length: {}\r\n\r\n{body}",
+            f.addr,
+            TYPES[0],
+            TYPES[1],
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s
+    };
+    let started = std::time::Instant::now();
+    let first = send();
+    std::thread::sleep(Duration::from_millis(50));
+    drop(send());
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(status(&post(f.addr, &[], &body)), 200);
+    // Two calls of 1 s, not three.
+    assert!(started.elapsed() < Duration::from_millis(2600));
+    drop(first);
+}
+
+#[test]
+fn answers_with_no_graph_do_not_wait_for_a_tool_call() {
+    let f = start(|o| o.delay = Duration::from_secs(3));
+    let sid = format!("mcp-session-id: {}", session(&post(f.addr, &[], INIT)));
+    let (addr, slow) = (f.addr, sid.clone());
+    let busy = std::thread::spawn(move || post(addr, &[&slow], &call("graph_stats", "")));
+    std::thread::sleep(Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    assert_eq!(status(&post(f.addr, &[], INIT)), 200);
+    for method in ["ping", "tools/list", "resources/list"] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":5,"method":"{method}"}}"#);
+        assert_eq!(status(&post(f.addr, &[&sid], &body)), 200, "{method}");
+    }
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(status(&busy.join().unwrap()), 200);
+}
+
+#[test]
+fn a_session_does_not_expire_while_its_call_runs() {
+    let f = start(|o| {
+        o.delay = Duration::from_millis(600);
+        o.session_timeout = Some(Duration::from_millis(300));
+    });
+    let sid = format!("mcp-session-id: {}", session(&post(f.addr, &[], INIT)));
+    let (addr, slow) = (f.addr, sid.clone());
+    let busy = std::thread::spawn(move || post(addr, &[&slow], &call("graph_stats", "")));
+    std::thread::sleep(Duration::from_millis(450));
+    // Reaps the idle sessions.
+    assert_eq!(status(&post(f.addr, &[], INIT)), 200);
+    assert_eq!(status(&busy.join().unwrap()), 200);
+    assert_eq!(status(&post(f.addr, &[&sid], LIST)), 200);
+}
+
+#[test]
+fn bodies_are_bounded_before_they_are_decoded() {
+    let f = start(|_| {});
+    let sid = format!("mcp-session-id: {}", session(&post(f.addr, &[], INIT)));
+    let many = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","params":[{}0]}}"#,
+        r#"{"":0},"#.repeat(20_000)
+    );
+    assert_eq!(status(&post(f.addr, &[&sid], &many)), 400);
+    // Brackets inside a string are text.
+    let text = call("get_node", &format!(r#""label":"{}""#, "[{,".repeat(9000)));
+    assert_eq!(status(&post(f.addr, &[&sid], &text)), 200);
+    // An unknown session is refused on the head alone; without one only a small body is read.
+    let head = |extra: &str| {
+        format!(
+            "POST /mcp HTTP/1.1\r\nHost: {}\r\n{}\r\n{}\r\n{extra}Content-Length: 100000\r\n\r\n",
+            f.addr, TYPES[0], TYPES[1]
+        )
+    };
+    let unknown = head("mcp-session-id: nope\r\n");
+    assert_eq!(status(&raw(f.addr, unknown.as_bytes())), 404);
+    assert_eq!(status(&raw(f.addr, head("").as_bytes())), 413);
+
+    let f = start(|o| {
+        o.stateless = true;
+        o.max_in_flight = 200;
+    });
+    let big = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"ping","x":"{}"}}"#,
+        "a".repeat(300)
+    );
+    assert_eq!(status(&post(f.addr, &[], &big)), 503);
+    assert_eq!(status(&post(f.addr, &[], LIST)), 200);
+}
+
+#[test]
+fn chunked_bodies() {
+    let f = start(|o| o.stateless = true);
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\n{}\r\n{}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        f.addr, TYPES[0], TYPES[1]
+    );
+    let send = |chunks: &str| raw(f.addr, format!("{head}{chunks}").as_bytes());
+    let (a, b) = LIST.split_at(10);
+    let two = format!(
+        "a;ext=1\r\n{a}\r\n{:X}\r\n{b}\r\n0\r\nX-T: 1\r\n\r\n",
+        b.len()
+    );
+    let out = send(&two);
+    assert_eq!(status(&out), 200, "{out}");
+    assert!(out.contains("query_graph"), "{out}");
+    for (chunks, want) in [
+        ("zz\r\n", 400),
+        ("-1\r\n", 400),
+        ("\r\n", 400),
+        ("2\r\n{}x\r\n0\r\n\r\n", 400),
+        ("400001\r\n", 413),
+        ("ffffffffffffffffff\r\n", 413),
+    ] {
+        assert_eq!(status(&send(chunks)), want, "{chunks:?}");
+    }
+}
+
+#[test]
+fn silent_connections_are_dropped_early_and_one_address_has_a_cap() {
+    let o = HttpOptions::default();
+    assert!(o.head_timeout <= Duration::from_secs(5));
+    assert!(o.max_per_peer < o.max_connections);
+
+    let f = start(|o| {
+        o.max_per_peer = 1;
+        o.stateless = true;
+    });
+    let held = connect(f.addr);
+    std::thread::sleep(Duration::from_millis(100));
+    // The refused request is read, so its answer is not lost to a reset.
+    assert_eq!(status(&post(f.addr, &[], &"a".repeat(1 << 20))), 503);
+    drop(held);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(status(&post(f.addr, &[], LIST)), 200);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_report_resource_follows_no_link_out_of_the_root() {
+    let f = start(|o| o.stateless = true);
+    let read = r#"{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"graphify://report"}}"#;
+    let report = f.dir.path().join("root/graphify-out/GRAPH_REPORT.md");
+    let secret = f.dir.write("secret.txt", b"topsecret");
+    std::os::unix::fs::symlink(&secret, &report).unwrap();
+    let out = post(f.addr, &[], read);
+    assert!(
+        out.contains("not found") && !out.contains("topsecret"),
+        "{out}"
+    );
+    std::fs::remove_file(&report).unwrap();
+    std::fs::write(&report, "x".repeat(5 << 20)).unwrap();
+    assert!(post(f.addr, &[], read).contains("not found"));
+    std::fs::write(&report, "the report").unwrap();
+    assert!(post(f.addr, &[], read).contains("the report"));
 }

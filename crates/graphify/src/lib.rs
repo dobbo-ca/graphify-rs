@@ -7,6 +7,7 @@ pub mod analyze;
 pub mod cache;
 pub mod cli;
 pub mod cluster;
+mod deadline;
 pub mod detect;
 pub mod export;
 pub mod extract;
