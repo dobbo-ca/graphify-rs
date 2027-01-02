@@ -302,27 +302,60 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
                 .push(&d.id);
         }
     }
-    // The names an interface requires; `None` when they are not all known.
-    fn required<'a>(
-        k: &Key,
-        ifaces: &BTreeMap<Key, Iface>,
-        own: &'a BTreeMap<Key, BTreeMap<&'a str, Vec<&'a str>>>,
-        seen: &mut Vec<Key>,
-    ) -> Option<BTreeSet<&'a str>> {
-        let i = ifaces.get(k).filter(|i| !i.skip)?;
-        if seen.contains(k) {
-            return None;
+    // Each interface by its place in `ifaces`, with those it embeds. One is known when all it
+    // embeds are: they are counted down from the ones that embed nothing, so a cycle never is.
+    let at: HashMap<&Key, usize> = ifaces.keys().zip(0..).collect();
+    let mut embeds: Vec<Vec<usize>> = vec![Vec::new(); at.len()];
+    let mut users = embeds.clone();
+    let mut waits = vec![0; at.len()];
+    let mut ready = Vec::new();
+    for (i, (k, iface)) in ifaces.iter().enumerate() {
+        waits[i] = iface.embeds.len() + usize::from(iface.skip);
+        for e in &iface.embeds {
+            if let Some(&e) = at.get(&(k.0.clone(), e.clone())) {
+                embeds[i].push(e);
+                users[e].push(i);
+            }
         }
-        seen.push(k.clone());
-        let mut names: BTreeSet<&str> = own
-            .get(k)
-            .map_or_else(BTreeSet::new, |m| m.keys().copied().collect());
-        for e in &i.embeds {
-            names.extend(required(&(k.0.clone(), e.clone()), ifaces, own, seen)?);
+        if waits[i] == 0 {
+            ready.push(i);
         }
-        seen.pop();
-        Some(names)
     }
+    let mut known = vec![false; at.len()];
+    while let Some(i) = ready.pop() {
+        known[i] = true;
+        for &u in &users[i] {
+            waits[u] -= 1;
+            if waits[u] == 0 {
+                ready.push(u);
+            }
+        }
+    }
+    let named: Vec<Vec<&str>> = (ifaces.keys())
+        .map(|k| {
+            own.get(k)
+                .map_or_else(Vec::new, |m| m.keys().copied().collect())
+        })
+        .collect();
+    // The last interface that read each one.
+    let mut read_by = vec![usize::MAX; at.len()];
+    // The names the interface `i` requires; `None` when they are not all known, or more than any
+    // type has.
+    let most = types.values().map(BTreeMap::len).max().unwrap_or_default();
+    let mut required = |i: usize| -> Option<BTreeSet<&str>> {
+        let mut names = BTreeSet::new();
+        let mut todo = if known[i] { vec![i] } else { Vec::new() };
+        while let Some(e) = todo.pop() {
+            if std::mem::replace(&mut read_by[e], i) != i {
+                names.extend(named[e].iter().copied());
+                todo.extend(&embeds[e]);
+            }
+            if names.len() > most {
+                return None;
+            }
+        }
+        Some(names)
+    };
 
     // The types that own a method of each name, in the order of `types`.
     let mut owners: HashMap<&str, Vec<&Key>> = HashMap::default();
@@ -334,8 +367,7 @@ pub(crate) fn resolve_go_dispatch(results: &[Cow<'_, Result>], nodes: &[Vec<Node
 
     let mut found: Vec<(&str, &str, f64)> = Vec::new();
     for (k, methods) in &own {
-        let Some(needed) = required(k, &ifaces, &own, &mut Vec::new()).filter(|n| !n.is_empty())
-        else {
+        let Some(needed) = (at.get(k).and_then(|&i| required(i))).filter(|n| !n.is_empty()) else {
             continue;
         };
         let local = needed

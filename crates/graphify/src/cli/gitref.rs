@@ -60,9 +60,10 @@ impl Drop for Tree {
 }
 
 /// Removes the `graphify-ref-<sha>-<pid>` directories that a run left behind (Ctrl-C skips the
-/// `Drop`): those whose process is gone. A live run's stays. No `git worktree prune` for the ones
-/// an older graphify registered: it empties the target of a linked `.git/worktrees`, and
-/// `git gc` forgets them anyway.
+/// `Drop`): those whose process is gone and whose lock is free. A live run's stays, also one in
+/// another PID namespace, and so do all on a file system with no locks. No `git worktree prune`
+/// for the ones an older graphify registered: it empties the target of a linked `.git/worktrees`,
+/// and `git gc` forgets them anyway.
 fn remove_stale() {
     for entry in fs::read_dir(std::env::temp_dir())
         .into_iter()
@@ -85,7 +86,12 @@ fn remove_stale() {
         else {
             continue;
         };
-        if pid == std::process::id().to_string() || pid_alive(pid) {
+        if pid == std::process::id().to_string()
+            || pid_alive(pid)
+            // not a link, and not a FIFO that would block the open
+            || !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !fs::File::open(entry.path()).is_ok_and(|f| f.try_lock().is_ok())
+        {
             continue;
         }
         let _ = fs::remove_dir_all(entry.path());
@@ -181,14 +187,18 @@ fn create_private(dir: &Path) -> std::io::Result<()> {
     b.create(dir)
 }
 
+/// Without a `kill` program to ask, a process that `/proc` does not rule out is alive.
 #[cfg(unix)]
 fn pid_alive(pid: &str) -> bool {
+    let alive = Command::new("kill")
+        .args(["-0", pid])
+        .stderr(Stdio::null())
+        .status();
     pid.parse::<u32>().is_ok()
-        && Command::new("kill")
-            .args(["-0", pid])
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        && match alive {
+            Ok(s) => s.success(),
+            Err(_) => !Path::new("/proc/self").exists() || Path::new("/proc").join(pid).exists(),
+        }
 }
 
 /// Not checked off Unix: the worktree stays (a later `git worktree prune` takes it).
@@ -286,6 +296,9 @@ pub(super) fn open(
     remove_stale();
     create_private(&dir).map_err(super::msg)?;
     let tree = Tree(dir.clone());
+    // For the `remove_stale` of another run, as long as the file is open.
+    let lock = fs::File::open(&dir).map_err(super::msg)?;
+    let _ = lock.try_lock();
     checkout(&repo, &dir, &sha)?;
     let root = dir.join(prefix.trim_end_matches('/'));
     // A link committed on the way to the scan root must not lead the build out of the checkout.

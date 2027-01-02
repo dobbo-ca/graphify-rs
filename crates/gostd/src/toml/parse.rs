@@ -11,10 +11,13 @@
 use super::lex::{Item, ItemType, Lexer, is_hex};
 use super::{Datetime, DatetimeKind, ParseError, Table, Value};
 use crate::strconv::{self, NumErrorKind};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-/// Go `Key` (meta.go:92).
-type Key = Vec<String>;
+/// Go `Key` (meta.go:92). The parts are shared, as Go shares strings: a nested inline table copies
+/// its whole path several times.
+type Key = Vec<Rc<str>>;
 
 /// The four layouts of `dtTypes` (parse.go:269) in order; TOML 1.1 entries are skipped.
 const LAYOUTS: [&[u8]; 4] = [
@@ -25,7 +28,7 @@ const LAYOUTS: [&[u8]; 4] = [
 ];
 
 /// meta.go:96 `Key.String` with `dblQuotedReplacer` (encode.go:30).
-pub(super) fn key_string(k: &[String]) -> String {
+pub(super) fn key_string(k: &[Rc<str>]) -> String {
     let mut b = String::new();
     for (i, kk) in k.iter().enumerate() {
         if i > 0 {
@@ -62,7 +65,7 @@ pub(super) fn key_string(k: &[String]) -> String {
 }
 
 /// parse.go:487 `current`: the full key name of the current context.
-fn current_of(context: &[String], current_key: &str) -> String {
+fn current_of(context: &[Rc<str>], current_key: &str) -> String {
     if current_key.is_empty() {
         return key_string(context);
     }
@@ -73,7 +76,7 @@ fn current_of(context: &[String], current_key: &str) -> String {
 }
 
 /// A `ParseError` whose `LastKey` is `p.current()` (parse.go:78 `panicf`).
-fn mk_err(msg: String, line: usize, context: &[String], current_key: &str) -> ParseError {
+fn mk_err(msg: String, line: usize, context: &[Rc<str>], current_key: &str) -> ParseError {
     ParseError {
         message: msg,
         line,
@@ -110,7 +113,7 @@ pub(super) fn parse(data: &[u8]) -> Result<Table, ParseError> {
     let mut p = Parser {
         lx: Lexer::new(data),
         context: Key::new(),
-        current_key: String::new(),
+        current_key: Rc::default(),
         pos_line: 0,
         key_is_array: HashMap::new(),
         mapping: Table::new(),
@@ -133,7 +136,7 @@ struct Parser<'a> {
     /// Full key for the current hash in scope.
     context: Key,
     /// Base key name for everything except hashes.
-    current_key: String,
+    current_key: Rc<str>,
     /// Line of the current position in the TOML file (`p.pos.Line`).
     pos_line: usize,
     key_is_array: HashMap<String, bool>,
@@ -229,12 +232,12 @@ impl Parser<'_> {
                 // Set value.
                 let v_item = self.next()?;
                 let (val, is_array) = self.value(&v_item, false)?;
-                self.set_value(last, val)?;
+                self.set_value(last, Cow::Owned(val))?;
                 self.set_type(last, is_array);
 
                 // Remove the context we added (preserving any context from [tbl] lines).
                 self.context = outer_context;
-                self.current_key.clear();
+                self.current_key = Rc::default();
             }
             other => return Err(self.bug(format!("Unexpected type at top level: {other:?}"))),
         }
@@ -246,7 +249,7 @@ impl Parser<'_> {
         let mut name = self.next_pos()?;
         let mut key = Key::new();
         while name.typ != end && name.typ != ItemType::Eof {
-            key.push(self.key_string_of(&name)?);
+            key.push(self.key_string_of(&name)?.into());
             name = self.next()?;
         }
         self.assert_equal(end, name.typ)?;
@@ -258,7 +261,7 @@ impl Parser<'_> {
         let mut k = self.next_pos()?;
         let mut key = Key::new();
         while k.typ != ItemType::KeyEnd && k.typ != ItemType::Eof {
-            key.push(self.key_string_of(&k)?);
+            key.push(self.key_string_of(&k)?.into());
             k = self.next()?;
         }
         self.assert_equal(ItemType::KeyEnd, k.typ)?;
@@ -305,20 +308,14 @@ impl Parser<'_> {
                 }
                 ItemType::InlineTableStart => {
                     // parse.go:419 `valueInlineTable`. `top` is Go's `topHash`.
-                    let outer_context = self.context.clone();
-                    let outer_key = self.current_key.clone();
-
-                    self.context.push(self.current_key.clone());
+                    self.context.push(std::mem::take(&mut self.current_key));
                     let prev_context = self.context.clone();
-                    self.current_key.clear();
 
                     self.implicits.insert(key_string(&prev_context));
                     self.add_context(&prev_context, parent_is_array)?;
                     frames.push(Frame::Table {
                         top: Table::new(),
-                        outer_context,
-                        outer_key,
-                        prev_context,
+                        depth: self.context.len(),
                         key: Key::new(),
                     });
                     None
@@ -353,23 +350,18 @@ impl Parser<'_> {
                         parent_is_array = true;
                         break;
                     }
-                    Frame::Table {
-                        top,
-                        prev_context,
-                        key,
-                        ..
-                    } => {
+                    Frame::Table { top, depth, key } => {
                         if let Some((val, is_array)) = done.take() {
                             let Some((last, parents)) = key.split_last() else {
                                 return Err(self.bug("empty key".to_string()));
                             };
-                            self.set_value(last, val.clone())?;
+                            self.set_value(last, Cow::Borrowed(&val))?;
                             self.set_type(last, is_array);
 
                             let mut hash = &mut *top;
                             for c in parents {
                                 let h = hash
-                                    .entry(c.clone())
+                                    .entry(c.to_string())
                                     .or_insert_with(|| Value::Table(Table::new()));
                                 match h {
                                     Value::Table(t) => hash = t,
@@ -381,26 +373,20 @@ impl Parser<'_> {
                                     }
                                 }
                             }
-                            hash.insert(last.clone(), val);
+                            hash.insert(last.to_string(), val);
 
                             // Restore context.
-                            self.context = prev_context.clone();
+                            self.context.truncate(*depth);
                         }
 
                         // Loop over all table key/value pairs.
                         let next = self.next()?;
                         if next.typ == ItemType::InlineTableEnd {
-                            let Some(Frame::Table {
-                                top,
-                                outer_context,
-                                outer_key,
-                                ..
-                            }) = frames.pop()
-                            else {
+                            let Some(Frame::Table { top, .. }) = frames.pop() else {
                                 unreachable!()
                             };
-                            self.context = outer_context;
-                            self.current_key = outer_key;
+                            // Go's `outerContext` and `outerKey`.
+                            self.current_key = self.context.pop().unwrap_or_default();
                             done = Some((Value::Table(top), false));
                             continue;
                         }
@@ -663,7 +649,7 @@ impl Parser<'_> {
     /// parse.go:575 `addContext`: set the current context of the parser, where the context is
     /// either a hash or an array of hashes, depending on `array`. Establishing the context also
     /// makes sure that the key isn't a duplicate, and will create implicit hashes automatically.
-    fn add_context(&mut self, key: &[String], array: bool) -> Result<(), ParseError> {
+    fn add_context(&mut self, key: &[Rc<str>], array: bool) -> Result<(), ParseError> {
         let Some((last, parents)) = key.split_last() else {
             return Err(self.bug("empty key".to_string()));
         };
@@ -676,15 +662,15 @@ impl Parser<'_> {
             key_context.push(k.clone());
 
             // No key? Make an implicit hash and move on.
-            if !hash.contains_key(k) {
+            if !hash.contains_key(&**k) {
                 self.implicits.insert(key_string(&key_context));
-                hash.insert(k.clone(), Value::Table(Table::new()));
+                hash.insert(k.to_string(), Value::Table(Table::new()));
             }
 
             // If the hash context is actually an array of tables, then set the hash context to
             // the last element in that array. Otherwise, it better be a table, since this MUST
             // be a key group (by virtue of it not being the last element in a key).
-            hash = match hash.get_mut(k) {
+            hash = match hash.get_mut(&**k) {
                 Some(Value::ArrayOfTables(t)) => match t.last_mut() {
                     Some(last_table) => last_table,
                     None => {
@@ -715,12 +701,12 @@ impl Parser<'_> {
         if array {
             // If this is the first element for this array, then allocate a new list of tables
             // for it.
-            if !hash.contains_key(last) {
-                hash.insert(last.clone(), Value::ArrayOfTables(Vec::new()));
+            if !hash.contains_key(&**last) {
+                hash.insert(last.to_string(), Value::ArrayOfTables(Vec::new()));
             }
 
             // Add a new table. But make sure the key hasn't already been used for something else.
-            match hash.get_mut(last) {
+            match hash.get_mut(&**last) {
                 Some(Value::ArrayOfTables(tables)) => tables.push(Table::new()),
                 _ => {
                     return Err(mk_err(
@@ -735,14 +721,14 @@ impl Parser<'_> {
                 }
             }
         } else {
-            self.set_value(last, Value::Table(Table::new()))?;
+            self.set_value(last, Cow::Owned(Value::Table(Table::new())))?;
         }
         self.context.push(last.clone());
         Ok(())
     }
 
     /// parse.go:641 `addImplicitContext`.
-    fn add_implicit_context(&mut self, key: &[String]) -> Result<(), ParseError> {
+    fn add_implicit_context(&mut self, key: &[Rc<str>]) -> Result<(), ParseError> {
         self.implicits.insert(key_string(key));
         self.add_context(key, false)
     }
@@ -750,11 +736,11 @@ impl Parser<'_> {
     /// parse.go:631 `setValue`: sets the given key to the given value in the current context.
     /// It will make sure that the key hasn't already been defined, account for implicit key
     /// groups.
-    fn set_value(&mut self, key: &str, value: Value) -> Result<(), ParseError> {
+    fn set_value(&mut self, key: &str, value: Cow<'_, Value>) -> Result<(), ParseError> {
         let mut hash: &mut Table = &mut self.mapping;
         for (i, k) in self.context.iter().enumerate() {
             let key_context = || key_string(&self.context[..=i]);
-            hash = match hash.get_mut(k) {
+            hash = match hash.get_mut(&**k) {
                 None => {
                     return Err(mk_err(
                         format!(
@@ -791,7 +777,7 @@ impl Parser<'_> {
             };
         }
         let mut key_context = self.context.clone();
-        key_context.push(key.to_string());
+        key_context.push(key.into());
         let ks = key_string(&key_context);
 
         if hash.contains_key(key) {
@@ -806,7 +792,7 @@ impl Parser<'_> {
             // overwrite it. So our business is done.
             if self.key_is_array.get(&ks).copied().unwrap_or(false) {
                 self.implicits.remove(&ks);
-                hash.insert(key.to_string(), value);
+                hash.insert(key.to_string(), value.into_owned());
                 return Ok(());
             }
             if self.implicits.remove(&ks) {
@@ -822,7 +808,7 @@ impl Parser<'_> {
             ));
         }
 
-        hash.insert(key.to_string(), value);
+        hash.insert(key.to_string(), value.into_owned());
         Ok(())
     }
 
@@ -832,11 +818,11 @@ impl Parser<'_> {
         let mut key_context = self.context.clone();
         if !key.is_empty() {
             // allow type setting for hashes
-            key_context.push(key.to_string());
+            key_context.push(key.into());
         }
         // Special case to make empty keys ("" = 1) work.
         if key_context.is_empty() {
-            key_context = vec![String::new()];
+            key_context = vec![Rc::default()];
         }
         self.key_is_array.insert(key_string(&key_context), is_array);
     }
@@ -1110,13 +1096,8 @@ fn parse_layout(layout: usize, v: &[u8]) -> Option<Datetime> {
 enum Frame {
     /// The array read so far.
     Array(Vec<Value>),
-    /// `top` is Go's `topHash`; `outer_context`, `outer_key` and `prev_context` are the locals
-    /// of the same names; `key` is the key whose value is being read.
-    Table {
-        top: Table,
-        outer_context: Key,
-        outer_key: String,
-        prev_context: Key,
-        key: Key,
-    },
+    /// `top` is Go's `topHash`; `key` is the key whose value is being read. `depth` is the length
+    /// of Go's `prevContext`, a prefix of the parser's context while the table is open: a copy of
+    /// it per level took memory that grows with the square of the nesting.
+    Table { top: Table, depth: usize, key: Key },
 }

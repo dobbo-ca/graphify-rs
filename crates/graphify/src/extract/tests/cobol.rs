@@ -200,3 +200,39 @@ fn a_nested_program_restores_its_parent_at_end_program() {
         ],
     );
 }
+
+/// Each `PERFORM A THRU Z` has an edge per paragraph between the two.
+#[test]
+fn performs_of_all_paragraphs_make_a_bounded_number_of_edges() {
+    let n = 500;
+    let mut src = FIXED[..FIXED.find("       DATA DIVISION").unwrap()].to_string();
+    src.push_str("       PROCEDURE DIVISION.\n");
+    for i in 0..n {
+        src.push_str(&format!(
+            "       P{i}.\n           PERFORM P0 THRU P{}.\n",
+            n - 1
+        ));
+    }
+    let res = file_from_bytes("a.cbl", src.as_bytes());
+    assert!(res.edges.len() < 20 * 2 * n, "{} edges", res.edges.len());
+    // Past the limit a range still reaches its first and its last paragraph.
+    let reached = |from: &str| {
+        let id = |l: &str| &res.nodes.iter().find(|n| n.label == l).unwrap().id;
+        let all = res.edges.iter().filter(|e| e.source == *id(from));
+        [*id("P0"), *id("P499")].map(|t| all.clone().any(|e| e.target == t))
+    };
+    assert_eq!(reached("P498"), [true, true]);
+}
+
+/// Each `CALL` read the literals of its line again.
+#[test]
+fn calls_on_one_long_line_are_linear() {
+    let src = format!(
+        "       >>SOURCE FORMAT FREE\nIDENTIFICATION DIVISION.\nPROGRAM-ID. X.\n\
+         PROCEDURE DIVISION.\nP1.\n{}DISPLAY \"CALL 'B' \" CALL 'C'\n",
+        "CALL 'A' ".repeat(5000)
+    );
+    let res = crate::testutil::in_time(|| file_from_bytes("a.cbl", src.as_bytes()));
+    assert_eq!(res.calls.len(), 5001);
+    assert!(!res.call_text.contains(&"B".to_string()));
+}

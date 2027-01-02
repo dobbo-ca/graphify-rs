@@ -5,6 +5,7 @@
 //! cloned per use; the resulting trees are structurally identical to Go's.
 
 use super::{Flags, Op, Regexp};
+use std::sync::Arc;
 
 /// A node with only `op` and `flags` set (Go `&Regexp{Op: op, Flags: flags}`).
 fn node(op: Op, flags: Flags, sub: Vec<Regexp>) -> Regexp {
@@ -12,7 +13,7 @@ fn node(op: Op, flags: Flags, sub: Vec<Regexp>) -> Regexp {
         op,
         flags,
         sub,
-        rune: Vec::new(),
+        rune: Arc::default(),
         min: 0,
         max: 0,
         cap: 0,
@@ -27,7 +28,7 @@ pub(super) fn simplify(re: &Regexp) -> Regexp {
             // Simplify children. Go copies lazily (with `Rune = nil`); always copying is equivalent.
             Regexp {
                 sub: re.sub.iter().map(simplify).collect(),
-                rune: Vec::new(),
+                rune: Arc::default(),
                 name: re.name.clone(),
                 ..*re
             }

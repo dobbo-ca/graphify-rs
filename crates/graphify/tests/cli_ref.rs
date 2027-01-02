@@ -243,9 +243,50 @@ fn ref_removes_a_checkout_an_interrupted_run_left() {
     let made = TempDir::new();
     made.write("checkout/a.go", V1);
     std::fs::rename(made.join("checkout"), &stale).unwrap();
+    // A run in another PID namespace: its pid names no process here, but it holds its lock.
+    let locked = std::env::temp_dir().join(format!(
+        "graphify-ref-deadbeef0001-{}",
+        4_000_000_000u32 - std::process::id()
+    ));
+    std::fs::create_dir(made.join("live")).unwrap();
+    let lock = std::fs::File::open(made.join("live")).unwrap();
+    lock.try_lock().unwrap();
+    std::fs::rename(made.join("live"), &locked).unwrap();
     let r = go(&d, &["def", "Old", "--ref", "HEAD~1"]);
     assert_eq!(r.code, Some(0), "{}", r.stderr);
     assert!(!stale.exists());
+    assert!(
+        std::fs::remove_dir(&locked).is_ok(),
+        "the live checkout is gone"
+    );
+}
+
+/// A liveness check that cannot run is no proof that the other run is dead.
+#[cfg(unix)]
+#[test]
+fn ref_keeps_the_checkout_of_a_live_run_without_a_kill_program() {
+    let d = repo();
+    let t = TempDir::new();
+    let path = std::env::var_os("PATH").unwrap();
+    let git = std::env::split_paths(&path)
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .unwrap();
+    std::fs::create_dir(t.join("bin")).unwrap();
+    std::os::unix::fs::symlink(git, t.join("bin/git")).unwrap();
+    // this process is alive
+    let live = format!("tmp/graphify-ref-deadbeef0000-{}", std::process::id());
+    t.write(&format!("{live}/a.go"), V1);
+    let r = run_in(
+        d.path(),
+        &["def", "Old", "--ref", "HEAD~1"],
+        &[
+            ("PATH", t.join("bin").to_str().unwrap()),
+            ("TMPDIR", t.join("tmp").to_str().unwrap()),
+        ],
+    );
+    assert_eq!(r.code, Some(0), "{}", r.stderr);
+    assert!(t.join(&live).join("a.go").exists());
 }
 
 #[test]

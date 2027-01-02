@@ -3,7 +3,8 @@
 // No graphify-go twin, so Go's string semantics buy no parity here.
 #![allow(clippy::disallowed_methods)]
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -11,7 +12,7 @@ use gostd::regexp::Regexp;
 
 use super::githead::GIT_ENV;
 use super::{Error, Out, msg};
-use crate::detect::hardened_git;
+use crate::detect::{go_lossy, hardened_git};
 use crate::extract::builder::py_space;
 
 const USAGE: &str = "Usage: graphify clone <github-url> [--branch <branch>] [--out <dir>]";
@@ -118,17 +119,24 @@ pub(super) fn cmd_clone(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
         return Err(Error::Exit(1));
     };
     let (mut branch, mut out_dir) = (None, None);
-    while let Some((flag, tail)) = rest.split_first() {
+    while let Some((arg, tail)) = rest.split_first() {
         rest = tail;
-        let slot = match flag.to_str() {
-            Some("--branch") => &mut branch,
-            Some("--out") => &mut out_dir,
-            _ => continue,
+        let arg = arg.as_encoded_bytes();
+        let end = arg.iter().position(|&c| c == b'=').unwrap_or(arg.len());
+        let slot = match &arg[..end] {
+            b"--branch" => &mut branch,
+            b"--out" => &mut out_dir,
+            // Not which one: it can hold a token, as a URL can.
+            _ => return Err(msg(format!("unknown argument after the URL\n{USAGE}"))),
         };
-        if let Some((value, tail)) = rest.split_first() {
-            *slot = Some(value);
+        *slot = Some(if let Some(value) = arg.get(end + 1..) {
+            OsStr::from_bytes(value)
+        } else if let Some((value, tail)) = rest.split_first() {
             rest = tail;
-        }
+            value
+        } else {
+            return Err(msg(format!("{} needs a value", go_lossy(arg))));
+        });
     }
 
     let url = url.to_string_lossy();

@@ -671,3 +671,32 @@ fn a_subpath_key_with_no_local_target_is_external() {
         .collect();
     assert_eq!(local, ["app/main.js:main.js imports_from src/ok.js:ok.js"]);
 }
+
+/// Each `**` of a `workspaces` glob tried every split of the directory again: no end in sight.
+#[test]
+fn a_glob_of_many_double_stars_is_matched_fast() {
+    let dir = TempDir::new();
+    let deep = "a/".repeat(20);
+    let stars = "**/".repeat(12);
+    let root = format!("{{\"workspaces\":[\"{stars}z\",\"{stars}a\"]}}");
+    dir.write("package.json", root.as_bytes());
+    dir.write(&format!("{deep}package.json"), b"{\"name\":\"p\"}");
+    let manifests = collect_manifests(dir.path()).expect("manifests");
+    let r = crate::testutil::in_time(|| introspect_manifests(dir.path(), &manifests));
+    let member = format!(".\t{}\tp\t", deep.trim_end_matches('/'));
+    assert!(r.js_workspaces.iter().any(|l| l.starts_with(&member)));
+}
+
+/// Each glob that matches a package copied its whole package.json again.
+#[test]
+fn a_package_of_several_globs_is_one_member() {
+    let dir = TempDir::new();
+    dir.write("package.json", b"{\"workspaces\":[\"a\",\"a\",\"*\"]}");
+    dir.write("a/package.json", b"{\"name\":\"p\"}");
+    let manifests = collect_manifests(dir.path()).expect("manifests");
+    let r = introspect_manifests(dir.path(), &manifests);
+    let members: Vec<&String> = (r.js_workspaces.iter())
+        .filter(|l| l.starts_with(".\ta\tp\t"))
+        .collect();
+    assert_eq!(members.len(), 1, "{members:?}");
+}

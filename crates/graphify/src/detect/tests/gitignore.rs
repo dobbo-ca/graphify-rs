@@ -1,8 +1,8 @@
 //! Port of `gitignore_test.go` (3 tests).
 
 use super::{collected, put};
-use crate::detect::gitignore::parse_ignore;
-use crate::testutil::TempDir;
+use crate::detect::gitignore::{apply_rules, parse_ignore};
+use crate::testutil::{TempDir, in_child};
 
 /// Go `TestCollectFilesGitignore`: `.gitignore` honoured as git does (the expected sets were
 /// checked against `git check-ignore`).
@@ -192,4 +192,60 @@ fn test_ignore_rule_literals_never_reject_a_match() {
         matched >= 100,
         "only {matched} matches: the test no longer exercises the check"
     );
+}
+
+/// A line of an ignore file is the scanned tree's: its length must not exhaust a walker's stack.
+#[test]
+fn a_long_run_of_globstars_matches_as_one() {
+    let test = concat!(module_path!(), "::a_long_run_of_globstars_matches_as_one");
+    in_child(test, || {
+        let root = TempDir::new();
+        let line = format!("{}drop.go\n", "**/".repeat(30_000));
+        put(root.path(), ".gitignore", &line);
+        for f in ["a/keep.go", "a/drop.go"] {
+            put(root.path(), f, "package x\n");
+        }
+        let got = collected(root.path());
+        assert!(
+            got.contains("a/keep.go") && !got.contains("a/drop.go"),
+            "{got:?}"
+        );
+    });
+}
+
+/// Every pattern and path of up to four segments, against the definition of `**`.
+#[test]
+fn globstar_matches_as_defined() {
+    fn defined(path: &[&str], pat: &[&str]) -> bool {
+        match pat {
+            [] => path.is_empty(),
+            ["**"] => !path.is_empty(),
+            ["**", rest @ ..] => (0..=path.len()).any(|i| defined(&path[i..], rest)),
+            [p, rest @ ..] => path.first() == Some(p) && defined(&path[1..], rest),
+        }
+    }
+    fn lists<'a>(words: &[&'a str]) -> Vec<Vec<&'a str>> {
+        let mut all = vec![vec![]];
+        let mut from = 0;
+        for _ in 0..4 {
+            let to = all.len();
+            for i in from..to {
+                all.extend(
+                    words
+                        .iter()
+                        .map(|&w| [&all[i][..], &[w]].concat())
+                        .collect::<Vec<_>>(),
+                );
+            }
+            from = to;
+        }
+        all.split_off(1)
+    }
+    for pat in lists(&["**", "a", "b"]) {
+        let rules = parse_ignore("", &format!("/{}", pat.join("/"))).rules;
+        for path in lists(&["a", "b"]) {
+            let got = apply_rules(&rules, &path.join("/"), false, false);
+            assert_eq!(got, defined(&path, &pat), "{pat:?} {path:?}");
+        }
+    }
 }

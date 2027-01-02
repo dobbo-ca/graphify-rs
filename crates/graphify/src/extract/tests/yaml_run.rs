@@ -132,3 +132,46 @@ jobs:
         ext.edges
     );
 }
+
+/// A step behind an alias was read as bash for each alias.
+#[test]
+fn run_steps_of_one_alias_are_read_once() {
+    kinds::register_kinds();
+    let ci = format!(
+        "on: push\nx:\n{}jobs:\n  b:\n    runs-on: ubuntu-latest\n    steps:\n      - &s\n        \
+         run: |\n{}{}  c:\n    runs-on: ubuntu-latest\n    defaults:\n      run:\n        \
+         working-directory: d\n    steps:\n      - *s\n",
+        "  - a\n".repeat(1000), // so that the aliases are no expansion bomb
+        "          ./a.sh\n".repeat(1000),
+        "      - *s\n".repeat(1000)
+    );
+    let res =
+        crate::testutil::in_time(|| file_from_bytes(".github/workflows/a.yml", ci.as_bytes()));
+    // In another directory it runs another script.
+    let paths: Vec<_> = (res.path_refs.iter())
+        .filter_map(|p| p.split_once('\t').map(|p| p.1))
+        .collect();
+    assert_eq!(paths, ["a.sh", "d/a.sh"]);
+}
+
+/// A long script that many jobs share, each in its directory, is read for each of them.
+#[test]
+fn run_steps_of_many_directories_are_all_read() {
+    kinds::register_kinds();
+    let mut ci = String::from("on: push\njobs:\n");
+    for i in 0..40 {
+        let steps = match i {
+            0 => format!(
+                " &steps\n      - run: |\n          ./build.sh\n{}",
+                "          echo one line of a long script that says what it builds\n".repeat(100)
+            ),
+            _ => " *steps\n".to_string(),
+        };
+        ci += &format!(
+            "  p{i}:\n    runs-on: ubuntu-latest\n    defaults: {{run: {{working-directory: \
+             packages/p{i}}}}}\n    steps:{steps}"
+        );
+    }
+    let res = file_from_bytes(".github/workflows/ci.yml", ci.as_bytes());
+    assert_eq!(res.path_refs.len(), 40);
+}

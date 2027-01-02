@@ -1,7 +1,7 @@
 //! graphify-go `internal/ts/ts_test.go`, and the plan's Task 14 tests.
 
 use crate::ts::ts::limit_with;
-use crate::ts::{budget, limit, parse, with_budget};
+use crate::ts::{MAX_DEPTH, budget, limit, parse, too_deep_line, with_budget};
 
 #[test]
 fn test_limit() {
@@ -90,4 +90,28 @@ fn with_budget_restores_after_a_panic() {
     let r = std::panic::catch_unwind(|| with_budget(7, || -> u32 { panic!("boom") }));
     assert!(r.is_err(), "the panic reaches the caller");
     assert_eq!(budget(), outer, "budget after the panic");
+}
+
+/// D-1362: a tree the walks of the extractors could overflow the stack with is not read.
+#[test]
+fn a_tree_has_a_depth_limit() {
+    let json = arborist_grammars::json::language();
+    let powershell = arborist_grammars::powershell::language();
+    let n = MAX_DEPTH as usize;
+    let nest = |n: usize| "[\n".repeat(n) + &"]".repeat(n);
+    // The root and the two levels of the innermost `[ ]`.
+    assert_eq!(parse(nest(n - 2).as_bytes(), json, |_| ()), Some(()));
+    assert_eq!(too_deep_line(), None);
+    assert_eq!(parse(nest(n + 5).as_bytes(), json, |_| ()), None);
+    let line = too_deep_line().expect("a line");
+    assert!(line.abs_diff(MAX_DEPTH) < 10, "{line}");
+    // Another reason, and no old line with it.
+    let go = b"package p\n\nfunc A() {\n\tif v, ok := m[\"a\"]; ok {\n\t}\n}\n";
+    let golang = arborist_grammars::golang::language();
+    assert_eq!(with_budget(2, || parse(go, golang, |_| ())), None);
+    assert_eq!(too_deep_line(), None);
+    // 15 levels for each `{ }`.
+    let src = format!("$x = {}{}", "{".repeat(18_000), "}".repeat(18_000));
+    assert_eq!(parse(src.as_bytes(), powershell, |_| ()), None);
+    assert_eq!(too_deep_line(), Some(1));
 }

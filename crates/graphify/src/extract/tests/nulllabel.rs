@@ -389,3 +389,38 @@ fn test_null_label_fixture() {
         "fixture ComputedName = {got:?}, want eg-ue1-prod-app-public"
     );
 }
+
+/// `label_order` can repeat a name, so the id can be the square of the source.
+#[test]
+fn test_compose_id_of_endless_text() {
+    let order = |n| {
+        let (name, order) = ("x".repeat(1000), "\"name\", ".repeat(n));
+        compose_from_hcl(&format!("name = \"{name}\"\nlabel_order = [{order}]"))
+    };
+    assert_eq!(order(2).len(), 2001);
+    assert_eq!(order(1000), "");
+}
+
+/// Each label of a context copied the whole list of its parent, and its own inputs.
+#[test]
+fn test_null_label_lists_keep_what_an_id_can_hold() {
+    let list = "\"a\", ".repeat(10_000);
+    let label = |name: &str, body: &str| {
+        format!("module \"{name}\" {{\n  source = \"cloudposse/label/null\"\n{body}\n}}\n")
+    };
+    let inherit = "name = \"x\"\nattributes = [\"b\"]\ncontext = module.p.context";
+    let src = label(
+        "p",
+        &format!("attributes = [{list}]\nlabel_order = [{list}]"),
+    ) + &label("this", inherit);
+    let r = file_from_bytes("main.tf", src.as_bytes());
+    for l in &r.null_labels {
+        assert!(l.inputs.attrs.len() < 5000 && l.inputs.label_order.len() < 5000);
+    }
+    let ext = resolve_files(&[r], &["main.tf"]);
+    assert_eq!(computed_name_of(&ext, "tf"), "x-b (partial)");
+    // A list that does fit is whole.
+    let src = label("p", "attributes = [\"a\", \"c\"]") + &label("this", inherit);
+    let ext = resolve_files(&[file_from_bytes("main.tf", src.as_bytes())], &["main.tf"]);
+    assert_eq!(computed_name_of(&ext, "tf"), "x-a-c-b");
+}

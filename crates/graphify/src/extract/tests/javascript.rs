@@ -217,3 +217,38 @@ fn test_extract_js_smoke() {
         assert!(!res.nodes.is_empty(), "{rel}: no file node");
     }
 }
+
+/// An id does not grow with the depth of the namespaces (as D-1222 for OCaml).
+#[test]
+fn deep_namespaces_keep_ids_bounded() {
+    let n = 300;
+    let src = "namespace Abcdefgh {".repeat(n) + &"}".repeat(n);
+    let r = crate::extract::tests::util::extract_fast("a.ts", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "Abcdefgh"));
+    let longest = r.nodes.iter().map(|n| n.id.len()).max();
+    assert!(longest <= Some(1024), "{longest:?}");
+}
+
+/// Each field looked at every type reference of the file.
+#[test]
+fn many_decorated_ts_fields_stay_fast() {
+    let fields: String = (0..3_000).map(|i| format!("@Dec() a{i}: A;\n")).collect();
+    let src = format!("class C {{\n{fields}}}\n");
+    let r = crate::extract::tests::util::extract_fast("a.ts", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "C.a2999"));
+}
+
+/// Each child was found by a scan from the first one.
+#[test]
+fn wide_js_error_node_stays_fast() {
+    crate::extract::tests::util::extract_fast("a.js", &"new A(".repeat(16_000));
+}
+
+/// Each decorator that the file does not define read all its nodes.
+#[test]
+fn many_unknown_decorators_resolve_fast() {
+    let fields: String = (0..16_000).map(|i| format!("@Dec() a{i};\n")).collect();
+    let src = format!("class C {{\n{fields}}}\n");
+    let results = [file_from_bytes("a.ts", src.as_bytes())];
+    crate::testutil::in_time(|| resolve(&results, &["a.ts".to_string()], 1));
+}

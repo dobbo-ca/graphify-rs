@@ -13,7 +13,9 @@ use arborist::Node;
 use gostd::strings::trim_space;
 use gostd::unicode::is_upper;
 
-use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
+use super::builder::{
+    Builder, kids, line, named_kids as named, nested_path, node_text, parse_root, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::field_text;
 use crate::idutil::make_id;
@@ -23,6 +25,11 @@ use crate::model::{Confidence, Edge, Loc, Relation, rel};
 static CALL_KINDS: OnceLock<u32> = OnceLock::new();
 /// Go `csInterfaceKinds`, named by [`register_kinds`].
 static INTERFACE_KINDS: OnceLock<u32> = OnceLock::new();
+
+/// D-1370: the `using`s of a scope that are read at most, and their bytes: each type of it holds a
+/// copy.
+const CS_USINGS: usize = 256;
+const CS_USING_BYTES: usize = 16 << 10;
 
 /// Names this language's kinds in Go's init order and stores its masks (see `kinds`):
 /// `csCallKinds` (`csharp.go:433`), then `csInterfaceKinds` (`csharp.go:956`).
@@ -101,16 +108,6 @@ pub(crate) fn extract_csharp(rel: &str, src: &[u8]) -> Option<Result> {
 /// Go `strings.Cut(s, sep)`'s first result: `s` before the first `sep`, all of `s` without one.
 fn cut_before<'s>(s: &'s str, sep: &str) -> &'s str {
     s.split_once(sep).map_or(s, |(a, _)| a)
-}
-
-/// The children of `n`.
-fn kids<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.child_count()).filter_map(move |i| n.child(i))
-}
-
-/// The named children of `n`.
-fn named<'t>(n: Node<'t>) -> impl Iterator<Item = Node<'t>> {
-    (0..n.named_child_count()).filter_map(move |i| n.named_child(i))
 }
 
 /// The five type declaration kinds `csharp.go` handles alike.
@@ -329,7 +326,8 @@ impl Ex<'_> {
         let mut seen: HashSet<(&str, &str)> = HashSet::default();
         let mut queue: Vec<(&str, &str)> = vec![(ns, name)];
         let mut i = 0;
-        while i < queue.len() {
+        // D-1370: the 64 nearest.
+        while i < queue.len() && seen.len() < 64 {
             let (ns, q) = queue[i];
             i += 1;
             if !seen.insert((ns, q)) {
@@ -465,7 +463,9 @@ impl Ex<'_> {
                         let odd = |c| matches!(c, '/' | '\\') || gostd::unicode::is_space(c);
                         self.unsure |= in_if || a.contains(odd);
                     }
-                    if !u.is_empty() {
+                    let bytes: usize = uses.iter().map(String::len).sum();
+                    let room = uses.len() < CS_USINGS && bytes + u.len() <= CS_USING_BYTES;
+                    if !u.is_empty() && room {
                         // #674: the namespace that the `using`s after it are in.
                         // Its length only: every type of the namespace holds a copy.
                         let at = super::resolve::cs_plain(&ns).len();
@@ -605,7 +605,7 @@ impl Ex<'_> {
         }
         let type_id = self.cs_type_id(&name, ns);
         self.b.def(&type_id, &name, &name, line(n));
-        let tps = cs_type_params(n, &HashSet::default(), src);
+        let mut tps = cs_type_params(n, &HashSet::default(), src);
         let key = cs_arity_key(&name, tps.len());
         // #349: a `partial` half, for resolve to merge with the others of its namespace.
         let ns_or = if ns.is_empty() { "-" } else { ns };
@@ -615,7 +615,7 @@ impl Ex<'_> {
             self.b.res.cs_nested.push(format!("P {type_id} {part}"));
         }
         self.cur_key = key.clone();
-        self.b.nested.scope = name.clone();
+        self.b.nested.scope = nested_path("", &name);
         let fields = self.cs_fields_up(ns, &key);
         let mut nested = HashSet::default();
         cs_nested_types(n, src, &mut nested);
@@ -792,7 +792,7 @@ impl Ex<'_> {
                     continue;
                 }
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &name, (&part, partial), &tps, ifaces);
+                    self.cs_nested(m, &type_id, &name, (&part, partial), &mut tps, ifaces);
                     continue;
                 }
                 _ => continue,
@@ -900,9 +900,6 @@ impl Ex<'_> {
         };
         let (low, arity, variadic) = cs_shape(fn_node.child_by_field_name("parameters"), src);
         let own_nested = &self.own_nested;
-        // Made only for a generic call: a type with many members can nest many types.
-        let skip: std::cell::OnceCell<HashSet<String>> = std::cell::OnceCell::new();
-        let skip = || skip.get_or_init(|| tps.union(own_nested).cloned().collect());
         let mask = *CALL_KINDS
             .get()
             .expect("kinds::register_kinds not called before extract_csharp");
@@ -950,7 +947,7 @@ impl Ex<'_> {
                         b.call_recv(caller_id, &callee, &argc, line(c));
                     }
                 }
-                "generic_name" => cs_targs(b, caller_id, f, skip(), src),
+                "generic_name" => cs_targs(b, caller_id, f, tps, own_nested, src),
                 "member_access_expression" => {
                     name = f.child_by_field_name("name");
                     recv = f.child_by_field_name("expression");
@@ -968,7 +965,7 @@ impl Ex<'_> {
             };
             let mut callee = node_text(name, src).into_owned();
             if name.kind() == "generic_name" {
-                cs_targs(b, caller_id, name, skip(), src);
+                cs_targs(b, caller_id, name, tps, own_nested, src);
                 if let Some(id) = named(name).find(|id| id.kind() == "identifier") {
                     callee = node_text(id, src).into_owned();
                 }
@@ -1113,7 +1110,8 @@ impl Ex<'_> {
     /// types of two owners stay apart. Like the other types it has no `CsTypes` entry or def, so
     /// nothing binds to it by name. D-168: its calls bind to the nested methods of the file
     /// (`nested_calls`). #349: `outer_part` is the namespace and path, with arities, of the outer
-    /// type, and whether it and each type around it is `partial`.
+    /// type, and whether it and each type around it is `partial`. `tps` holds the type parameters
+    /// of the types around; those of `n` are in it while `n` is read.
     // ponytail: overloads of a nested method share one node; add the signature to the key when
     // the call resolver learns nested types.
     fn cs_nested(
@@ -1122,7 +1120,7 @@ impl Ex<'_> {
         outer_id: &str,
         outer_path: &str,
         outer_part: (&str, bool),
-        tps: &HashSet<String>,
+        tps: &mut HashSet<String>,
         ifaces: &HashSet<String>,
     ) {
         let src = self.src;
@@ -1130,15 +1128,16 @@ impl Ex<'_> {
         if name.is_empty() {
             return;
         }
-        let path = format!("{outer_path}.{name}");
+        let path = nested_path(outer_path, &name);
         self.b.nested.add_type(&path);
         let type_id = self.b.child_id(outer_id, &name);
         self.b
             .res
             .cs_nested
             .push(format!("T {outer_id} {name} {type_id}"));
-        let arity = cs_type_params(n, &HashSet::default(), src).len();
-        let part = format!("{}.{name}`{arity}", outer_part.0);
+        let mut own = cs_type_params(n, &HashSet::default(), src);
+        let arity = own.len();
+        let part = nested_path(outer_part.0, &format!("{name}`{arity}"));
         let half = outer_part.1 && cs_modifier(n, src, &["partial"]);
         let tag = if half { 'N' } else { 'A' };
         self.b.res.cs_nested.push(format!("{tag} {type_id} {part}"));
@@ -1148,26 +1147,29 @@ impl Ex<'_> {
             self.cs_delegate_ctor(&type_id, &name, n);
             self.b.res.cs_nested.push(format!("D {type_id}"));
         }
-        let tps = cs_type_params(n, tps, src);
-        cs_bases(&mut self.b, &type_id, n, src, ifaces, &tps);
+        own.retain(|p| tps.insert(p.clone()));
+        cs_bases(&mut self.b, &type_id, n, src, ifaces, tps);
         let Some(body) = n.child_by_field_name("body") else {
+            for p in &own {
+                tps.remove(p);
+            }
             return;
         };
         // D-392: its primary constructor and other halves are not read.
-        let unseen = cs_unseen_base(n, src, ifaces, &tps)
+        let unseen = cs_unseen_base(n, src, ifaces, tps)
             || kids(n).any(|k| k.kind() == "parameter_list")
             || cs_modifier(n, src, &["partial"]);
         let mut values: HashMap<String, String> = HashMap::default();
         for m in kids(body) {
-            cs_field(&mut values, m, &tps, src);
+            cs_field(&mut values, m, tps, src);
             for v in cs_init_values(m) {
                 self.cs_nested_calls(v, &type_id, &path);
-                self.cs_calls(v, &type_id, &HashMap::default(), &tps);
+                self.cs_calls(v, &type_id, &HashMap::default(), tps);
             }
             let explicit = cs_explicit(m).map(|e| node_text(e, src));
             let mname = match m.kind() {
                 k if is_type_decl(k) || k == "delegate_declaration" => {
-                    self.cs_nested(m, &type_id, &path, (&part, half), &tps, ifaces);
+                    self.cs_nested(m, &type_id, &path, (&part, half), tps, ifaces);
                     continue;
                 }
                 "constructor_declaration" => name.clone(),
@@ -1186,7 +1188,7 @@ impl Ex<'_> {
                         self.b.add_node(&pid, &pname, line(m));
                         self.cs_contains(&type_id, &pid, m, rel("defines"));
                         self.cs_nested_calls(m, &pid, &path);
-                        self.cs_calls(m, &pid, &HashMap::default(), &tps);
+                        self.cs_calls(m, &pid, &HashMap::default(), tps);
                     }
                     continue;
                 }
@@ -1220,7 +1222,7 @@ impl Ex<'_> {
                     .res
                     .cs_nested
                     .push(format!("M {type_id} {mname} {mid}"));
-                let ret = cs_return_info(m, &tps, src);
+                let ret = cs_return_info(m, tps, src);
                 self.b
                     .res
                     .cs_nested
@@ -1236,7 +1238,7 @@ impl Ex<'_> {
             }
             self.cs_nested_calls(m, &mid, &path);
             // #506: the calls no nested method binds go to the resolver.
-            self.cs_calls(m, &mid, &HashMap::default(), &tps);
+            self.cs_calls(m, &mid, &HashMap::default(), tps);
         }
         if unseen {
             self.b.res.cs_nested.push(format!("O {type_id}"));
@@ -1247,6 +1249,9 @@ impl Ex<'_> {
             .collect();
         values.sort();
         self.b.res.cs_nested.extend(values);
+        for p in &own {
+            tps.remove(p);
+        }
     }
 
     /// D-392: records the names the event declaration `m` in a type of kind `owner` declares:
@@ -1454,13 +1459,24 @@ fn node_text_opt(n: Option<Node<'_>>, src: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Go `targs` in `csCalls`: the type arguments of the generic_name `g`, as `Arg` refs.
-fn cs_targs(b: &mut Builder, caller_id: &str, g: Node<'_>, skip: &HashSet<String>, src: &[u8]) {
+/// Go `targs` in `csCalls`: the type arguments of the generic_name `g`, as `Arg` refs, but for the
+/// names in `skip` and `nested`. A type with many members can nest many types: no copy of them here.
+fn cs_targs(
+    b: &mut Builder,
+    caller_id: &str,
+    g: Node<'_>,
+    skip: &HashSet<String>,
+    nested: &HashSet<String>,
+    src: &[u8],
+) {
     let n = b.res.type_refs.len();
     cs_type_args(b, caller_id, g, skip, src);
-    for t in &mut b.res.type_refs[n..] {
+    let mut args = b.res.type_refs.split_off(n);
+    args.retain(|t| !nested.contains(&*t.name));
+    for t in &mut args {
         t.arg = true;
     }
+    b.res.type_refs.extend(args);
 }
 
 /// Go `csField`: adds a field or property declaration `m` to the table: name -> type,
@@ -1537,7 +1553,8 @@ fn cs_arity_key(name: &str, arity: usize) -> String {
     format!("{name}`{arity}")
 }
 
-/// Go `csNamespace`: the namespace `n` declares inside `ns`.
+/// Go `csNamespace`: the namespace `n` declares inside `ns`. D-1370: of a name over `CS_PATH` bytes,
+/// which the resolver does not read, no more than shows that: each type of it holds a copy.
 fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
     let mut name = field_text(n, "name", src);
     if name.contains('/') {
@@ -1547,10 +1564,12 @@ fn cs_namespace(ns: &str, n: Node<'_>, src: &[u8]) -> String {
     }
     // Spaces split CsTypes codes.
     let name = name.replace(' ', "\t");
-    if ns.is_empty() {
-        return name;
-    }
-    format!("{ns}.{name}")
+    let mut full = match ns {
+        "" => name,
+        _ => format!("{ns}.{name}"),
+    };
+    full.truncate(full.ceil_char_boundary(super::resolve::CS_PATH + 1));
+    full
 }
 
 /// Go `csUseCode`: the CsTypes code of a using directive: `+A.B` for a namespace, `&X=A.B` for
@@ -3002,6 +3021,10 @@ fn cs_if_groups(src: &[u8]) -> Vec<std::ops::Range<usize>> {
     out
 }
 
+/// The depth down to which a `#if` in a `#if` is a group: one further down is part of the branch
+/// around it. `pp_settle` reads the text of a branch once per group around it.
+const PP_DEPTH: usize = 32;
+
 /// D-095: a copy of `src` with every preprocessor line blanked, and each later `#elif`/`#else`
 /// branch too when its braces or parentheses do not balance or it re-declares a member (name and
 /// arity) of a kept branch: tree-sitter reads both sides of `#if A {` / `#else {` as one stream
@@ -3025,6 +3048,8 @@ fn cs_blank_directives(src: &[u8]) -> Option<Vec<u8>> {
     // Group the lines by their directives.
     let mut root: Vec<PpItem> = Vec::new();
     let mut stack: Vec<Vec<PpBranch>> = Vec::new();
+    // The open groups inside a group at `PP_DEPTH`.
+    let mut deeper = 0usize;
     fn push(stack: &mut [Vec<PpBranch>], root: &mut Vec<PpItem>, item: PpItem) {
         match stack.last_mut().and_then(|g| g.last_mut()) {
             Some(b) => b.items.push(item),
@@ -3046,6 +3071,9 @@ fn cs_blank_directives(src: &[u8]) -> Option<Vec<u8>> {
             .copied()
             .collect();
         match word.as_slice() {
+            b"if" if stack.len() == PP_DEPTH => deeper += 1,
+            b"elif" | b"else" if deeper > 0 => {}
+            b"endif" if deeper > 0 => deeper -= 1,
             b"if" => stack.push(vec![PpBranch { items: Vec::new() }]),
             b"elif" | b"else" => {
                 if let Some(g) = stack.last_mut() {
@@ -3176,6 +3204,7 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
         b"this",
     ];
     let word = |c: &u8| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'@';
+    let ends = cs_ends(text);
     let mut sigs = Vec::new();
     let (mut depth, mut p) = (0i32, 0);
     while p < text.len() {
@@ -3213,20 +3242,8 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
             q += 1;
         }
         if text.get(q) == Some(&b'<') {
-            let mut d = 0;
-            while let Some(c) = text.get(q) {
-                match c {
-                    b'<' => d += 1,
-                    b'>' => d -= 1,
-                    b'(' | b')' | b'{' | b'}' | b';' => break,
-                    _ => {}
-                }
-                q += 1;
-                if d == 0 {
-                    break;
-                }
-            }
-            if d != 0 {
+            q = ends[q];
+            if q == 0 {
                 continue;
             }
             while text.get(q).is_some_and(u8::is_ascii_whitespace) {
@@ -3237,27 +3254,47 @@ fn cs_member_sigs(text: &[u8]) -> Vec<(Vec<u8>, i32)> {
             Some(b'{') => sigs.push((name.to_vec(), -1)),
             Some(b'=') if text.get(q + 1) == Some(&b'>') => sigs.push((name.to_vec(), -1)),
             Some(b'(') => {
-                let mut depth = 0i32;
-                let mut commas = 0;
-                let mut empty = true;
-                for c in &text[q + 1..] {
-                    match c {
-                        b'(' | b'[' | b'{' | b'<' => depth += 1,
-                        b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
-                        b')' => break,
-                        b',' if depth == 0 => commas += 1,
-                        _ => {}
-                    }
-                    if !c.is_ascii_whitespace() {
-                        empty = false;
-                    }
-                }
-                sigs.push((name.to_vec(), if empty { 0 } else { commas + 1 }));
+                let first = text[q + 1..].iter().find(|c| !c.is_ascii_whitespace());
+                let empty = first.is_none_or(|c| *c == b')');
+                sigs.push((name.to_vec(), if empty { 0 } else { ends[q] as i32 + 1 }));
             }
             _ => {}
         }
     }
     sigs
+}
+
+/// For each `<` of `text` the index after the `>` that closes it, 0 when a bracket or `;` comes
+/// first; for each `(` the number of commas at its level before the `)` that ends the list. In one
+/// pass from the end: a pass for each bracket is quadratic in a run of unclosed ones.
+fn cs_ends(text: &[u8]) -> Vec<usize> {
+    let mut ends = vec![0; text.len()];
+    // The `>` that no `<` has taken yet.
+    let mut angles = Vec::new();
+    // The commas from here to the end of the list around, then those of the lists around that.
+    let (mut commas, mut outer) = (0, Vec::new());
+    for (i, c) in text.iter().enumerate().rev() {
+        match c {
+            b'>' => angles.push(i + 1),
+            b'<' => ends[i] = angles.pop().unwrap_or(0),
+            b'(' | b')' | b'{' | b'}' | b';' => angles.clear(),
+            _ => {}
+        }
+        match c {
+            b'(' | b'[' | b'{' | b'<' => {
+                if *c == b'(' {
+                    ends[i] = commas;
+                }
+                commas = outer.pop().unwrap_or(0);
+            }
+            b')' => outer.push(std::mem::take(&mut commas)),
+            // One with no open bracket in the list does not end it.
+            b']' | b'}' | b'>' => outer.push(commas),
+            b',' => commas += 1,
+            _ => {}
+        }
+    }
+    ends
 }
 
 /// A copy of `src` with comments, strings and character literals blanked (newlines kept), and
@@ -3311,11 +3348,13 @@ fn cs_mask(src: &[u8]) -> (Vec<u8>, Vec<bool>) {
                 i += 1;
             }
             St::Raw(q) => {
-                if c == b'"' && quotes(i) >= q {
+                if c == b'"' {
                     let run = quotes(i);
                     (i..i + run).for_each(|k| blank(&mut m, k));
                     i += run;
-                    st = St::Code;
+                    if run >= q {
+                        st = St::Code;
+                    }
                 } else {
                     blank(&mut m, i);
                     i += 1;

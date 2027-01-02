@@ -5,7 +5,7 @@
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,25 @@ use crate::goerr::{link_error, path_error};
 /// sets mode `perm`, and renames it over `path`, so a concurrent reader sees either the old file
 /// or the complete new one.
 pub fn write_file_atomic(path: &Path, data: &[u8], perm: u32) -> io::Result<()> {
-    write_temp(path, perm, |f| f.write_all(data))
+    write_temp(path, 0o600, Some(perm), |f| f.write_all(data))
+}
+
+/// Go `os.WriteFile(path, data, perm)`, but through a rename, so a write that stops partway leaves
+/// the old file. An existing file keeps its mode, and one that cannot be opened for writing stays
+/// an error; a new one gets `perm` less the umask.
+pub fn rewrite_file(path: &Path, data: &[u8], perm: u32) -> io::Result<()> {
+    let old = fs::metadata(path).ok().filter(fs::Metadata::is_file);
+    let (create, perm) = match old {
+        Some(m) => {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .map_err(|e| path_error("open", path, &e))?;
+            (0o600, Some(m.permissions().mode()))
+        }
+        None => (perm, None),
+    };
+    write_temp(path, create, perm, |f| f.write_all(data))
 }
 
 /// Go `fsutil.WriteAtomic`: [`write_file_atomic`] for content made piece by piece; `write`
@@ -38,7 +56,7 @@ pub fn write_atomic_then(
     write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     before: impl FnOnce(&Path),
 ) -> io::Result<()> {
-    write_temp(path, perm, |f| {
+    write_temp(path, 0o600, Some(perm), |f| {
         let mut bw = BufWriter::with_capacity(1 << 20, &mut *f);
         write(&mut bw)?;
         bw.flush()?;
@@ -105,14 +123,40 @@ pub fn remove_stale_temps(dir: &Path) {
     }
 }
 
-/// Go `writeAtomic`. The temp file is removed on every path but a successful rename (Go's
-/// deferred `os.Remove`).
+/// Whether `path` is a device or a FIFO, or a link the system keeps for one (`/dev/stdout`,
+/// `/dev/fd/63`): a rename would put a file in its place, for root also at `/dev/null`. A link
+/// anywhere else is not followed (D-450).
+fn is_special(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        let t = m.file_type();
+        let system = || {
+            path.parent()
+                .is_some_and(|p| p == Path::new("/dev") || p == Path::new("/dev/fd"))
+        };
+        t.is_fifo() || t.is_char_device() || t.is_block_device() || (t.is_symlink() && system())
+    })
+}
+
+/// Go `writeAtomic`. The temp file is made with mode `create`, and then gets `perm` when that is
+/// given. It is removed on every path but a successful rename (Go's deferred `os.Remove`). A
+/// special file is written in place (D-1355).
 fn write_temp(
     path: &Path,
-    perm: u32,
+    create: u32,
+    perm: Option<u32>,
     write: impl FnOnce(&mut TempFile) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut f = create_temp(dir_of(path))?;
+    if is_special(path) {
+        // No `create`: what was there a moment ago is what is written to.
+        let f = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|e| path_error("open", path, &e))?;
+        let name = path.to_path_buf();
+        return write(&mut TempFile { f, name });
+    }
+    let mut f = create_temp(dir_of(path), create)?;
     let tmp = f.name.clone();
     let result = fill_and_rename(&mut f, path, perm, write);
     drop(f);
@@ -123,16 +167,18 @@ fn write_temp(
     result
 }
 
-/// The body of Go `writeAtomic` after `CreateTemp`: write, `Chmod(perm)`, `Rename`.
+/// The body of Go `writeAtomic` after `CreateTemp`: write, `Chmod(perm)` when it is given, `Rename`.
 fn fill_and_rename(
     f: &mut TempFile,
     path: &Path,
-    perm: u32,
+    perm: Option<u32>,
     write: impl FnOnce(&mut TempFile) -> io::Result<()>,
 ) -> io::Result<()> {
     write(f)?;
-    f.f.set_permissions(Permissions::from_mode(perm & 0o7777))
-        .map_err(|e| path_error("chmod", &f.name, &e))?;
+    if let Some(perm) = perm {
+        f.f.set_permissions(Permissions::from_mode(perm & 0o7777))
+            .map_err(|e| path_error("chmod", &f.name, &e))?;
+    }
     fs::rename(&f.name, path).map_err(|e| link_error("rename", &f.name, path, &e))
 }
 
@@ -145,10 +191,10 @@ fn dir_of(path: &Path) -> &Path {
 }
 
 /// Go `os.CreateTemp(dir, ".gfy-*")`: `.gfy-` and a random decimal number, created with
-/// `O_EXCL` and mode 0600; a name that exists is tried again, at most 10,000 times. An open
+/// `O_EXCL` and `mode` (Go: 0600); a name that exists is tried again, at most 10,000 times. An open
 /// error is Go's `open <name>: ...`; running out of names is `createtemp <dir>/.gfy-*: file
 /// already exists`.
-fn create_temp(dir: &Path) -> io::Result<TempFile> {
+fn create_temp(dir: &Path, mode: u32) -> io::Result<TempFile> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seed = RandomState::new();
     for _ in 0..10_000 {
@@ -160,7 +206,7 @@ fn create_temp(dir: &Path) -> io::Result<TempFile> {
             .read(true)
             .write(true)
             .create_new(true)
-            .mode(0o600)
+            .mode(mode)
             .open(&name)
         {
             Ok(f) => {

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use super::extract::{LabelInputs, ModInvoke, NullLabelRef, Result, SegVal};
-use super::nulllabel::{LABEL_SCALARS, SegState, compose_id};
+use super::nulllabel::{LABEL_SCALARS, SegState, compose_id, id_items};
 use super::terraform::LIST_SEP;
 use crate::model::Extraction;
 
@@ -150,7 +150,7 @@ fn resolve_one_null_label(
             res.attrs = if v.is_empty() {
                 Vec::new()
             } else {
-                v.split(LIST_SEP).map(String::from).collect()
+                id_items(v.split(LIST_SEP).map(String::from))
             };
             res.attr_state = SegState::Known;
         }
@@ -212,11 +212,8 @@ fn inherit_context(child: &mut LabelInputs, parent: &LabelInputs) {
         }
     }
     if parent.attr_state == SegState::Known {
-        let mut merged = parent.attrs.clone();
-        if child.attr_state == SegState::Known {
-            merged.extend(child.attrs.iter().cloned());
-        }
-        child.attrs = merged;
+        // A list that is not `Known` is empty.
+        child.attrs = id_items(parent.attrs.iter().chain(&child.attrs).cloned());
         child.attr_state = SegState::Known;
     }
     // Clear the child's "pending inheritance" markers ONLY when the resolved parent is itself

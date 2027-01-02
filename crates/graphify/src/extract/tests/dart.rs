@@ -180,6 +180,15 @@ fn dart_ordinary_open_brackets_are_not_over_budget() {
     }
 }
 
+/// A no-break space is white space of two bytes: the type of a `typedef` starts inside it.
+#[test]
+fn dart_typedef_of_a_wide_space() {
+    for space in ["\u{a0}", "\u{2028}", " \u{3000}"] {
+        let r = file_from_bytes("a.dart", format!("typedef A = {space};\n").as_bytes());
+        assert!(r.nodes.iter().any(|n| n.label == "A"), "{space:?}");
+    }
+}
+
 #[test]
 fn dart_comments_are_those_of_upstreams_pattern() {
     let found = |s: &str| -> Vec<String> {

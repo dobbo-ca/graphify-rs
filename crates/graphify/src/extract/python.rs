@@ -6,7 +6,7 @@
 //! here they are the fields of [`Py`], beside a `Builder`.
 
 use crate::fasthash::{HashMap, HashSet};
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::{LazyLock, OnceLock};
 
@@ -16,8 +16,8 @@ use gostd::regexp::Regexp;
 use gostd::strings::{bytes_trim_space, trim_space};
 
 use super::builder::{
-    Builder, base_type_name, bind_type, go_text, line, node_text, parse_root, py_word, recv_text,
-    walk_kinds,
+    Builder, base_type_name, bind_type, go_text, kids, line, named_kids, node_text, parse_root,
+    py_word, recv_text, walk_kinds,
 };
 use super::extract::{
     Def, INDIRECT_RECV, ImportAlias, PY_FALLBACK, PY_REBOUND, PY_TYPE_ONLY, Result,
@@ -36,6 +36,7 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
         let py_reordered = py_reordered(other.unwrap_or_default(), &bindings);
         let mut p = Py {
             b: Builder::new(rel),
+            root,
             py_mods,
             py_reordered,
             py_paths: py_module_paths(root, src),
@@ -55,17 +56,19 @@ pub(crate) fn extract_python(rel: &str, src: &[u8]) -> Option<Result> {
             in_err: false,
             py_scope: Vec::new(),
             py_scoped: PyScoped::default(),
+            py_tparams: Vec::new(),
+            py_assigned: OnceCell::new(),
+            py_off: OnceCell::new(),
+            py_body_defs: HashMap::default(),
             py_marks: if py_is_test_module(rel) {
                 py_pytestmarks(root, src)
             } else {
-                Vec::new()
+                PyTestMarks::default()
             },
         };
 
-        for i in 0..root.child_count() {
-            if let Some(n) = root.child(i) {
-                p.py_statement(n, src);
-            }
+        for n in kids(root) {
+            p.py_statement(n, src);
         }
         // The names a module-level def, class or from-import of the file binds.
         for d in &p.b.res.defs {
@@ -165,6 +168,7 @@ struct PyBody<'t> {
 /// The Go `builder` fields python.go reads, beside the [`Builder`].
 struct Py<'t> {
     b: Builder,
+    root: Node<'t>,
     /// Go `pyMods`: `None` is Go's nil map (a star import).
     py_mods: Option<HashMap<String, PyImported>>,
     /// #1020: see [`py_reordered`].
@@ -201,9 +205,16 @@ struct Py<'t> {
     /// so far, innermost last. A name in a class body sees those of that body alone.
     py_scope: Vec<HashMap<String, bool>>,
     py_scoped: PyScoped,
-    /// D-236: the assignments of a test module to `pytestmark` or to a `parametrize` mark, each
-    /// with the module or class around it.
-    py_marks: Vec<(Node<'t>, Node<'t>)>,
+    /// D-236: the marks of a test module.
+    py_marks: PyTestMarks,
+    /// D-111: the PEP 695 type parameters of each def and class around the walk that has some.
+    py_tparams: Vec<HashSet<String>>,
+    /// See [`py_assigned`].
+    py_assigned: OnceCell<HashSet<String>>,
+    /// See [`py_off_flags`].
+    py_off: OnceCell<HashSet<String>>,
+    /// The defs directly in a class body by name, the first of each, by the start of the body.
+    py_body_defs: HashMap<u32, HashMap<String, Node<'t>>>,
 }
 
 impl<'t> Py<'t> {
@@ -233,10 +244,8 @@ impl<'t> Py<'t> {
             // found there has methods labelled `.name()` as upstream writes them (no `labels differ`).
             "ERROR" => {
                 let was = std::mem::replace(&mut self.in_err, true);
-                for i in 0..n.child_count() {
-                    if let Some(c) = n.child(i) {
-                        self.py_statement(c, src);
-                    }
+                for c in kids(n) {
+                    self.py_statement(c, src);
                 }
                 self.in_err = was;
             }
@@ -292,8 +301,7 @@ impl<'t> Py<'t> {
         match n.kind() {
             "function_definition" | "class_definition" | "lambda" => return,
             "dictionary" | "list" | "set" | "tuple" => {
-                for i in 0..n.named_child_count() {
-                    let Some(c) = n.named_child(i) else { continue };
+                for c in named_kids(n) {
                     let v = if c.kind() == "pair" {
                         c.child_by_field_name("value")
                     } else {
@@ -306,10 +314,8 @@ impl<'t> Py<'t> {
             }
             _ => {}
         }
-        for i in 0..n.named_child_count() {
-            if let Some(c) = n.named_child(i) {
-                self.py_table_scan(c, src);
-            }
+        for c in named_kids(n) {
+            self.py_table_scan(c, src);
         }
     }
 
@@ -368,10 +374,9 @@ impl<'t> Py<'t> {
             "if_statement" | "elif_clause" => guard = py_type_checking(n, src),
             _ => {}
         }
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
-            let consequence = n.field_name_for_child(i) == Some("consequence");
-            self.py_nested_imports(c, src, type_only || (guard && consequence));
+        for c in kids(n) {
+            let guarded = guard && n.child_by_field_name("consequence") == Some(c);
+            self.py_nested_imports(c, src, type_only || guarded);
         }
     }
 
@@ -431,7 +436,10 @@ impl<'t> Py<'t> {
         if let Some(body) = n.child_by_field_name("body") {
             py_fixture_shadows(body, &class_id, src, &mut self.b.res.py_fixtures);
             self.py_scope.push(HashMap::default());
+            let depth = self.py_tparams.len();
+            self.py_tparams.extend(py_type_params(n, src));
             self.py_members(body, &class_id, &name, owner.is_some(), src);
+            self.py_tparams.truncate(depth);
             self.py_scope.pop();
         }
     }
@@ -479,10 +487,7 @@ impl<'t> Py<'t> {
         src: &[u8],
     ) {
         let in_body = (block.parent()).is_some_and(|p| p.kind() == "class_definition");
-        for i in 0..block.child_count() {
-            let Some(mut m) = block.child(i) else {
-                continue;
-            };
+        for mut m in kids(block) {
             let mut mdeco = None;
             if m.kind() == "decorated_definition" {
                 mdeco = Some(m);
@@ -524,7 +529,7 @@ impl<'t> Py<'t> {
             let (plain, stub) = if in_body {
                 (None, false)
             } else {
-                py_conditional(m, &mname, src)
+                self.py_conditional(m, &mname, src)
             };
             let loc = line(plain.unwrap_or(m));
             let nodes = self.b.res.nodes.len();
@@ -554,8 +559,7 @@ impl<'t> Py<'t> {
     fn py_imports(&mut self, n: Node<'t>, src: &[u8], type_only: bool) {
         match n.kind() {
             "import_statement" => {
-                for i in 0..n.child_count() {
-                    let Some(c) = n.child(i) else { continue };
+                for c in kids(n) {
                     match c.kind() {
                         "dotted_name" => self.b.imp_typed(&node_text(c, src), line(n), type_only),
                         "aliased_import" => {
@@ -578,11 +582,7 @@ impl<'t> Py<'t> {
                     .imp_typed(&node_text(module, src), line(n), type_only);
                 if let Some(imp) = self.b.res.imps.last_mut() {
                     imp.from_import = true;
-                    for i in 0..n.child_count() {
-                        if n.field_name_for_child(i) != Some("name") {
-                            continue;
-                        }
-                        let Some(mut c) = n.child(i) else { continue };
+                    for mut c in py_names(n) {
                         if c.kind() == "aliased_import" {
                             let Some(name) = c.child_by_field_name("name") else {
                                 continue;
@@ -605,11 +605,7 @@ impl<'t> Py<'t> {
     fn py_import_aliases(&mut self, n: Node<'t>, module: Node<'t>, src: &[u8]) {
         let stem = py_module_stem(module, src); // "" for `from . import N`
         let loc = line(n);
-        for i in 0..n.child_count() {
-            if n.field_name_for_child(i) != Some("name") {
-                continue;
-            }
-            let Some(c) = n.child(i) else { continue };
+        for c in py_names(n) {
             let (local, imported);
             match c.kind() {
                 "dotted_name" => {
@@ -740,8 +736,7 @@ impl<'t> Py<'t> {
                         py_plain_targets(c.child_by_field_name("name"), src, &mut bound);
                     }
                     "parameters" | "lambda_parameters" => {
-                        for i in 0..c.named_child_count() {
-                            let Some(p) = c.named_child(i) else { continue };
+                        for p in named_kids(c) {
                             let name = match p.child_by_field_name("name") {
                                 Some(name) => Some(name),
                                 None if p.kind() == "typed_parameter" => p.named_child(0),
@@ -817,12 +812,13 @@ impl<'t> Py<'t> {
         if py_is_test_module(&self.b.file)
             && (fixture.is_some() || field_text(func, "name", src).starts_with("test"))
         {
-            fix_params = py_fixture_params(func, &self.py_marks, src);
+            fix_params = py_fixture_params(func, &mut self.py_marks, src);
         }
         if let Some(name) = fixture {
             let mut typ = py_fixture_type(func, src, &self.py_scoped);
             let first = typ.split('.').next().unwrap_or("");
-            if !typ.is_empty() && py_reassigned(func, first, src) {
+            let assigned = || self.py_assigned.get_or_init(|| py_assigned(self.root, src));
+            if !typ.is_empty() && assigned().contains(first) {
                 typ.clear();
             }
             let mut record = format!("{caller_id}\t{name}\t{typ}");
@@ -1031,7 +1027,7 @@ impl<'t> Py<'t> {
             }
             // #929 (upstream `_emit_indirect_ref`): `map(work, xs)`, `sort(key=work)`.
             if let Some(args) = c.child_by_field_name("arguments") {
-                for a in (0..args.named_child_count()).filter_map(|i| args.named_child(i)) {
+                for a in named_kids(args) {
                     let a = if a.kind() == "keyword_argument" {
                         a.child_by_field_name("value")
                     } else {
@@ -1388,10 +1384,7 @@ impl<'t> Py<'t> {
         let Some(args) = n.child_by_field_name("superclasses") else {
             return;
         };
-        for i in 0..args.named_child_count() {
-            let Some(arg) = args.named_child(i) else {
-                continue;
-            };
+        for arg in named_kids(args) {
             if arg.kind() == "keyword_argument" {
                 continue;
             }
@@ -1418,16 +1411,17 @@ impl<'t> Py<'t> {
     /// parameter and return annotations name, and to its decorators.
     fn py_refs(&mut self, id: &str, func: Node<'t>, deco: Option<Node<'t>>, src: &[u8]) {
         self.py_decorators(id, deco, src);
+        let depth = self.py_tparams.len();
+        self.py_tparams.extend(py_type_params(func, src));
         if let Some(params) = func.child_by_field_name("parameters") {
-            for i in 0..params.named_child_count() {
-                if let Some(p) = params.named_child(i)
-                    && matches!(p.kind(), "typed_parameter" | "typed_default_parameter")
-                {
+            for p in named_kids(params) {
+                if matches!(p.kind(), "typed_parameter" | "typed_default_parameter") {
                     self.py_type_names(id, p.child_by_field_name("type"), src, line(func));
                 }
             }
         }
         self.py_type_names(id, func.child_by_field_name("return_type"), src, line(func));
+        self.py_tparams.truncate(depth);
     }
 
     /// Go `pyTypeNames`: walks an annotation. A string annotation names nothing.
@@ -1444,7 +1438,7 @@ impl<'t> Py<'t> {
                 };
                 if !PY_TYPE_SKIP.contains(name.as_str())
                     && !self.py_type_vars.contains(&name)
-                    && !py_is_tparam(n, &name, src)
+                    && !self.py_tparams.iter().any(|t| t.contains(&name))
                 {
                     let before = self.b.res.type_refs.len();
                     self.b.ref_(id, &name, "references", false, loc);
@@ -1460,8 +1454,8 @@ impl<'t> Py<'t> {
             }
             _ => {}
         }
-        for i in 0..n.named_child_count() {
-            self.py_type_names(id, n.named_child(i), src, loc);
+        for c in named_kids(n) {
+            self.py_type_names(id, Some(c), src, loc);
         }
     }
 
@@ -1469,8 +1463,7 @@ impl<'t> Py<'t> {
     /// decorated_definition n.
     fn py_decorators(&mut self, id: &str, n: Option<Node<'t>>, src: &[u8]) {
         let Some(n) = n else { return };
-        for i in 0..n.named_child_count() {
-            let Some(d) = n.named_child(i) else { continue };
+        for d in named_kids(n) {
             if d.kind() != "decorator" || d.named_child_count() == 0 {
                 continue;
             }
@@ -1540,28 +1533,18 @@ pub(crate) fn py_rationale(b: &mut Builder, root: Node<'_>, src: &[u8]) {
     }
 }
 
-/// D-111: whether name is a PEP 695 type parameter (`class C[T]`, `def f[T]()`) of a def or class
-/// around n.
-fn py_is_tparam(n: Node<'_>, name: &str, src: &[u8]) -> bool {
-    let mut cur = n.parent();
-    while let Some(a) = cur {
-        if matches!(a.kind(), "function_definition" | "class_definition")
-            && let Some(tp) = a.child_by_field_name("type_parameters")
-        {
-            for i in 0..tp.named_child_count() {
-                // `T`, `T: int`, `*Ts`, `**P`: the name is the first identifier down the first child.
-                let mut p = tp.named_child(i);
-                while let Some(c) = p.filter(|c| c.kind() != "identifier") {
-                    p = c.named_child(0);
-                }
-                if p.is_some_and(|p| node_text(p, src) == name) {
-                    return true;
-                }
-            }
+/// D-111: the PEP 695 type parameters of the def or class `n` (`class C[T]`, `def f[T]()`).
+fn py_type_params(n: Node<'_>, src: &[u8]) -> Option<HashSet<String>> {
+    let tp = n.child_by_field_name("type_parameters")?;
+    // `T`, `T: int`, `*Ts`, `**P`: the name is the first identifier down the first child.
+    let name = |p: Node<'_>| {
+        let mut p = Some(p);
+        while let Some(c) = p.filter(|c| c.kind() != "identifier") {
+            p = c.named_child(0);
         }
-        cur = a.parent();
-    }
-    false
+        p.map(|p| node_text(p, src).into_owned())
+    };
+    Some(named_kids(tp).filter_map(name).collect())
 }
 
 /// Go `pyWalkDocstrings`: recurses the AST attaching each class/function docstring to its
@@ -1584,10 +1567,8 @@ fn py_walk_docstrings(b: &mut Builder, n: Node<'_>, parent_id: &str, src: &[u8])
                     if let Some((text, ln)) = py_docstring(Some(body), src) {
                         b.add_rationale(&text, ln, &nid);
                     }
-                    for i in 0..body.child_count() {
-                        if let Some(c) = body.child(i) {
-                            py_walk_docstrings(b, c, &nid, src);
-                        }
+                    for c in kids(body) {
+                        py_walk_docstrings(b, c, &nid, src);
                     }
                 }
                 return false;
@@ -1939,8 +1920,7 @@ fn py_is_test_module(file: &str) -> bool {
 fn py_decorator_exprs(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
     let deco = n.parent().filter(|p| p.kind() == "decorated_definition");
     deco.into_iter().flat_map(|d| {
-        (0..d.named_child_count())
-            .filter_map(move |i| d.named_child(i))
+        named_kids(d)
             .filter(|c| c.kind() == "decorator")
             .filter_map(|c| c.named_child(0))
     })
@@ -1949,8 +1929,7 @@ fn py_decorator_exprs(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 /// The value of the keyword argument `name` of the call `call`.
 fn py_keyword<'t>(call: Node<'t>, name: &str, src: &[u8]) -> Option<Node<'t>> {
     let args = call.child_by_field_name("arguments")?;
-    (0..args.named_child_count())
-        .filter_map(|i| args.named_child(i))
+    named_kids(args)
         .find(|a| a.kind() == "keyword_argument" && field_text(*a, "name", src) == name)
         .and_then(|a| a.child_by_field_name("value"))
 }
@@ -2007,27 +1986,28 @@ fn py_fixture_shadows(block: Node<'_>, scope: &str, src: &[u8], out: &mut Vec<St
     });
 }
 
-/// D-236: whether the module around `func` assigns `name`: it is then not the class imported
-/// under that name.
-fn py_reassigned(func: Node<'_>, name: &str, src: &[u8]) -> bool {
-    let mut root = func;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let mut found = false;
+/// D-236: what the module assigns: such a name is not the class imported under it.
+fn py_assigned(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut out = HashSet::default();
     super::builder::walk(Some(root), |c| {
-        found |= c.kind() == "assignment" && field_text(c, "left", src) == name;
+        if c.kind() == "assignment" {
+            out.insert(field_text(c, "left", src));
+        }
         !matches!(c.kind(), "function_definition" | "class_definition")
     });
-    found
+    out
 }
 
 /// D-248: the names a module-level statement assigns. An assignment in a `try` that imports the
 /// name is its fallback, not a rebind.
 fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::default();
+    // The `try`s around the walk, each with the names it imports, read when first asked for.
+    let mut tries: Vec<(Node<'_>, Option<HashSet<String>>)> = Vec::new();
     super::builder::walk(Some(root), |c| {
+        while tries.pop_if(|t| t.0.end_byte() <= c.start_byte()).is_some() {}
         match c.kind() {
+            "try_statement" => tries.push((c, None)),
             "lambda" => return false,
             "assignment"
             | "augmented_assignment"
@@ -2042,19 +2022,20 @@ fn py_module_rebound(root: Node<'_>, src: &[u8]) -> HashSet<String> {
                 let def = matches!(c.kind(), "function_definition" | "class_definition");
                 let target = c.child_by_field_name(if def { "name" } else { "left" });
                 py_plain_targets(target, src, &mut names);
-                let mut at = c.parent();
-                while let Some(p) = at {
-                    if p.kind() == "try_statement" {
-                        super::builder::walk(Some(p), |i| {
+                for (t, own) in &mut tries {
+                    let own = own.get_or_insert_with(|| {
+                        let mut own = HashSet::default();
+                        super::builder::walk(Some(*t), |i| {
                             py_import_names(i, src, &mut |name, val| {
                                 if val.contains(':') {
-                                    names.remove(name);
+                                    own.insert(name.to_string());
                                 }
                             });
                             true
                         });
-                    }
-                    at = p.parent();
+                        own
+                    });
+                    names.retain(|n| !own.contains(n));
                 }
                 out.extend(names);
                 // What a body binds is its own.
@@ -2198,8 +2179,7 @@ fn py_is_enum(n: Node<'_>, src: &[u8]) -> bool {
     let Some(bases) = n.child_by_field_name("superclasses") else {
         return false;
     };
-    (0..bases.named_child_count())
-        .filter_map(|i| bases.named_child(i))
+    named_kids(bases)
         .filter(|b| matches!(b.kind(), "identifier" | "attribute"))
         .any(|b| {
             matches!(
@@ -2218,8 +2198,8 @@ fn py_plain_targets(t: Option<Node<'_>>, src: &[u8], out: &mut HashSet<String>) 
         }
         "attribute" | "subscript" => {}
         _ => {
-            for i in 0..t.named_child_count() {
-                py_plain_targets(t.named_child(i), src, out);
+            for c in named_kids(t) {
+                py_plain_targets(Some(c), src, out);
             }
         }
     }
@@ -2231,10 +2211,7 @@ fn py_case_targets(c: Node<'_>, src: &[u8], out: &mut HashSet<String>) {
         "splat_pattern" => py_plain_targets(Some(c), src, out),
         // The N of `case [x] as N:` has no field.
         "case_pattern" => {
-            for i in 0..c.named_child_count() {
-                let Some(a) = c.named_child(i).filter(|a| a.kind() == "as_pattern") else {
-                    continue;
-                };
+            for a in named_kids(c).filter(|a| a.kind() == "as_pattern") {
                 let last = a.named_child(a.named_child_count().saturating_sub(1));
                 py_plain_targets(last, src, out);
             }
@@ -2273,8 +2250,7 @@ fn py_shadows(func: Node<'_>, src: &[u8], recv: bool) -> PyShadows {
             | "generator_expression" => {
                 let mut targets = HashSet::default();
                 let mut first = None;
-                for i in 0..c.named_child_count() {
-                    let Some(f) = c.named_child(i) else { continue };
+                for f in named_kids(c) {
                     if f.kind() == "for_in_clause" {
                         py_plain_targets(f.child_by_field_name("left"), src, &mut targets);
                         first = first.or_else(|| f.child_by_field_name("right"));
@@ -2328,8 +2304,8 @@ fn py_scope_shadows(scope: Node<'_>, src: &[u8], recv: bool, out: &mut PyShadows
                 None
             }
             "delete_statement" if recv => {
-                for i in 0..c.named_child_count() {
-                    py_plain_targets(c.named_child(i), src, &mut hidden);
+                for c in named_kids(c) {
+                    py_plain_targets(Some(c), src, &mut hidden);
                 }
                 None
             }
@@ -2434,87 +2410,59 @@ fn py_rebound(func: Node<'_>, src: &[u8]) -> HashSet<String> {
 /// The identifier parameters of `func` (no annotation, no default, no star), but self and cls.
 fn py_plain_params(func: Node<'_>, src: &[u8]) -> Vec<String> {
     let params = func.child_by_field_name("parameters");
-    (0..params.map_or(0, |p| p.named_child_count()))
-        .filter_map(|i| params.and_then(|p| p.named_child(i)))
+    (params.into_iter().flat_map(named_kids))
         .filter(|p| p.kind() == "identifier")
         .map(|p| node_text(p, src).into_owned())
         .filter(|n| n != "self" && n != "cls")
         .collect()
 }
 
-/// D-236: the `pytestmark = ...` and `... = ...parametrize(...)` assignments outside the defs,
-/// each with the module or class around it.
-fn py_pytestmarks<'t>(root: Node<'t>, src: &[u8]) -> Vec<(Node<'t>, Node<'t>)> {
-    let mut out = Vec::new();
-    super::builder::walk(Some(root), |c| {
-        if c.kind() == "assignment"
-            && (field_text(c, "left", src) == "pytestmark"
-                || field_text(c, "right", src).contains("parametrize"))
-        {
-            let mut scope = c;
-            while let Some(p) = scope.parent() {
-                scope = p;
-                if p.kind() == "class_definition" {
-                    break;
-                }
-            }
-            out.push((scope, c));
-        }
-        c.kind() != "function_definition"
-    });
-    out
+/// D-236: what marks say of the parameters of a test.
+#[derive(Default)]
+struct PyMarks {
+    /// How many mocks `@patch` passes.
+    patched: usize,
+    /// The names that a `parametrize` without `indirect` gives a value.
+    given: HashSet<String>,
+    /// The names of a `parametrize` are not known.
+    unread: bool,
+    /// The variables read whose `given` counts too.
+    held: HashSet<String>,
+    /// The decorators of the class are read.
+    decorated: bool,
 }
 
-/// D-236: the parameters of the test or fixture `func` that a fixture of their name fills: not one
-/// the body rebinds, a `parametrize` without `indirect` gives a value, or `@patch` passes a mock.
-/// ponytail: `pytest_generate_tests` and hypothesis `@given` are not read.
-fn py_fixture_params(
-    func: Node<'_>,
-    assigns: &[(Node<'_>, Node<'_>)],
-    src: &[u8],
-) -> HashSet<String> {
-    // The decorators of the def and of the classes around it, and their `pytestmark`s.
-    let mut marks: Vec<Node<'_>> = py_decorator_exprs(func).collect();
-    let mut at = func.parent();
-    while let Some(n) = at {
-        if n.kind() == "class_definition" {
-            marks.extend(py_decorator_exprs(n));
-        }
-        at = n.parent();
-    }
-    let named = |name: &str| {
-        let name = name.to_string();
-        (assigns.iter())
-            .filter(move |(_, a)| field_text(*a, "left", src) == name)
-            .filter_map(|&(s, a)| Some((s, a.child_by_field_name("right")?)))
-    };
-    marks.extend(
-        named("pytestmark")
-            .filter(|(s, _)| s.start_byte() <= func.start_byte() && func.end_byte() <= s.end_byte())
-            .map(|(_, m)| m),
-    );
-    // a mark held in a variable of the module
-    let mut held: Vec<Node<'_>> = Vec::new();
-    for &m in &marks {
+/// D-236: the `pytestmark = ...` and `... = ...parametrize(...)` assignments outside the defs, read
+/// once for all tests.
+#[derive(Default)]
+struct PyTestMarks {
+    /// The marks held in each variable.
+    held: HashMap<String, PyMarks>,
+    /// The marks of all tests of a class, by its start, or of the module (`None`).
+    scopes: HashMap<Option<u32>, PyMarks>,
+}
+
+impl PyMarks {
+    /// Adds the mark `m`, with what the variables it names hold.
+    fn read(&mut self, m: Node<'_>, held: &HashMap<String, PyMarks>, src: &[u8]) {
         super::builder::walk(Some(m), |c| {
-            if c.kind() == "identifier" {
-                held.extend(named(&node_text(c, src)).map(|(_, v)| v));
+            if c.kind() == "identifier"
+                && let name = node_text(c, src)
+                && let Some(h) = held.get(&*name)
+            {
+                self.patched += h.patched;
+                self.unread |= h.unread;
+                self.held.insert(name.into_owned());
             }
             true
         });
-    }
-    marks.extend(held);
-    let mut patched = 0;
-    let mut given: HashSet<String> = HashSet::default();
-    let mut unread = false;
-    for m in marks {
         super::builder::walk(Some(m), |c| {
             if c.kind() != "call" {
                 return true;
             }
             let f = field_text(c, "function", src);
             if f == "patch" || f.ends_with(".patch") || f.ends_with("patch.object") {
-                patched += 1;
+                self.patched += 1;
             }
             if !f.ends_with("parametrize") {
                 return true;
@@ -2530,24 +2478,83 @@ fn py_fixture_params(
             }
             let indirect = indirect.map_or_else(Vec::new, |i| py_strings(i, src));
             match names.filter(|n| matches!(n.kind(), "string" | "list" | "tuple")) {
-                Some(n) => given.extend(
+                Some(n) => self.given.extend(
                     (py_strings(n, src).iter())
                         .flat_map(|s| s.split(','))
                         .map(|s| trim_space(s).to_string())
                         .filter(|s| !indirect.contains(s)),
                 ),
-                None => unread = true,
+                None => self.unread = true,
             }
             false
         });
     }
-    if unread {
+}
+
+fn py_pytestmarks(root: Node<'_>, src: &[u8]) -> PyTestMarks {
+    // The class around each, its name and its value.
+    let mut found = Vec::new();
+    super::builder::walk(Some(root), |c| {
+        if c.kind() == "assignment"
+            && let Some(value) = c.child_by_field_name("right")
+            && let name = field_text(c, "left", src)
+            && (name == "pytestmark" || node_text(value, src).contains("parametrize"))
+        {
+            let class = std::iter::successors(c.parent(), |p| p.parent())
+                .find(|p| p.kind() == "class_definition");
+            found.push((class.map(|c| c.start_byte()), name, value));
+        }
+        c.kind() != "function_definition"
+    });
+    let mut marks = PyTestMarks::default();
+    for (_, name, value) in &found {
+        let held = marks.held.entry(name.clone()).or_default();
+        held.read(*value, &HashMap::default(), src);
+    }
+    for (class, _, value) in found.iter().filter(|f| f.1 == "pytestmark") {
+        let scope = marks.scopes.entry(*class).or_default();
+        scope.read(*value, &marks.held, src);
+    }
+    marks
+}
+
+/// D-236: the parameters of the test or fixture `func` that a fixture of their name fills: not one
+/// the body rebinds, a `parametrize` without `indirect` gives a value, or `@patch` passes a mock.
+/// ponytail: `pytest_generate_tests` and hypothesis `@given` are not read.
+fn py_fixture_params(func: Node<'_>, marks: &mut PyTestMarks, src: &[u8]) -> HashSet<String> {
+    // The decorators of the def and of the classes around it, and their `pytestmark`s.
+    let mut own = PyMarks::default();
+    for d in py_decorator_exprs(func) {
+        own.read(d, &marks.held, src);
+    }
+    let mut scopes = vec![None];
+    let mut at = func.parent();
+    while let Some(n) = at {
+        if n.kind() == "class_definition" {
+            let class = Some(n.start_byte());
+            let scope = marks.scopes.entry(class).or_default();
+            if !std::mem::replace(&mut scope.decorated, true) {
+                for d in py_decorator_exprs(n) {
+                    scope.read(d, &marks.held, src);
+                }
+            }
+            scopes.push(class);
+        }
+        at = n.parent();
+    }
+    let mut all: Vec<&PyMarks> = scopes.iter().filter_map(|s| marks.scopes.get(s)).collect();
+    all.push(&own);
+    if all.iter().any(|m| m.unread) {
         return HashSet::default();
     }
+    let given = |n: &String| {
+        let held = all.iter().flat_map(|m| &m.held).map(|h| &marks.held[h]);
+        all.iter().copied().chain(held).any(|m| m.given.contains(n))
+    };
     let rebound = py_rebound(func, src);
     (py_plain_params(func, src).into_iter())
-        .skip(patched)
-        .filter(|n| !rebound.contains(n) && !given.contains(n))
+        .skip(all.iter().map(|m| m.patched).sum())
+        .filter(|n| !rebound.contains(n) && !given(n))
         .collect()
 }
 
@@ -2602,8 +2609,7 @@ fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
                 "function_definition" | "class_definition" | "lambda" => return false,
                 "return_statement" => returned.extend(c.named_child(0)),
                 "yield" => {
-                    from |= (0..c.child_count())
-                        .any(|i| c.child(i).is_some_and(|k| k.kind() == "from"));
+                    from |= kids(c).any(|k| k.kind() == "from");
                     returned.extend(c.named_child(0));
                 }
                 "augmented_assignment" => {
@@ -2638,8 +2644,7 @@ fn py_fixture_type(func: Node<'_>, src: &[u8], scoped: &PyScoped) -> String {
 
 /// D-137: whether a decorator of the def reads as a getter (upstream `_python_is_property`).
 fn py_is_property(deco: Node<'_>, src: &[u8]) -> bool {
-    (0..deco.named_child_count())
-        .filter_map(|i| deco.named_child(i))
+    named_kids(deco)
         .filter(|d| d.kind() == "decorator")
         .filter_map(|d| d.named_child(0))
         .any(|e| {
@@ -2677,8 +2682,7 @@ fn py_is_overload(n: Node<'_>, src: &[u8]) -> bool {
     let Some(deco) = n.parent().filter(|p| p.kind() == "decorated_definition") else {
         return false;
     };
-    (0..deco.named_child_count())
-        .filter_map(|i| deco.named_child(i))
+    named_kids(deco)
         .filter(|d| d.kind() == "decorator")
         .filter_map(|d| d.named_child(0))
         .any(|e| {
@@ -2730,8 +2734,7 @@ fn py_singletons(root: Node<'_>, src: &[u8]) -> (HashMap<String, String>, HashSe
     let mut count: HashMap<String, u32> = HashMap::default();
     let mut typ: HashMap<String, String> = HashMap::default();
     let mut objects: HashSet<String> = HashSet::default();
-    for i in 0..root.child_count() {
-        let Some(st) = root.child(i) else { continue };
+    for st in kids(root) {
         let mut names: HashSet<String> = HashSet::default();
         py_binds(st, src, false, &mut names);
         for n in names {
@@ -2854,10 +2857,7 @@ impl Py<'_> {
             inner: false,
         };
         let body = class.child_by_field_name("body");
-        for i in 0..body.map_or(0, |b| b.named_child_count()) {
-            let Some(mut m) = body.and_then(|b| b.named_child(i)) else {
-                continue;
-            };
+        for mut m in body.into_iter().flat_map(named_kids) {
             if m.kind() == "decorated_definition" {
                 let Some(d) = m.child_by_field_name("definition") else {
                     continue;
@@ -2920,9 +2920,7 @@ impl Py<'_> {
                 };
                 let multi = left.kind() != "attribute";
                 let targets: Vec<Node<'_>> = if multi {
-                    (0..left.named_child_count())
-                        .filter_map(|k| left.named_child(k))
-                        .collect()
+                    named_kids(left).collect()
                 } else {
                     vec![left]
                 };
@@ -2987,8 +2985,8 @@ fn py_untype(n: Option<Node<'_>>, types: &mut HashMap<String, String>, src: &[u8
         "identifier" => bind_type(types, &node_text(n, src), ""),
         "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern"
         | "as_pattern_target" => {
-            for i in 0..n.named_child_count() {
-                py_untype(n.named_child(i), types, src);
+            for c in named_kids(n) {
+                py_untype(Some(c), types, src);
             }
         }
         _ => {}
@@ -3109,8 +3107,7 @@ type PyPaths = HashMap<String, (HashSet<String>, bool)>;
 
 /// Adds what the import statement `st` binds to `out`.
 fn py_add_paths(st: Node<'_>, src: &[u8], out: &mut PyPaths) {
-    for i in 0..st.named_child_count() {
-        let Some(c) = st.named_child(i) else { continue };
+    for c in named_kids(st) {
         if st.kind() == "import_statement" && c.kind() == "dotted_name" {
             let path = node_text(c, src).into_owned();
             let first = path.split('.').next().unwrap_or("").to_string();
@@ -3245,14 +3242,10 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
         }
         let branch = matches!(n.kind(), "if_statement" | "match_statement");
         let guard = matches!(n.kind(), "if_statement" | "elif_clause") && py_type_checking(n, src);
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             // The cases of a `match` are in a block.
             if n.kind() == "match_statement" && c.kind() == "block" {
-                for k in 0..c.named_child_count() {
-                    let Some(case) = c.named_child(k) else {
-                        continue;
-                    };
+                for case in named_kids(c) {
                     let mut at = (*place).clone();
                     let part = PyPart::Branch(case.start_byte());
                     at.parts.push((n.start_byte(), part));
@@ -3271,7 +3264,7 @@ fn py_module_bindings(root: Node<'_>, src: &[u8]) -> HashMap<String, Vec<PyBindi
                 }
                 _ => None,
             };
-            let guarded = guard && n.field_name_for_child(i) == Some("consequence");
+            let guarded = guard && n.child_by_field_name("consequence") == Some(c);
             if part.is_none() && !guarded {
                 stack.push((c, Rc::clone(&place)));
                 continue;
@@ -3399,10 +3392,7 @@ fn py_rebound_classes(
 fn py_renamed(root: Node<'_>, src: &[u8]) -> HashMap<String, String> {
     let mut imported = HashSet::default();
     let mut out: HashMap<String, String> = HashMap::default();
-    for i in 0..root.named_child_count() {
-        let Some(st) = root.named_child(i) else {
-            continue;
-        };
+    for st in named_kids(root) {
         if py_import_names(st, src, &mut |local, _| {
             out.remove(local);
             imported.insert(local.to_string());
@@ -3463,19 +3453,13 @@ fn py_import_names(st: Node<'_>, src: &[u8], f: &mut impl FnMut(&str, &str)) -> 
         "import_statement" => {}
         "import_from_statement" => {
             from = field_text(st, "module_name", src) + ":";
-            for i in 0..st.child_count() {
-                if st.child(i).is_some_and(|c| c.kind() == "wildcard_import") {
-                    return false;
-                }
+            if kids(st).any(|c| c.kind() == "wildcard_import") {
+                return false;
             }
         }
         _ => return false,
     }
-    for i in 0..st.child_count() {
-        if st.field_name_for_child(i) != Some("name") {
-            continue;
-        }
-        let Some(c) = st.child(i) else { continue };
+    for c in py_names(st) {
         match c.kind() {
             "dotted_name" => {
                 // `import a.b` binds a, which is not the module imported.
@@ -3582,8 +3566,7 @@ fn py_bind(c: Node<'_>, src: &[u8], deep: bool, bound: &mut HashSet<String>) -> 
             }
         }
         "parameters" | "lambda_parameters" => {
-            for i in 0..c.named_child_count() {
-                let Some(p) = c.named_child(i) else { continue };
+            for p in named_kids(c) {
                 let p = if let Some(name) = p.child_by_field_name("name") {
                     Some(name)
                 } else if p.kind() == "typed_parameter" {
@@ -3603,12 +3586,8 @@ fn py_bind(c: Node<'_>, src: &[u8], deep: bool, bound: &mut HashSet<String>) -> 
             py_targets(Some(c), src, bound);
         }
         "import_statement" | "import_from_statement" => {
-            for i in 0..c.child_count() {
-                if c.field_name_for_child(i) != Some("name") {
-                    continue;
-                }
+            for name in py_names(c) {
                 // `import a.b` binds a alone.
-                let Some(name) = c.child(i) else { continue };
                 let name = match name.child_by_field_name("alias") {
                     Some(alias) => Some(alias),
                     None => name.named_child(0),
@@ -3660,8 +3639,8 @@ fn py_targets(t: Option<Node<'_>>, src: &[u8], bound: &mut HashSet<String>) {
         "attribute" => py_targets(t.child_by_field_name("object"), src, bound),
         "subscript" => py_targets(t.child_by_field_name("value"), src, bound),
         _ => {
-            for i in 0..t.named_child_count() {
-                py_targets(t.named_child(i), src, bound);
+            for c in named_kids(t) {
+                py_targets(Some(c), src, bound);
             }
         }
     }
@@ -3729,47 +3708,59 @@ fn py_type_checking(n: Node<'_>, src: &[u8]) -> bool {
     false
 }
 
-/// Whether the `if` n tests a name that every module-level assignment sets to `False` or `0`.
-fn py_off_flag(n: Node<'_>, src: &[u8]) -> bool {
-    let Some(c) = n.child_by_field_name("condition") else {
-        return false;
-    };
-    if c.kind() != "identifier" {
-        return false;
+/// The names that every module-level assignment of them sets to `False` or `0`.
+fn py_off_flags(root: Node<'_>, src: &[u8]) -> HashSet<String> {
+    let mut off: HashMap<String, bool> = HashMap::default();
+    for a in named_kids(root).filter_map(|st| st.named_child(0)) {
+        if a.kind() == "assignment" {
+            *off.entry(field_text(a, "left", src)).or_insert(true) &=
+                matches!(field_text(a, "right", src).as_str(), "False" | "0");
+        }
     }
-    let mut root = n;
-    while let Some(p) = root.parent() {
-        root = p;
-    }
-    let flag = node_text(c, src);
-    let mut off = (0..root.named_child_count())
-        .filter_map(|i| root.named_child(i)?.named_child(0))
-        .filter(|a| a.kind() == "assignment" && field_text(*a, "left", src) == flag)
-        .map(|a| matches!(field_text(a, "right", src).as_str(), "False" | "0"))
-        .peekable();
-    off.peek().is_some() && off.all(|v| v)
+    off.into_iter().filter(|f| f.1).map(|f| f.0).collect()
 }
 
-/// D-235: for the def `m` under a block of a class body: the first def `name` that the body itself
-/// holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of the body,
-/// or under an `if` of a name that the module sets to `False`.
-fn py_conditional<'t>(m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>, bool) {
-    let (mut at, mut stub) = (m, false);
-    while let Some(p) = at.parent() {
-        if p.kind() == "class_definition" {
-            let body = (0..at.child_count()).filter_map(|i| at.child(i));
-            let def = body
-                .map(|d| d.child_by_field_name("definition").unwrap_or(d))
-                .find(|d| d.kind() == "function_definition" && field_text(*d, "name", src) == name);
-            return (def, stub);
-        }
-        stub |= matches!(p.kind(), "if_statement" | "elif_clause")
-            && p.child_by_field_name("consequence")
-                .is_some_and(|c| c.start_byte() == at.start_byte())
-            && (py_type_checking(p, src) || py_off_flag(p, src));
-        at = p;
+/// The children of the import statement `n` that name what it imports.
+fn py_names<'t>(n: Node<'t>) -> Vec<Node<'t>> {
+    n.children_by_field_name("name", &mut n.walk())
+}
+
+impl<'t> Py<'t> {
+    /// Whether the `if` n tests a name of [`py_off_flags`].
+    fn py_off_flag(&self, n: Node<'_>, src: &[u8]) -> bool {
+        n.child_by_field_name("condition").is_some_and(|c| {
+            let off = || self.py_off.get_or_init(|| py_off_flags(self.root, src));
+            c.kind() == "identifier" && off().contains(&*node_text(c, src))
+        })
     }
-    (None, stub)
+
+    /// D-235: for the def `m` under a block of a class body: the first def `name` that the body
+    /// itself holds, which gives the location, and whether `m` is under an `if TYPE_CHECKING:` of
+    /// the body, or under an `if` of a name that the module sets to `False`.
+    fn py_conditional(&mut self, m: Node<'t>, name: &str, src: &[u8]) -> (Option<Node<'t>>, bool) {
+        let (mut at, mut stub) = (m, false);
+        while let Some(p) = at.parent() {
+            if p.kind() == "class_definition" {
+                let defs = self.py_body_defs.entry(at.start_byte()).or_insert_with(|| {
+                    let mut defs = HashMap::default();
+                    for d in kids(at) {
+                        let d = d.child_by_field_name("definition").unwrap_or(d);
+                        if d.kind() == "function_definition" {
+                            defs.entry(field_text(d, "name", src)).or_insert(d);
+                        }
+                    }
+                    defs
+                });
+                return (defs.get(name).copied(), stub);
+            }
+            stub |= matches!(p.kind(), "if_statement" | "elif_clause")
+                && p.child_by_field_name("consequence")
+                    .is_some_and(|c| c.start_byte() == at.start_byte())
+                && (py_type_checking(p, src) || self.py_off_flag(p, src));
+            at = p;
+        }
+        (None, stub)
+    }
 }
 
 /// Whether `recv` is a key of Go `selfRecv` (`resolve.go:1187`): a receiver that names the
@@ -3816,8 +3807,7 @@ fn py_docstring(body: Option<Node<'_>>, src: &[u8]) -> Option<(String, i64)> {
     // children, whereas upstream's AST body[0] omits them; skip leading comments so a comment
     // before the docstring does not hide it.
     let mut stmt = None;
-    for i in 0..body.child_count() {
-        let Some(child) = body.child(i) else { continue };
+    for child in kids(body) {
         if child.kind() == "comment" {
             continue;
         }
@@ -3825,8 +3815,7 @@ fn py_docstring(body: Option<Node<'_>>, src: &[u8]) -> Option<(String, i64)> {
         break;
     }
     let stmt = stmt.filter(|s| s.kind() == "expression_statement")?;
-    for j in 0..stmt.child_count() {
-        let Some(sub) = stmt.child(j) else { continue };
+    for sub in kids(stmt) {
         if matches!(sub.kind(), "string" | "concatenated_string") {
             let text = strip_docstring(&node_text(sub, src));
             if text.chars().count() > 20 {
@@ -3967,10 +3956,7 @@ pub(crate) fn set(names: &[&'static str]) -> HashSet<&'static str> {
 /// TypeVarTuple.
 fn py_type_var_names(root: Node<'_>, src: &[u8]) -> HashSet<String> {
     let mut out = HashSet::default();
-    for i in 0..root.named_child_count() {
-        let Some(a) = root.named_child(i) else {
-            continue;
-        };
+    for a in named_kids(root) {
         if a.kind() != "expression_statement" || a.named_child_count() != 1 {
             continue;
         }

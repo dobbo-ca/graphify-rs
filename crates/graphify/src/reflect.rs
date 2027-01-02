@@ -15,6 +15,7 @@ use gostd::strings::trim_space;
 
 use crate::cache::hash_bytes;
 use crate::cli::save_result::MEMORY_DIR_PATH;
+use crate::fsutil::rewrite_file;
 use crate::query;
 use crate::security::sanitize_label;
 
@@ -503,14 +504,15 @@ pub fn reflect(o: &Options) -> std::io::Result<(usize, [usize; 4])> {
     if let Some(dir) = o.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir)?;
     }
-    fs::write(&o.out, md)?;
+    // Through a rename: a write that stops partway must not leave a file `fresh` takes as current.
+    rewrite_file(&o.out, md.as_bytes(), 0o666)?;
 
     if let Some(path) = &o.graph {
         // Best-effort: the overlay must never break LESSONS.md.
         let overlay = overlay(&all, o.min_corroboration, nodes, path);
         if let Ok(mut data) = marshal_indent(&overlay, "", "  ") {
             data.push(b'\n');
-            let _ = fs::write(path.with_file_name(SIDECAR), data);
+            let _ = rewrite_file(&path.with_file_name(SIDECAR), &data, 0o666);
         }
     }
     Ok((docs.len(), all.counts))

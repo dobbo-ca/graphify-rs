@@ -282,3 +282,20 @@ fn a_test_case_at_a_line_start_is_found() {
         .collect();
     assert_eq!(got, ["\"yes\""]);
 }
+
+/// Each `using` and `typedef` climbed to the root, and each step of a climb starts at the root.
+#[test]
+fn aliases_in_deep_scopes_stay_fast() {
+    crate::extract::kinds::register_kinds();
+    let n = 500;
+    for (open, close) in [
+        ("namespace a {\nusing b = int;\n", "}\n"),
+        ("#if A\ntypedef int b;\n", "#endif\n"),
+        ("namespace a {\nusing c::d;\nclass b;\n", "}\n"),
+    ] {
+        let src = open.repeat(n) + &close.repeat(n);
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| extract_cpp("a.cpp", src.as_bytes()))
+        });
+    }
+}

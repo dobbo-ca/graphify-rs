@@ -67,6 +67,7 @@ pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mut b = Builder::new(rel);
     let masked = mask(text.as_bytes());
+    let (ends, opens) = brackets(&masked);
     let g = G {
         starts: std::iter::once(0)
             .chain(
@@ -77,6 +78,8 @@ pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
                     .map(|(i, _)| i + 1),
             )
             .collect(),
+        ends,
+        opens,
         m: &masked,
         calls: RefCell::default(),
     };
@@ -91,7 +94,8 @@ pub(crate) fn extract_groovy(rel: &str, src: &[u8]) -> Option<Result> {
 }
 
 /// The text with comments and string contents blanked (newlines and delimiters kept), so a
-/// brace or parenthesis in either never counts.
+/// brace or parenthesis in either never counts. As to the grammar, a `"` string ends at the first
+/// quote in its `${...}`; the code in the `${...}` of a slashy string stays.
 fn mask(s: &[u8]) -> Vec<u8> {
     let mut o = s.to_vec();
     let blank = |o: &mut [u8], a: usize, z: usize| {
@@ -101,18 +105,16 @@ fn mask(s: &[u8]) -> Vec<u8> {
             }
         }
     };
+    // The end of the string around `i`, with all its `${...}`: no slashy string starts before it.
+    let mut inside = 0;
+    // The texts of that string when it is a slashy one, the next one last.
+    let mut texts: Vec<Text> = Vec::new();
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
-        if s[i..].starts_with(b"//") {
-            let z = s[i..]
-                .iter()
-                .position(|&c| c == b'\n')
-                .map_or(s.len(), |p| i + p);
-            blank(&mut o, i, z);
-            i = z;
-        } else if s[i..].starts_with(b"/*") {
-            let z = find(s, i + 2, b"*/").map_or(s.len(), |p| p + 2);
+        if let Some(t) = texts.pop_if(|t| t.from <= i) {
+            i = i.max(t.next);
+        } else if let Some(z) = comment_end(s, i) {
             blank(&mut o, i, z);
             i = z;
         } else if c == b'\'' || c == b'"' {
@@ -129,13 +131,156 @@ fn mask(s: &[u8]) -> Vec<u8> {
                 }
             }
             let j = j.min(s.len());
+            if c == b'"' && i >= inside && find(&s[..j], i + q, b"${").is_some() {
+                inside = string_end(s, i, &s[i..i + q]).map_or(s.len(), |(z, _)| z);
+            }
             blank(&mut o, i + q, j);
             i = (j + q).min(s.len());
+        } else if i >= inside
+            && let Some(open) = slashy_open(s, i)
+            && slashy_can_start(&o[..i])
+        {
+            // A slashy or dollar slashy string, which can be on many lines.
+            if let Some((z, t)) = string_end(s, i, open) {
+                for t in &t {
+                    blank(&mut o, t.from, t.to);
+                }
+                texts = t;
+                texts.reverse();
+                inside = z;
+            } else {
+                inside = s.len();
+            }
         } else {
             i += 1;
         }
     }
     o
+}
+
+/// The end of the comment that starts at `i`.
+fn comment_end(s: &[u8], i: usize) -> Option<usize> {
+    if s[i..].starts_with(b"//") {
+        Some(find(s, i, b"\n").unwrap_or(s.len()))
+    } else if s[i..].starts_with(b"/*") {
+        Some(find(s, i + 2, b"*/").map_or(s.len(), |p| p + 2))
+    } else {
+        None
+    }
+}
+
+/// The `/` or `$/` at `i`.
+fn slashy_open(s: &[u8], i: usize) -> Option<&[u8]> {
+    let n = if s[i] == b'$' { 2 } else { 1 };
+    s.get(i..i + n).filter(|o| o.ends_with(b"/"))
+}
+
+/// A part of a slashy string outside its `${...}`, and where to read on after it.
+struct Text {
+    from: usize,
+    to: usize,
+    next: usize,
+}
+
+/// The index after the string that `open` starts at `i`, past the strings nested in its `${...}`,
+/// and the texts of the slashy strings in it. `None` when it has no end.
+fn string_end<'a>(s: &'a [u8], i: usize, open: &'a [u8]) -> Option<(usize, Vec<Text>)> {
+    let mut texts = Vec::new();
+    // What starts each string and block that is open.
+    let mut stack = vec![open];
+    let (mut from, mut j) = (i, i + open.len());
+    while let Some(&top) = stack.last() {
+        let rest = s.get(j..).filter(|r| !r.is_empty())?;
+        let c = rest[0];
+        if top == b"{" {
+            let open = match c {
+                b'\'' | b'"' if rest.starts_with(&[c, c, c]) => Some(&rest[..3]),
+                b'\'' | b'"' | b'{' => Some(&rest[..1]),
+                _ => slashy_open(s, j).filter(|_| slashy_can_start(&s[..j])),
+            };
+            if let Some(z) = comment_end(s, j) {
+                j = z;
+            } else if let Some(open) = open {
+                stack.push(open);
+                from = j;
+                j += open.len();
+            } else {
+                j += 1;
+                if c == b'}' {
+                    stack.pop();
+                    from = j;
+                }
+            }
+            continue;
+        }
+        // In a slashy string only a `/` (or `$`) is escaped.
+        let (close, escape): (&[u8], bool) = match top {
+            b"/" => (top, rest.starts_with(b"\\/")),
+            b"$/" => (b"/$", rest.starts_with(b"$/") || rest.starts_with(b"$$")),
+            _ => (top, c == b'\\'),
+        };
+        let code = c == b'$' && rest.get(1) == Some(&b'{') && top[0] != b'\'';
+        let next = if escape {
+            j += 2;
+            continue;
+        } else if code {
+            stack.push(&rest[1..2]);
+            j
+        } else if rest.starts_with(close) {
+            stack.pop();
+            j + close.len()
+        } else if c == b'\n' && matches!(top, b"'" | b"\"") {
+            stack.pop();
+            j
+        } else {
+            j += 1;
+            continue;
+        };
+        if top.ends_with(b"/") {
+            texts.push(Text { from, to: j, next });
+        }
+        j = if code { j + 2 } else { next };
+    }
+    Some((j, texts))
+}
+
+/// Whether a `/` or `$/` after `before` starts a string. Groovy's lexer takes it as an operator
+/// after an operand.
+// ponytail: after a name it is a division, also in `split /,/`, which Groovy does not read either
+fn slashy_can_start(before: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let word = before.iter().rposition(|c| !is_id(*c)).map_or(0, |i| i + 1);
+    match before.last() {
+        None => true,
+        Some(c) if is_id(*c) => matches!(
+            &before[word..],
+            b"return" | b"in" | b"case" | b"assert" | b"else"
+        ),
+        Some(c) => {
+            b"(,=~:[{!&|?;+-<>".contains(c) && !before.ends_with(b"++") && !before.ends_with(b"--")
+        }
+    }
+}
+
+/// For each bracket `({[<` of the masked text `m` the index after the one that closes it (the end
+/// of the text when none does), and the place of each `{`. A kind of bracket counts only itself.
+fn brackets(m: &[u8]) -> (Vec<usize>, Vec<usize>) {
+    let mut ends = vec![m.len(); m.len()];
+    let mut opens = Vec::new();
+    let mut stacks: [Vec<usize>; 4] = Default::default();
+    for (i, c) in m.iter().enumerate() {
+        if let Some(k) = b"({[<".iter().position(|o| o == c) {
+            stacks[k].push(i);
+            if *c == b'{' {
+                opens.push(i);
+            }
+        } else if let Some(k) = b")}]>".iter().position(|o| o == c)
+            && let Some(open) = stacks[k].pop()
+        {
+            ends[open] = i + 1;
+        }
+    }
+    (ends, opens)
 }
 
 fn find(s: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
@@ -171,6 +316,9 @@ struct Owner {
 struct G<'a> {
     m: &'a [u8],
     starts: Vec<usize>,
+    /// See [`brackets`].
+    ends: Vec<usize>,
+    opens: Vec<usize>,
     /// Each call as `(caller id, callee, location)`, resolved against the file's labels at the end.
     calls: RefCell<Vec<(String, String, Loc)>>,
 }
@@ -211,26 +359,9 @@ impl G<'_> {
         crate::detect::go_lossy(&self.m[a.min(z)..z])
     }
 
-    /// The index after the bracket that closes the one at `i`.
+    /// The index after the bracket that closes the one at `i`, or the end of the file.
     fn close(&self, i: usize) -> usize {
-        let (o, c) = match self.m[i] {
-            b'(' => (b'(', b')'),
-            b'{' => (b'{', b'}'),
-            b'[' => (b'[', b']'),
-            _ => (b'<', b'>'),
-        };
-        let mut d = 0;
-        for (j, &ch) in self.m.iter().enumerate().skip(i) {
-            if ch == o {
-                d += 1;
-            } else if ch == c {
-                d -= 1;
-                if d == 0 {
-                    return j + 1;
-                }
-            }
-        }
-        self.m.len()
+        self.ends[i]
     }
 
     /// A dotted name: `a.b.C`.
@@ -572,11 +703,9 @@ impl G<'_> {
             return self.skip_stmt(i, z);
         };
         let name = self.text(ns, ne);
-        let Some(bs) = self.m[ne..z]
-            .iter()
-            .position(|&c| c == b'{')
-            .map(|p| p + ne)
-        else {
+        // The name of a type can be the last thing in an unclosed body, past `z`.
+        let next = self.opens.partition_point(|&o| o < ne);
+        let Some(bs) = self.opens.get(next).copied().filter(|&o| o < z) else {
             return self.skip_stmt(i, z);
         };
         let end = self.close(bs);
@@ -662,10 +791,12 @@ impl G<'_> {
                 }
             };
             let from = at + w.len();
-            let to = ["extends", "implements", "permits"]
-                .iter()
-                .filter_map(|k| find(self.m, from, k.as_bytes()).filter(|&p| p < z))
-                .min()
+            let to = (from..z)
+                .find(|&p| {
+                    ["extends", "implements", "permits"]
+                        .iter()
+                        .any(|k| self.m[p..].starts_with(k.as_bytes()))
+                })
                 .unwrap_or(z);
             let list = self.text(from, to);
             for t in split_top(&list) {
@@ -694,15 +825,21 @@ impl G<'_> {
         } else {
             stub(b, id, &name, rel, "", loc);
         }
-        if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
-            for arg in split_top(&t[a + 1..z]) {
-                self.type_ref(b, id, trim_space(arg), loc, skip);
-            }
+        for arg in type_args(t) {
+            self.type_ref(b, id, trim_space(arg), loc, skip, 1);
         }
     }
 
-    /// A reference to a type argument and to the arguments inside it.
-    fn type_ref(&self, b: &mut Builder, id: &str, t: &str, loc: Loc, skip: &HashSet<String>) {
+    /// A reference to a type argument and to the arguments inside it, `depth` levels down.
+    fn type_ref(
+        &self,
+        b: &mut Builder,
+        id: &str,
+        t: &str,
+        loc: Loc,
+        skip: &HashSet<String>,
+        depth: usize,
+    ) {
         let t = trim_space(t.trim_start_matches('?'));
         let t = trim_space(
             t.strip_prefix("extends")
@@ -713,10 +850,12 @@ impl G<'_> {
         if !name.is_empty() && !skip.contains(&name) && !java_builtin().contains(name.as_str()) {
             stub(b, id, &name, "references", "generic_arg", loc);
         }
-        if let (Some(a), Some(z)) = (t.find('<'), t.rfind('>')) {
-            for arg in split_top(&t[a + 1..z]) {
-                self.type_ref(b, id, trim_space(arg), loc, skip);
-            }
+        // Each level reads the text of all the levels in it.
+        if depth == TYPE_ARGS_DEPTH {
+            return;
+        }
+        for arg in type_args(t) {
+            self.type_ref(b, id, trim_space(arg), loc, skip, depth + 1);
         }
     }
 
@@ -769,6 +908,17 @@ impl G<'_> {
             Some(&body),
             &mut Pending::default(),
         );
+    }
+}
+
+/// How many levels of type arguments have references. Real code has a few.
+const TYPE_ARGS_DEPTH: usize = 64;
+
+/// The type arguments of the type `t`, none when its first `<` is not before its last `>`.
+fn type_args(t: &str) -> Vec<&str> {
+    match (t.find('<'), t.rfind('>')) {
+        (Some(a), Some(z)) if a < z => split_top(&t[a + 1..z]),
+        _ => Vec::new(),
     }
 }
 

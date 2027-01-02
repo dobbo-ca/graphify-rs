@@ -4,6 +4,7 @@
 #[allow(clippy::module_inception)]
 mod ts;
 
+pub(crate) use ts::{MAX_DEPTH, too_deep_line};
 pub use ts::{budget, limit, parse, with_budget};
 
 #[cfg(test)]

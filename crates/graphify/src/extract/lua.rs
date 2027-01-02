@@ -14,8 +14,9 @@ use arborist::Node;
 use arborist_grammars::lua;
 use gostd::unicode::is_space;
 
-use super::builder::{Builder, line, node_text, parse_root, walk, walk_kinds};
+use super::builder::{Builder, kids, line, node_text, parse_root, short_text, walk, walk_kinds};
 use super::extract::Result;
+use super::markdown::MAX_PATH;
 use crate::idutil::normalize_id;
 
 /// Go `luaCallKinds` (`lua.go:137`): the mask of `function_call`.
@@ -141,6 +142,7 @@ fn lua_func(b: &mut Builder, n: Node<'_>, src: &[u8], labels: &HashSet<String>) 
 /// name); a `require` inside a `local ... =` declaration is read by a regex over the whole
 /// declaration, which takes the first `require` of it, and a `require` statement the same way
 /// over itself (`require(p .. ".x")` is `p`). `None`: the call's own string.
+/// A longer name than [`MAX_PATH`] is none (empty): each `require` of a declaration copies it.
 fn lua_upstream(
     b: &Builder,
     c: Node<'_>,
@@ -154,8 +156,11 @@ fn lua_upstream(
     let Some((n, first)) = decl else {
         return lua_first_require(&node_text(c, src));
     };
-    let first =
-        first.get_or_insert_with(|| lua_first_require(&node_text(*n, src)).unwrap_or_default());
+    let first = first.get_or_insert_with(|| {
+        let name = lua_first_require(&node_text(*n, src));
+        name.filter(|name| name.len() <= MAX_PATH)
+            .unwrap_or_default()
+    });
     Some(first.clone())
 }
 
@@ -250,13 +255,13 @@ fn lua_call(
         return;
     }
     if name.kind() == "dot_index_expression" {
-        callee = node_text(name, src).into_owned();
+        callee = short_text(node_text(name, src).into_owned());
         b.call(caller_id, &callee, line(c));
         return;
     }
     let mut recv = name
         .child_by_field_name("table")
-        .map_or_else(String::new, |t| node_text(t, src).into_owned());
+        .map_or_else(String::new, |t| short_text(node_text(t, src).into_owned()));
     // engine.py:13886: `self:m()` in a method is a call of the sibling `T:m`, else `T.m`.
     if let (true, "self", Some(t)) = (
         name.kind() == "method_index_expression" && !callee.is_empty(),
@@ -305,16 +310,12 @@ fn lua_require_spec(c: Node<'_>, src: &[u8]) -> String {
 
 /// Go `childByKind` (`lua.go:223`): the first direct child of `n` with the given kind.
 pub(crate) fn child_by_kind<'t>(n: arborist::Node<'t>, kind: &str) -> Option<arborist::Node<'t>> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.kind() == kind)
+    kids(n).find(|c| c.kind() == kind)
 }
 
 /// Go `firstNamed` (`lua.go:233`): the first named child of `n`.
 pub(crate) fn first_named(n: arborist::Node<'_>) -> Option<arborist::Node<'_>> {
-    (0..n.child_count())
-        .filter_map(|i| n.child(i))
-        .find(|c| c.is_named())
+    kids(n).find(|c| c.is_named())
 }
 
 #[cfg(test)]

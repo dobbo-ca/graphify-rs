@@ -85,3 +85,73 @@ fn test_cs_balanced_branches_sharing_body_calls_survive() {
     assert!(has(&e, "Sh.OnlyA()[D.cs]", "Helper.Work()[D.cs]"), "{e:?}");
     assert!(has(&e, "Sh.OnlyB()[D.cs]", "Helper.Work()[D.cs]"), "{e:?}");
 }
+
+#[test]
+fn unclosed_parentheses_and_directives_stay_fast() {
+    let n = 40_000;
+    for src in [
+        format!("#if A\n{}", "x a(".repeat(n)),
+        format!("#if A\n{}{}", "x a(".repeat(n), ")".repeat(n)),
+        format!("#if A\n{}", "x a<".repeat(n)),
+        "#if\n".repeat(n),
+        "#if\n#else\nint F() {}\n".repeat(n / 8),
+    ] {
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| super::cs_blank_directives(src.as_bytes()))
+        });
+    }
+}
+
+/// The one pass of `cs_ends` against a scan from each bracket.
+#[test]
+fn one_pass_finds_the_ends_of_all_brackets() {
+    let mut rng = crate::testutil::Rng::new(1);
+    for _ in 0..20_000 {
+        let text: Vec<u8> = (0..rng.intn(14))
+            .map(|_| b"()<>[]{},,;a"[rng.intn(12)])
+            .collect();
+        let ends = super::cs_ends(&text);
+        for (q, c) in text.iter().enumerate() {
+            let mut depth = 0;
+            let want = if *c == b'(' {
+                let list = text[q + 1..].iter().take_while(|c| {
+                    let end = **c == b')' && depth == 0;
+                    match c {
+                        b'(' | b'[' | b'{' | b'<' => depth += 1,
+                        b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                    !end
+                });
+                let mut depth = 0;
+                list.filter(|c| {
+                    match c {
+                        b'(' | b'[' | b'{' | b'<' => depth += 1,
+                        b')' | b']' | b'}' | b'>' if depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                    **c == b',' && depth == 0
+                })
+                .count()
+            } else if *c == b'<' {
+                let close = text[q..].iter().position(|c| {
+                    depth += i32::from(*c == b'<') - i32::from(*c == b'>');
+                    depth == 0 || b"(){};".contains(c)
+                });
+                close.map_or(0, |n| if text[q + n] == b'>' { q + n + 1 } else { 0 })
+            } else {
+                0
+            };
+            assert_eq!(ends[q], want, "{} at {q}", text.escape_ascii());
+        }
+    }
+}
+
+/// A file of one flat list: the children of a node are read once.
+#[test]
+fn a_flat_file_stays_fast() {
+    let src = "x a(".repeat(10_000);
+    crate::testutil::in_time(|| {
+        crate::testutil::on_worker_stack(|| super::extract_csharp("F.cs", src.as_bytes()))
+    });
+}

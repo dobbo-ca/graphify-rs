@@ -640,3 +640,28 @@ fn test_zig_imported_nested_type_path_has_no_edge_1004() {
         assert!(got.is_empty(), "{user}: {got:?}");
     }
 }
+
+/// Each child was found by a scan from the first one.
+#[test]
+fn many_comments_stay_fast() {
+    let src = format!(
+        "const A = struct {{\n{}a: u8,\n}};\n",
+        "// c\n".repeat(40_000)
+    );
+    let r = crate::extract::tests::util::extract_fast("a.zig", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "A"));
+}
+
+/// Each `if` that is called on read the text of up to 256 builtin calls in it, to see if one is an
+/// `@import`.
+#[test]
+fn deep_ifs_that_are_called_on_stay_fast() {
+    let src = format!(
+        "fn f(a: bool) void {{\n  {}b // {}\n{};\n}}\n",
+        "(if (a) @a(@a(@a(@a(@a(@a(@a(@a(".repeat(1_000),
+        "é".repeat(100_000),
+        ")))))))) else b).f()".repeat(1_000)
+    );
+    let r = crate::extract::tests::util::extract_fast("a.zig", &src);
+    assert!(r.nodes.iter().any(|n| n.label == "f()"));
+}

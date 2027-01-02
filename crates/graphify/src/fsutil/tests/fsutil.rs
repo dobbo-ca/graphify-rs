@@ -2,7 +2,9 @@
 
 use std::os::unix::fs::PermissionsExt;
 
-use crate::fsutil::{abandon_temps, remove_stale_temps, write_atomic, write_file_atomic};
+use crate::fsutil::{
+    abandon_temps, remove_stale_temps, rewrite_file, write_atomic, write_file_atomic,
+};
 use crate::testutil::TempDir;
 
 #[test]
@@ -82,4 +84,36 @@ fn an_exit_in_a_write_leaves_no_temp() {
         .status;
     assert_eq!(status.code(), Some(7));
     assert_eq!(names(&dir), Vec::<String>::new());
+}
+
+/// D-1355: a FIFO gets the data and stays a FIFO; a rename would put a file in its place.
+#[test]
+fn a_fifo_is_written_not_replaced() {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    let dir = TempDir::new();
+    let path = dir.join("out");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.expect("mkfifo").success());
+    // Both ends, so that no open waits.
+    let mut reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    type Write = fn(&std::path::Path) -> std::io::Result<()>;
+    let writes: [Write; 3] = [
+        |p| write_file_atomic(p, b"data", 0o644),
+        |p| write_atomic(p, 0o644, |w| w.write_all(b"data")),
+        |p| rewrite_file(p, b"data", 0o644),
+    ];
+    for write in writes {
+        write(&path).unwrap();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        assert!(kind.is_fifo(), "{kind:?}");
+        let mut got = [0; 4];
+        reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"data");
+    }
+    assert_eq!(names(&dir), ["out"]);
 }

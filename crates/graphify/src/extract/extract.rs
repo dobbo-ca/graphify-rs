@@ -537,7 +537,8 @@ pub struct Result {
     /// `F class field type` a property or ivar and `C caller f|r receiver type callee line` a
     /// message the file could not bind. Of a Swift file `E id`, a type it only extends.
     pub objc: Vec<String>,
-    /// The parse budget stopped the parse; only the file node is here.
+    /// The parse budget stopped the parse, or the tree is too deep for the walks and `error_line` is
+    /// not 0; only the file node is here.
     pub over_budget: bool,
     /// The line of the syntax error that lost symbols (upstream's `parse_errors` and the gate of
     /// its warning, #6182); 0 for none.
@@ -743,7 +744,8 @@ pub fn file(root: &Path, rel: &str) -> io::Result<Result> {
 
 /// Go `extract.FileFromBytes`: extracts `src` as the file `rel` (slash-separated). A parse the
 /// budget stops gives the file node alone with `over_budget` set (Go's `recover` of
-/// `ts.ErrBudget`). Unsupported extensions give an empty result.
+/// `ts.ErrBudget`), and so does a tree that is too deep (D-1362). Unsupported extensions give an
+/// empty result.
 pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
     let parsed = file_from_bytes_inner(rel, src).map(|mut r| {
         super::type_context::apply(&mut r.type_refs, &r.nodes);
@@ -764,6 +766,7 @@ pub fn file_from_bytes(rel: &str, src: &[u8]) -> Result {
             super::type_context::apply(&mut [], &[]);
             let mut r = Builder::new(rel).res;
             r.over_budget = true;
+            r.error_line = crate::ts::too_deep_line().unwrap_or(0);
             r
         }
     }

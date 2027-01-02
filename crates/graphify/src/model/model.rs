@@ -165,6 +165,7 @@ pub fn context_of(s: &str) -> &'static str {
         "go_to",
         "macro_argument_call",
         "map",
+        "namespace_export",
         "package",
         "parameter_type",
         "partial_type_call",
@@ -402,6 +403,8 @@ pub struct Graph {
     pub over_budget: i64,
     /// The `.dart` files among [`Graph::over_budget`]: their limit is fixed (D-482).
     pub over_budget_dart: i64,
+    /// The files among [`Graph::over_budget`] that are nested too deep: no setting lifts that limit.
+    pub too_deep: i64,
     /// Upstream `partial_extraction` (#6182): a file that lost symbols to a syntax error, with the
     /// line of the error and how many symbols it kept.
     pub partial: BTreeMap<String, (u32, usize)>,

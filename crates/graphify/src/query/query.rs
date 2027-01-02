@@ -710,7 +710,14 @@ impl Graph {
     /// Go `Graph.bfsPath`, layered (B62, D-121): the shortest routes of node ids from `a_id` to
     /// `b_id` (both included), following edge direction unless `undirected`. Go keeps the first
     /// route found; this keeps every route, up to [`MAX_ROUTES`] + 1, the first being Go's.
-    fn bfs_routes(&self, a_id: &str, b_id: &str, undirected: bool) -> Vec<Vec<String>> {
+    /// None is listed when they have more hops than a positive `max_hops`.
+    fn bfs_routes(
+        &self,
+        a_id: &str,
+        b_id: &str,
+        max_hops: i64,
+        undirected: bool,
+    ) -> Result<Vec<Vec<String>>, MaxHopsError> {
         let mut dist: HashMap<&str, usize> = HashMap::from([(a_id, 0)]);
         let mut preds: HashMap<&str, Vec<&str>> = HashMap::new();
         let mut queue = VecDeque::from([a_id]);
@@ -743,12 +750,14 @@ impl Graph {
                 }
             }
         }
-        let mut routes = Vec::new();
-        if dist.contains_key(b_id) {
-            let mut tail = vec![b_id];
-            collect_routes(&preds, a_id, &mut tail, &mut routes);
+        let Some(&hops) = dist.get(b_id) else {
+            return Ok(Vec::new());
+        };
+        let hops = hops as i64;
+        if max_hops > 0 && hops > max_hops {
+            return Err(MaxHopsError { max_hops, hops });
         }
-        routes
+        Ok(collect_routes(&preds, a_id, b_id))
     }
 }
 
@@ -1403,13 +1412,11 @@ pub fn path_edges(
             id: a.id.clone(),
         }));
     }
-    let mut routes = g.bfs_routes(&a.id, &b.id, undirected);
-    let Some(first) = routes.first() else {
+    let mut routes = g
+        .bfs_routes(&a.id, &b.id, max_hops, undirected)
+        .map_err(Error::MaxHops)?;
+    if routes.is_empty() {
         return Err(no_path_err(a, b, undirected));
-    };
-    let hops = first.len() as i64 - 1;
-    if max_hops > 0 && hops > max_hops {
-        return Err(Error::MaxHops(MaxHopsError { max_hops, hops }));
     }
     let capped = routes.len() > MAX_ROUTES;
     routes.truncate(MAX_ROUTES);
@@ -1471,26 +1478,34 @@ fn path_edge(ls: Vec<&Link>, forward: bool) -> PathEdge {
     }
 }
 
-/// Descends `preds` from `tail`'s last node to `a`, pushing each complete route (a to b).
-fn collect_routes<'a>(
-    preds: &HashMap<&'a str, Vec<&'a str>>,
-    a: &str,
-    tail: &mut Vec<&'a str>,
-    out: &mut Vec<Vec<String>>,
-) {
-    if out.len() > MAX_ROUTES {
-        return;
+/// Every route from `a` to `b` down `preds`, in depth-first order, up to [`MAX_ROUTES`] + 1. Not
+/// by recursion, one call per hop: a route can have as many hops as the graph has nodes.
+fn collect_routes(preds: &HashMap<&str, Vec<&str>>, a: &str, b: &str) -> Vec<Vec<String>> {
+    let preds_of = |n: &str| preds.get(n).into_iter().flatten();
+    let mut out = Vec::new();
+    // From `b` up to the current node, and the predecessors not tried yet of each.
+    let mut tail = vec![b];
+    let mut open = vec![preds_of(b)];
+    while let Some(untried) = open.last_mut() {
+        match untried.next() {
+            Some(&p) if p == a => {
+                let route = tail.iter().rev().map(|s| s.to_string());
+                out.push(std::iter::once(a.to_string()).chain(route).collect());
+                if out.len() > MAX_ROUTES {
+                    break;
+                }
+            }
+            Some(&p) => {
+                tail.push(p);
+                open.push(preds_of(p));
+            }
+            None => {
+                tail.pop();
+                open.pop();
+            }
+        }
     }
-    let cur = tail[tail.len() - 1];
-    if cur == a {
-        out.push(tail.iter().rev().map(|s| s.to_string()).collect());
-        return;
-    }
-    for &p in preds.get(cur).into_iter().flatten() {
-        tail.push(p);
-        collect_routes(preds, a, tail, out);
-        tail.pop();
-    }
+    out
 }
 
 /// Go `noPathErr`.

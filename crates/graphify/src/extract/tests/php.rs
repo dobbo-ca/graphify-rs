@@ -3033,3 +3033,35 @@ fn test_a_function_does_not_hide_the_class_of_its_name_927() {
     let want = named([("use.php:C", "lib.php:Money()")]);
     assert_eq!(bound(&ext, "inherits"), want);
 }
+
+/// Each nested closure climbed to the file for its route, and each step walks down again.
+#[test]
+fn test_php_deep_closures_stay_fast() {
+    let n = 2500;
+    let src = format!(
+        "<?php $x = {}1{};\n",
+        "function(){ $a; return ".repeat(n),
+        ";}".repeat(n)
+    );
+    kinds::register_kinds();
+    crate::testutil::in_time(|| {
+        crate::testutil::on_worker_stack(|| extract_php("a.php", src.as_bytes()).expect("parses"))
+    });
+}
+
+/// The closure of each nested function climbed to the file, and that of a method to the method.
+#[test]
+fn test_php_closures_of_deep_functions_stay_fast() {
+    let source = |n, (open, close): (&str, &str)| open.repeat(n) + &close.repeat(n);
+    let functions = source(2000, ("function f(){ $x=function(){}; ", "}"));
+    let blocks = (
+        "function f(){ if($a){ foreach($a as $b){ $x=fn()=>1; ",
+        "}}}",
+    );
+    let blocks = source(1000, blocks);
+    let method = source(400, ("if($a){ $x=function(){ $this->f(); }; ", "}"));
+    let method = format!("class A{{ function f(){{ {method} }}}}");
+    for src in [functions, blocks, method] {
+        crate::extract::tests::util::extract_fast("a.php", &format!("<?php {src}\n"));
+    }
+}

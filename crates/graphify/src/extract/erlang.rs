@@ -25,6 +25,9 @@ fn atom(s: &str) -> &str {
         .unwrap_or(s)
 }
 
+/// The bytes of `module:function` that can name one: two atoms of 255 characters, and blanks.
+const MAX_REMOTE: u32 = 4096;
+
 fn atom_of(n: Node<'_>, src: &[u8]) -> String {
     atom(&node_text(n, src)).to_string()
 }
@@ -105,6 +108,9 @@ impl Ctx {
                             self.edge(caller, &target, "calls", n);
                         }
                     } else if callee.kind() == "remote"
+                        // An atom has at most 255 characters: what is longer names no function, and each
+                        // `:f()` of a chain would keep the text before it.
+                        && callee.end_byte() - callee.start_byte() <= MAX_REMOTE
                         && let Some((module, name)) = node_text(callee, src).split_once(':')
                     {
                         let name = format!("{}/{arity}", atom(name));

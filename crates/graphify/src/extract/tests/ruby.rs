@@ -1316,3 +1316,15 @@ fn test_factory_classes_keep_the_edge_by_name_d1231() {
     )]);
     assert!(has_edge(&ext, "main()", "calls", "dist()"));
 }
+
+/// Each nested `def` and class climbed to the file, and each step of a climb walks down again.
+#[test]
+fn test_ruby_deep_nesting_stays_fast() {
+    let lines = |n: usize, f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let defs = lines(300, &|i| format!("def f{i}\n")) + &"end\n".repeat(300);
+    let classes = lines(200, &|i| format!("class M{i}\ndef f; g; end\n")) + &"end\n".repeat(200);
+    kinds::register_kinds();
+    for src in [defs, classes] {
+        crate::testutil::in_time(|| extract_ruby("a.rb", src.as_bytes()).expect("parses"));
+    }
+}

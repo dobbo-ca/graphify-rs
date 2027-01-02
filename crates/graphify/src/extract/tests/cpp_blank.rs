@@ -258,3 +258,21 @@ fn qml_class_keeps_its_members() {
         assert_eq!(at("Backend.name()").as_deref(), Some("L8"), "{nodes:?}");
     }
 }
+
+#[test]
+fn unclosed_quotes_and_runs_of_cuda_markers_stay_fast() {
+    let n = 200_000;
+    let raws: String = (0..n).map(|i| format!("R\"{i:x}(")).collect();
+    for src in [
+        format!("__host__ int f();{}", "\\'".repeat(n)),
+        format!("__host__ int f();'\n{}'", "\\'".repeat(n)),
+        format!("#define A {}\n__host__ int f();", "\\'/*".repeat(n)),
+        format!("#define A {}\n__host__ int f();", "R\"(".repeat(n)),
+        format!("#define A {raws}\n__host__ int f();"),
+        format!("#define A {}\n__host__ int f();", "R\"".repeat(n)),
+        "__host__ a ".repeat(30_000),
+        format!("{} operator int();", "__host__ a ".repeat(30_000)),
+    ] {
+        crate::testutil::in_time(|| decl(&src));
+    }
+}

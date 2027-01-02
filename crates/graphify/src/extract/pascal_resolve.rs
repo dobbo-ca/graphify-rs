@@ -16,6 +16,7 @@ use gostd::strings::{to_lower as lower, trim_space};
 
 use super::extract::Result;
 use super::idsalt::FileIds;
+use super::resolve::MAX_TRIED;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Node, Relation, file_of, line, loc_of};
 
@@ -431,9 +432,8 @@ pub(crate) fn resolve_pascal(
                     continue;
                 };
                 let mut seen_bases: HashSet<&str> = HashSet::default();
-                let mut queue: std::collections::VecDeque<&str> = bases
-                    .get(owner)
-                    .map_or_else(Default::default, |b| b.iter().copied().collect());
+                let up = |class| bases.get(class).into_iter().flatten().take(MAX_TRIED);
+                let mut queue: std::collections::VecDeque<&str> = up(owner).copied().collect();
                 let mut target = None;
                 while let Some(base) = queue.pop_front() {
                     if !seen_bases.insert(base) {
@@ -443,7 +443,10 @@ pub(crate) fn resolve_pascal(
                         target = (c.len() == 1).then(|| c[0]);
                         break;
                     }
-                    queue.extend(bases.get(base).into_iter().flatten().copied());
+                    if seen_bases.len() >= MAX_TRIED {
+                        break;
+                    }
+                    queue.extend(up(base).copied());
                 }
                 let Some(target) = target.filter(|&t| t != caller) else {
                     continue;

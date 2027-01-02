@@ -1142,6 +1142,12 @@ fn macro_enums(root: Node<'_>, src: &[u8]) -> Vec<MacroEnum> {
             body_row: i64::from(brace.start_position().row),
         });
     }
+    // A body around another `typedef` has no plain members: do not parse it again for each depth.
+    let mut next = (out.iter().skip(1))
+        .map(|e| e.body.start)
+        .collect::<Vec<_>>()
+        .into_iter();
+    out.retain(|e| next.next().is_none_or(|start| start >= e.body.end));
     out
 }
 

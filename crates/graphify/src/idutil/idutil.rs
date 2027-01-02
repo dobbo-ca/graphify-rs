@@ -1,5 +1,6 @@
 //! Port of `idutil.go`: node ids.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -27,10 +28,27 @@ pub fn normalize_id(s: &str) -> String {
     clean(s)
 }
 
+/// An id longer than this is cut. The id of a member holds that of its owner, so without a limit
+/// the ids of a file grow with the square of its nesting, or of the length of one name.
+const MAX_ID: usize = 1024;
+
+/// D-1360: `s`, or the first half of [`MAX_ID`] with a hash of all of it when it is longer.
+pub(crate) fn bound_id(s: &str) -> Cow<'_, str> {
+    if s.len() <= MAX_ID {
+        return Cow::Borrowed(s);
+    }
+    let head = &s[..s.floor_char_boundary(MAX_ID / 2)];
+    Cow::Owned(salt_id(head.trim_end_matches('_'), s))
+}
+
 /// Go `clean`: casefold then NFKC to a fixpoint before the non-word filter (the two do not
 /// commute: folding can expand a letter into a base plus a combining mark).
 fn clean(s: &str) -> String {
-    clean_ascii(s).unwrap_or_else(|| clean_unicode(s))
+    let id = clean_ascii(s).unwrap_or_else(|| clean_unicode(s));
+    match bound_id(&id) {
+        Cow::Borrowed(_) => id,
+        Cow::Owned(short) => short,
+    }
 }
 
 /// Go `cleanASCII`: [`clean_unicode`] for an ASCII-only string, where folding lowercases A-Z,

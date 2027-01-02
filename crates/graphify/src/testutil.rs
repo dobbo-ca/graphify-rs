@@ -1,7 +1,9 @@
 //! Test helpers, std only.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -59,6 +61,48 @@ pub fn on_worker_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
             .join()
             .expect("worker thread panicked")
     })
+}
+
+/// The result of `work`, which must take less than 70 times as long as plain work timed beside it:
+/// a limit in seconds fails on a slow or busy machine. With its fix each input here takes at most 30
+/// times as long, and without it a test has one that takes more than 100 times. The best of three
+/// counts.
+#[track_caller]
+pub fn in_time<T>(work: impl Fn() -> T) -> T {
+    let plain = || {
+        let start = Instant::now();
+        let text = (0..60_000).map(|i| ((i * 7919 % 60_000).to_string(), i));
+        std::hint::black_box(text.collect::<BTreeMap<String, usize>>());
+        start.elapsed()
+    };
+    let mut slow = Vec::new();
+    for _ in 0..3 {
+        let limit = plain() * 70;
+        let start = Instant::now();
+        let result = work();
+        let took = start.elapsed();
+        if took < limit || took < plain() * 70 {
+            return result;
+        }
+        slow.push((took, limit));
+    }
+    panic!("took longer than its limit: {slow:?}");
+}
+
+/// Runs `f` in a child process, so that a stack overflow fails one test and does not end the test
+/// binary. `test` is the caller: `concat!(module_path!(), "::name")`.
+pub fn in_child(test: &str, f: impl FnOnce()) {
+    if std::env::var_os("GRAPHIFY_TEST_CHILD").is_some() {
+        return f();
+    }
+    let (_, name) = test.split_once("::").expect("a path with the crate name");
+    let out = std::process::Command::new(std::env::current_exe().expect("current exe"))
+        .args([name, "--exact"])
+        .env("GRAPHIFY_TEST_CHILD", "1")
+        .output()
+        .expect("run the test binary");
+    let text = crate::detect::go_lossy(&[out.stdout, out.stderr].concat());
+    assert!(out.status.success() && text.contains("1 passed"), "{text}");
 }
 
 /// A small deterministic generator for property tests that port Go's `math/rand` use. The Go

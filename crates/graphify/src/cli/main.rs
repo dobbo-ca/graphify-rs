@@ -937,6 +937,7 @@ pub(crate) fn write_outputs(
     let skipped = skipped_files(files, &new_cache);
     let mut over_budget = 0;
     let mut over_budget_dart = 0;
+    let mut too_deep = 0;
     for r in &results {
         if r.over_budget {
             over_budget += 1;
@@ -950,6 +951,17 @@ pub(crate) fn write_outputs(
                 )?;
                 continue;
             }
+            if r.error_line > 0 {
+                too_deep += 1;
+                w!(
+                    stderr,
+                    "  warning: skipped {} (the code at line {} is more than {} levels deep)\n",
+                    r.file,
+                    r.error_line,
+                    ts::MAX_DEPTH
+                )?;
+                continue;
+            }
             w!(
                 stderr,
                 "  warning: skipped {} (parser made no progress, GRAPHIFY_PARSE_BUDGET={}; 0 turns the limit off)\n",
@@ -960,7 +972,7 @@ pub(crate) fn write_outputs(
     }
     let partial: BTreeMap<String, (u32, usize)> = results
         .iter()
-        .filter(|r| r.error_line > 0)
+        .filter(|r| r.error_line > 0 && !r.over_budget)
         .map(|r| {
             let kept = r.nodes.len().saturating_sub(1);
             (r.file.clone(), (r.error_line, kept))
@@ -1081,6 +1093,7 @@ pub(crate) fn write_outputs(
     g.unclassified = walk.skipped_exts.clone();
     g.over_budget = over_budget;
     g.over_budget_dart = over_budget_dart;
+    g.too_deep = too_deep;
     g.partial = partial;
     carried.retain(|h| {
         let source = export::hyperedge_source(h);
@@ -3409,11 +3422,12 @@ pub(super) fn cmd_tree(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> R
     )
 }
 
-/// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`).
+/// Go `readPathList`: the non-blank, space-trimmed lines of `r` (`affected -`), a name that git
+/// C-quoted (`core.quotePath`) as it is.
 pub(crate) fn read_path_list(r: impl BufRead) -> Vec<String> {
     r.split(b'\n')
         .map_while(Result::ok)
-        .map(|line| trim_space(&go_lossy(&line)).to_string())
+        .map(|line| super::prs::unquote(trim_space(&go_lossy(&line))))
         .filter(|p| !p.is_empty())
         .collect()
 }
@@ -3494,7 +3508,8 @@ pub fn cmd_affected(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Resu
                     .to_string(),
             ));
         }
-        w!(stdout, "changed files (from git): {}\n", files.join(", "))?;
+        let listed = super::prs::clean(&files.join(", "));
+        w!(stdout, "changed files (from git): {listed}\n")?;
     }
     let opts = query::AffectedOptions { depth, relations };
     let report = affected_text(&g, &files, &seeds, &opts);
@@ -3657,6 +3672,8 @@ fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     cmd.args(off).args([
         "diff",
         "--name-only",
+        // not C-quoted
+        "-z",
         "--no-ext-diff",
         "--ignore-submodules=dirty",
         "HEAD",
@@ -3670,10 +3687,10 @@ fn git_changed_files(root: &str, relative: bool) -> Vec<String> {
     if !out.status.success() {
         return Vec::new();
     }
-    trim_space(&go_lossy(&out.stdout))
-        .split('\n')
+    out.stdout
+        .split(|&b| b == 0)
         .filter(|l| !l.is_empty())
-        .map(str::to_string)
+        .map(go_lossy)
         .collect()
 }
 

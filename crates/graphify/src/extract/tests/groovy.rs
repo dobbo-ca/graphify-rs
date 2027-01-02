@@ -450,3 +450,94 @@ fn import_binds_a_type_referenced_elsewhere_d195() {
     assert!(edges.contains("X.groovy -imports-> Util@L1"), "{edges:?}");
     assert!(edges.contains("Z -inherits-> Util@L1"), "{edges:?}");
 }
+
+#[test]
+fn a_type_name_at_the_end_of_an_unclosed_body_does_not_panic() {
+    let (nodes, _) = run(&[("A.groovy", "class A{class Bb")]);
+    has(&nodes, &["A@L1"]);
+}
+
+#[test]
+fn a_supertype_with_a_close_before_its_open_does_not_panic() {
+    for src in [
+        "class A extends B>C<D { }",
+        "class A extends B<C>D>, E<F>G<H { }",
+    ] {
+        let (nodes, _) = run(&[("A.groovy", src)]);
+        has(&nodes, &["A@L1"]);
+    }
+}
+
+#[test]
+fn a_comment_mark_in_a_slashy_string_hides_no_code() {
+    for a in [
+        r"void a(String p) { p.split(/\//).each { x() } }",
+        r"String a(String p) { p.replaceAll(/\/*$/, '') }",
+        r#"def a(p) { return /"{/ }"#,
+        "def a(p) { p ==~ /(?x) [{] '{/ }",
+        r#"def a(p) { p.split($/ "{$/ /$) }"#,
+        "def a(p) { (p) / 2 + p / 2 } // {",
+        "def a(p) { [1][0] / 2; p++ / 2 } /* { */",
+    ] {
+        let src =
+            format!("class A {{\n  {a}\n  void b() {{ y() }}\n}}\nclass B {{ void c() {{}} }}");
+        let (nodes, _) = run(&[("A.groovy", &src)]);
+        has(&nodes, &["A@L1", ".a()@L2", ".b()@L3", "B@L5", ".c()@L5"]);
+    }
+    let src = "class A {\n  def a(p) { p ==~ /(?x) # '{'\n  {/ }\n  void b() {}\n}";
+    has(&run(&[("A.groovy", src)]).0, &[".a()@L2", ".b()@L4"]);
+}
+
+#[test]
+fn a_slash_in_the_code_of_a_string_hides_no_code() {
+    for a in [
+        r#"def a(l) { "<ul>${l.collect { "<li>${it}</li>" }.join()}</ul>" }"#,
+        r#"def a(l) { "${l ? "<b>x</b>" : ""}" }"#,
+        r#"def a(l) { "${l.replace(":/", "")}" }"#,
+        r#"def a(l) { "${l.p("jdbc:h2:/mem")}" }"#,
+        r#"def a(l) { out << "${l.b { "</td><td>" }}" }"#,
+        r#"def a(l) { """${l.b { """</td>""" }}""" }"#,
+        r#"def a(l) { /v ${l.replace("/", "")} w/ }"#,
+        r#"def a(l) { /v ${l.split(/"{/)} ${[1].each { "{" }} {/ }"#,
+        "def a(l) { /v ${l/l} {/ }",
+        "def a(l) { $/v ${l/l} $$ / {/$ }",
+    ] {
+        let src = format!(
+            "class A {{\n  {a}\n  void b() {{ y() }}\n  def p(p) {{ p + \"/x/\" }}\n  void c() {{}}\n}}"
+        );
+        let (nodes, _) = run(&[("A.groovy", &src)]);
+        has(
+            &nodes,
+            &["A@L1", ".a()@L2", ".b()@L3", ".p()@L4", ".c()@L5"],
+        );
+    }
+    let src =
+        "class A {\n  def a() { /\\.(${b().join('|')}) c()$/ }\n  def b() {}\n  def c() {}\n}";
+    let (_, edges) = run(&[("A.groovy", src)]);
+    has(&edges, &[".a() -calls-> .b()@L2"]);
+    assert!(!edges.contains(".a() -calls-> .c()@L2"), "{edges:?}");
+}
+
+#[test]
+fn unclosed_and_nested_type_arguments_stay_fast() {
+    let (n, k) = (40_000, 30_000);
+    let open = format!("class A {{\n{}", "a<\n".repeat(n));
+    let nested = format!("class A extends {}{} {{}}", "A<".repeat(k), ">".repeat(k));
+    let bare = "class A\n".repeat(n);
+    let bases = format!("class A {} {{}}", "extends B ".repeat(k));
+    let code = |s: &str| format!("class A {{\n x = {}", s.repeat(n));
+    let strings = ["\"${", "\"${\n", "/${", "/${\"${", "$/${(/", "(/a${b}"].map(code);
+    let closed = format!(
+        "class A {{ def a = {}{} }}",
+        "/${".repeat(n),
+        "}/".repeat(n)
+    );
+    for src in [open, nested, bare, bases, closed]
+        .into_iter()
+        .chain(strings)
+    {
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| file_from_bytes("A.groovy", src.as_bytes()))
+        });
+    }
+}

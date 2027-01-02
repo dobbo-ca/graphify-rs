@@ -1,7 +1,8 @@
 //! Port of `bash.go`. Filled by graphify-rs-ihc.35.
 
 use crate::fasthash::{HashMap, HashSet};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use arborist::Node;
@@ -9,11 +10,17 @@ use arborist_grammars::bash;
 
 use super::builder::{Builder, line, node_text, parse_root, walk_kinds};
 use super::extract::Result;
+use super::markdown::MAX_PATH;
 use crate::idutil::make_id;
 use crate::model::{Confidence, Edge, Loc, Relation, line as model_line, rel};
 
 /// Go `bashFuncKinds` (`bash.go:43`): the mask of `function_definition`.
 static BASH_FUNC_KINDS: OnceLock<u32> = OnceLock::new();
+
+/// The most paths that one `source` in `for` loops and functions names, and all of a file: nested
+/// loops multiply them.
+const SOURCE_PATHS: usize = 1024;
+const FILE_PATHS: usize = 1 << 16;
 
 /// Go `extractBash`: `None` when the parse budget stops the parse (see `builder`). Function
 /// definitions, `source`/`.` includes and call edges out of a shell script.
@@ -37,6 +44,7 @@ pub(super) fn extract_bash_with(
             values: collect_bash_sets(root, src),
             root,
             calls: OnceCell::new(),
+            left: Cell::new(FILE_PATHS),
         };
         // D-184: upstream's entry node `<name> script` (`extractors/bash.py:389-393`).
         let entry = format!("{}__entry", b.file_id);
@@ -71,6 +79,17 @@ struct BashSets<'t> {
     root: Node<'t>,
     /// See [`bash_args`].
     calls: OnceCell<HashMap<String, Vec<Vec<String>>>>,
+    /// What is left of [`FILE_PATHS`].
+    left: Cell<usize>,
+}
+
+/// A function or a `for` around a statement; the file, without a node, is the first.
+struct Scope<'t> {
+    /// The id of the function around it, `""` at file scope.
+    caller: Rc<str>,
+    node: Option<Node<'t>>,
+    /// The place of the scope around this one.
+    up: usize,
 }
 
 /// Go `collectBashFuncs`: the function names defined anywhere in the file.
@@ -200,8 +219,12 @@ fn bash_items(
     // D-145: file-scope variables holding a directory relative to the script's own.
     mut vars: HashMap<String, String>,
 ) {
-    // callers[0] is file scope; each stack entry is a statement with its caller's index.
-    let mut callers: Vec<String> = vec![String::new()];
+    // Each stack entry is a statement with the index of its scope.
+    let mut scopes = vec![Scope {
+        caller: "".into(),
+        node: None,
+        up: 0,
+    }];
     let mut stack: Vec<(Node<'_>, usize)> = Vec::new();
     let mut buf: Vec<Node<'_>> = Vec::new();
     n.children(&mut buf);
@@ -212,7 +235,7 @@ fn bash_items(
         .map(|c| c.start_byte())
         .collect();
     stack.extend(buf.iter().rev().map(|&c| (c, 0)));
-    while let Some((c, caller)) = stack.pop() {
+    while let Some((c, at)) = stack.pop() {
         if c.kind() == "declaration_command" && top.contains(&c.start_byte()) {
             // `bash.py:944-960`: a node and a `defines` edge per `NAME=value` operand; a bare
             // `export NAME` has none. The id is the function id's shape, so a variable and a
@@ -240,15 +263,15 @@ fn bash_items(
             }
         }
         match c.kind() {
-            "variable_assignment" if caller == 0 => {
+            "variable_assignment" if scopes[at].caller.is_empty() => {
                 let name = field_text(c, "name", src);
                 match script_dir_path(&field_text(c, "value", src), &vars, false) {
-                    Some(dir) => vars.insert(name, dir),
-                    None => vars.remove(&name),
+                    Some(dir) if dir.len() <= MAX_PATH => vars.insert(name, dir),
+                    _ => vars.remove(&name),
                 };
                 buf.clear();
                 c.children(&mut buf);
-                stack.extend(buf.iter().rev().map(|&k| (k, caller)));
+                stack.extend(buf.iter().rev().map(|&k| (k, at)));
             }
             "function_definition" => {
                 let name = field_text(c, "name", src);
@@ -262,38 +285,61 @@ fn bash_items(
                     e.relation = rel("defines");
                 }
                 if let Some(body) = c.child_by_field_name("body") {
-                    callers.push(id);
-                    let idx = callers.len() - 1;
+                    scopes.push(Scope {
+                        caller: id.into(),
+                        node: Some(c),
+                        up: at,
+                    });
+                    let idx = scopes.len() - 1;
                     buf.clear();
                     body.children(&mut buf);
                     stack.extend(buf.iter().rev().map(|&k| (k, idx)));
                 }
             }
             "command" => {
-                bash_command(b, c, src, &callers[caller], funcs, &vars, set);
+                bash_command(b, c, src, (&scopes, at), funcs, &vars, set);
                 // D-145: a `$(fn)` in an argument runs fn; one as the command name does not.
                 let name = c.child_by_field_name("name");
                 buf.clear();
                 c.children(&mut buf);
-                let mut subs: Vec<Node<'_>> = Vec::new();
-                let mut walk: Vec<Node<'_>> =
-                    buf.iter().copied().filter(|&k| Some(k) != name).collect();
-                while let Some(k) = walk.pop() {
+                let mut subs: Vec<(Node<'_>, usize)> = Vec::new();
+                let args = buf.iter().filter(|&&k| Some(k) != name);
+                let mut walk: Vec<(Node<'_>, usize)> = args.map(|&k| (k, at)).collect();
+                while let Some((k, mut at)) = walk.pop() {
                     if k.kind() == "command_substitution" {
-                        subs.push(k);
+                        subs.push((k, at));
                     } else {
+                        if matches!(k.kind(), "for_statement" | "function_definition") {
+                            scopes.push(Scope {
+                                caller: scopes[at].caller.clone(),
+                                node: Some(k),
+                                up: at,
+                            });
+                            at = scopes.len() - 1;
+                        }
                         let mut kids: Vec<Node<'_>> = Vec::new();
                         k.children(&mut kids);
-                        walk.extend(kids);
+                        walk.extend(kids.into_iter().map(|k| (k, at)));
                     }
                 }
-                subs.sort_by_key(|k| std::cmp::Reverse(k.start_byte()));
-                stack.extend(subs.into_iter().map(|k| (k, caller)));
+                subs.sort_by_key(|(k, _)| std::cmp::Reverse(k.start_byte()));
+                stack.extend(subs);
+            }
+            "for_statement" => {
+                scopes.push(Scope {
+                    caller: scopes[at].caller.clone(),
+                    node: Some(c),
+                    up: at,
+                });
+                buf.clear();
+                c.children(&mut buf);
+                let idx = scopes.len() - 1;
+                stack.extend(buf.iter().rev().map(|&k| (k, idx)));
             }
             _ => {
                 buf.clear();
                 c.children(&mut buf);
-                stack.extend(buf.iter().rev().map(|&k| (k, caller)));
+                stack.extend(buf.iter().rev().map(|&k| (k, at)));
             }
         }
     }
@@ -306,11 +352,12 @@ fn bash_command(
     b: &mut Builder,
     n: Node<'_>,
     src: &[u8],
-    caller_id: &str,
+    scope: (&[Scope<'_>], usize),
     funcs: &HashSet<String>,
     vars: &HashMap<String, String>,
     set: &BashSets<'_>,
 ) {
+    let caller_id: &str = &scope.0[scope.1].caller;
     let name = field_text(n, "name", src);
     if name.is_empty() {
         return;
@@ -332,7 +379,7 @@ fn bash_command(
             .any(|v| (set.values).contains_key(bash_var_name(v.trim_start_matches('{')).0));
         // #926: what is known of the files is left, as evidence for a call.
         let found = if unknown || spec.match_indices('$').any(|(i, _)| i > 0) {
-            bash_sourced(n, src, &b.file, vars, set)
+            bash_sourced(n, src, &b.file, scope, vars, set)
         } else {
             Vec::new()
         };
@@ -437,13 +484,27 @@ fn bash_sourced(
     n: Node<'_>,
     src: &[u8],
     file: &str,
+    (scopes, mut at): (&[Scope<'_>], usize),
     vars: &HashMap<String, String>,
     set: &BashSets<'_>,
 ) -> Vec<String> {
-    let mut words = vec![first_arg(n, src).replace(['"', '\''], "")];
-    for up in std::iter::successors(n.parent(), |p| p.parent()) {
+    // Whether a step that makes `n` paths is made. Where it is not, its variable stays in the
+    // path, as text that is not known.
+    let take = |n: usize| {
+        let ok = n <= SOURCE_PATHS.min(set.left.get());
+        let n = if ok { n.max(1) } else { 1 };
+        set.left.set(set.left.get().saturating_sub(n));
+        ok
+    };
+    let word = first_arg(n, src).replace(['"', '\''], "");
+    if word.len() > MAX_PATH {
+        return Vec::new();
+    }
+    let mut words = vec![word];
+    while let Some(up) = scopes[at].node.filter(|_| set.left.get() > 0) {
+        at = scopes[at].up;
         match up.kind() {
-            "for_statement" => {
+            "for_statement" if take(words.len() * up.named_child_count() as usize) => {
                 let var = field_text(up, "variable", src);
                 let vals = (0..up.named_child_count()).filter_map(|i| up.named_child(i));
                 let vals: Vec<String> = vals
@@ -457,12 +518,13 @@ fn bash_sourced(
             "function_definition" => {
                 let calls = set.calls.get_or_init(|| bash_args(set.root, src));
                 let calls = calls.get(&field_text(up, "name", src));
+                // The arguments past `$99` are not read.
                 let given = |w: &String, args: &[String]| {
-                    (args.iter().zip(1..)).fold(w.clone(), |w, (arg, i)| {
+                    (args.iter().zip(1..100)).fold(w.clone(), |w, (arg, i)| {
                         bash_put(&w, &i.to_string(), std::slice::from_ref(arg)).concat()
                     })
                 };
-                if let Some(calls) = calls {
+                if let Some(calls) = calls.filter(|c| take(words.len() * c.len())) {
                     words = (words.iter())
                         .flat_map(|w| calls.iter().map(move |args| given(w, args)))
                         .collect();
@@ -478,7 +540,7 @@ fn bash_sourced(
 }
 
 /// `word` with each of `vals` for the variable `var`; `word` itself when it has no `$var` or
-/// there are no values.
+/// there are no values. No path is longer than [`MAX_PATH`].
 fn bash_put(word: &str, var: &str, vals: &[String]) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut rest = word;
@@ -504,7 +566,10 @@ fn bash_put(word: &str, var: &str, vals: &[String]) -> Vec<String> {
     }
     let last = parts.len() - 1;
     parts[last].push_str(rest);
-    vals.iter().map(|v| parts.join(v)).collect()
+    let uses = parts.len() - 1;
+    let vals = vals.iter();
+    let vals = vals.filter(|v| word.len() + uses * v.len() <= MAX_PATH);
+    vals.map(|v| parts.join(v)).collect()
 }
 
 /// The arguments of each command of the file `root`, by the name of the command.
@@ -547,7 +612,8 @@ fn bash_pattern(
         if !(rest.is_empty() || rest.starts_with('/')) {
             break;
         }
-        let value = set.values.get(name).filter(|v| !v.is_empty());
+        let value = set.values.get(name);
+        let value = value.filter(|v| !v.is_empty() && v.len() <= MAX_PATH);
         let dir = vars.get(name).filter(|_| !set.values.contains_key(name));
         path = if let Some(dir) = dir {
             exact = true;

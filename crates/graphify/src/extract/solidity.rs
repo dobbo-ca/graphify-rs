@@ -1577,7 +1577,7 @@ pub(crate) fn bind(
                     let mut using = Using {
                         global: global == "1",
                         target,
-                        library: if form == "L" { what[0] } else { "" },
+                        library: what.first().filter(|_| form == "L").copied().unwrap_or(""),
                         functions: HashMap::default(),
                     };
                     for f in what.iter().filter(|_| form != "L") {

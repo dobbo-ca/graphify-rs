@@ -248,13 +248,17 @@ fn a_class_repeated_in_both_branches_of_an_if_has_one_node_per_field() {
 
 #[test]
 fn pointer_to_member_fields_make_no_node() {
-    let (nodes, edges) = graph(&[(
-        "macro.h",
-        "class Q { int (Q::*pmf)(int); int Q::*pm; int ok; };\n",
-    )]);
-    assert!(nodes.contains("ok"), "{nodes:?}");
-    assert_eq!(nodes.iter().filter(|l| *l == "Q").count(), 1, "{nodes:?}");
-    assert!(!has(&edges, "Q", "defines", "Q"), "{edges:?}");
+    // The same with the children of a node read one by one and all at once.
+    for gap in [String::new(), "/**/".repeat(20)] {
+        let src =
+            format!("class Q {{ int (Q::*pmf)(int); int {gap}Q::*pm; int {gap}a, b; int ok; }};\n");
+        let (nodes, edges) = graph(&[("macro.h", &src)]);
+        for field in ["a", "b", "ok"] {
+            assert!(nodes.contains(field), "{field} {nodes:?}");
+        }
+        assert_eq!(nodes.iter().filter(|l| *l == "Q").count(), 1, "{nodes:?}");
+        assert!(!has(&edges, "Q", "defines", "Q"), "{edges:?}");
+    }
 }
 
 // Review of #187: a field never takes the id of the stub node of a type the file only names.
@@ -2497,5 +2501,55 @@ fn test_an_out_of_line_constructor_of_a_specialization_932() {
             .map(|e| e[1].as_str())
             .collect();
         assert_eq!(of, ["contains"], "{name}: {edges:?}");
+    }
+}
+
+/// The scope of a `using` in a function is `f:` and its id: a path in a namespace `f` is not one.
+#[test]
+fn a_using_in_a_namespace_named_f() {
+    let run =
+        "class Q { public: void run(); };\nnamespace f { namespace detail { void run(); } }\n";
+    let run_def = "#include \"a.h\"\nvoid Q::run() {}\nvoid f::detail::run() {}\n";
+    let helper = "namespace f { namespace lib { namespace util { inline void helper() {} } } }\n";
+    let sock = "namespace impl { struct Sock { int s; }; }\nnamespace f { namespace api { using impl::Sock; } }\n";
+    for (a, c, body, edge) in [
+        (
+            run,
+            run_def,
+            "namespace f { namespace app { using namespace detail; void start() { run(); } } }\n",
+            ("calls", "c_cpp_detail_run"),
+        ),
+        (
+            run,
+            run_def,
+            "namespace f { namespace { using detail::run; void start() { run(); } } }\n",
+            ("calls", "c_cpp_detail_run"),
+        ),
+        (
+            helper,
+            "namespace util { void helper() {} }\n",
+            "namespace f { namespace app { using namespace lib; void start() { util::helper(); } } }\n",
+            ("calls", "a_h_helper"),
+        ),
+        (
+            sock,
+            "namespace other { struct Sock { int s; }; }\n",
+            "void start(f::api::Sock* s) {}\n",
+            ("references", "a_h_sock"),
+        ),
+    ] {
+        for ns in ["g", "f"] {
+            let named = |s: &str| {
+                s.replace("namespace f ", &format!("namespace {ns} "))
+                    .replace("f::", &format!("{ns}::"))
+            };
+            let b = named(&format!("#include \"a.h\"\n{body}"));
+            let edges = raw(&[("a.h", &named(a)), ("c.cpp", &named(c)), ("b.cpp", &b)]).1;
+            assert!(has_edge(&edges, edge), "{b}{edges:?}");
+        }
+    }
+    fn has_edge(edges: &[(String, String, String)], (rel, to): (&str, &str)) -> bool {
+        let of = |e: &&(String, String, String)| e.0 == "b_cpp_start" && e.1 == rel;
+        edges.iter().filter(of).map(|e| &*e.2).eq([to])
     }
 }

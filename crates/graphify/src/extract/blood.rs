@@ -331,9 +331,8 @@ fn children(n: Node<'_>) -> Vec<Node<'_>> {
 
 /// The children of the `name` field: a dotted name has one per identifier.
 fn name_nodes(n: Node<'_>) -> Vec<Node<'_>> {
-    (0..n.child_count())
-        .filter(|&i| n.field_name_for_child(i) == Some("name"))
-        .filter_map(|i| n.child(i))
+    n.children_by_field_name("name", &mut n.walk())
+        .into_iter()
         .filter(|c| c.is_named())
         .collect()
 }

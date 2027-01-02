@@ -60,6 +60,36 @@ fn bare_affected_below_the_git_top_sees_the_change() {
     assert!(r.stdout.contains("f()"), "{}{}", r.stdout, r.stderr);
 }
 
+/// git C-quotes such a name unless told not to (`core.quotePath`).
+#[test]
+fn bare_affected_sees_a_changed_file_with_a_non_ascii_name() {
+    let d = TempDir::new();
+    d.write("café.py", "def f():\n    return 1\n");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    git(d.path(), &["init", "-q"]);
+    git(d.path(), &["add", "café.py"]);
+    git(d.path(), &[&COMMIT[..], &["-m", "x"]].concat());
+    d.write("café.py", "def f():\n    return 2\n");
+    let r = go(&d, &["affected"]);
+    assert!(r.stdout.contains("f()"), "{}{}", r.stdout, r.stderr);
+}
+
+/// `git diff --name-only | graphify affected -`: git C-quotes the name.
+#[test]
+fn affected_from_stdin_reads_a_c_quoted_name() {
+    let d = TempDir::new();
+    d.write("café.py", "def f():\n    return 1\n");
+    assert_eq!(go(&d, &["build", "."]).code, Some(0));
+    d.write("list", "\"caf\\303\\251.py\"\n");
+    let out = common::graphify(&["affected", "-"])
+        .current_dir(d.path())
+        .stdin(std::fs::File::open(d.join("list")).unwrap())
+        .output()
+        .unwrap();
+    let out = String::from_utf8(out.stdout).unwrap();
+    assert!(out.contains("f()"), "{out}");
+}
+
 #[test]
 fn affected_takes_a_node_id() {
     let d = built();

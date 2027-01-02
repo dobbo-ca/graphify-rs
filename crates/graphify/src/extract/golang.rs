@@ -7,7 +7,8 @@ use std::sync::{LazyLock, OnceLock};
 use arborist::Node;
 
 use super::builder::{
-    Builder, base_type_name, bind_type, line, node_text, parse_root, recv_text, walk, walk_kinds,
+    Builder, base_type_name, bind_type, kids, line, named_kids, node_text, parse_root, recv_text,
+    walk, walk_kinds,
 };
 use super::extract::{Def, INDIRECT_RECV, Result};
 use super::lua::first_named;
@@ -177,8 +178,7 @@ fn go_method_type_params(src: &[u8]) -> Vec<(u32, Range<usize>, HashSet<String>)
         {
             let text = [b"package p\nfunc f", &src[list.clone()], b"() {}\n"].concat();
             let names = parse_root(&text, arborist_grammars::golang::language(), |root| {
-                let f = (0..root.child_count())
-                    .filter_map(|k| root.child(k))
+                let f = kids(root)
                     .find(|c| c.kind() == "function_declaration")
                     .filter(|_| !root.has_error())?;
                 let params = f.child_by_field_name("type_parameters")?;
@@ -280,8 +280,7 @@ fn go_file(
                     "type_declaration" => b.go_types(n, src, &pkgs),
                     "import_declaration" => b.go_imports(n, src),
                     "package_clause" => {
-                        b.res.go_pkg = (0..n.named_child_count())
-                            .filter_map(|k| n.named_child(k))
+                        b.res.go_pkg = named_kids(n)
                             .find(|c| c.kind() == "package_identifier")
                             .map(|c| node_text(c, src).into_owned())
                             .unwrap_or_default();
@@ -414,8 +413,7 @@ impl Builder {
 
     /// Go `goTypes`.
     fn go_types(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() == "type_alias" {
                 // D-124: `type A = B` defines A. A same-name qualified re-export
                 // (`type Builder = strings.Builder`) keeps resolving to the other package, and
@@ -462,10 +460,8 @@ impl Builder {
                             if skip.contains(ft.as_str()) {
                                 ft.clear();
                             }
-                            for k in 0..f.named_child_count() {
-                                if let Some(fi) = f.named_child(k)
-                                    && fi.kind() == "field_identifier"
-                                {
+                            for fi in named_kids(f) {
+                                if fi.kind() == "field_identifier" {
                                     self.res
                                         .go_fields
                                         .push(format!("{name} {} {ft}", node_text(fi, src)));
@@ -490,8 +486,7 @@ impl Builder {
                 }
                 "interface_type" => {
                     // `~int | Early` and `~Early` are type sets; a lone type embeds.
-                    for j in 0..t.named_child_count() {
-                        let Some(e) = t.named_child(j) else { continue };
+                    for e in named_kids(t) {
                         if e.kind() != "type_elem" {
                             continue;
                         }
@@ -563,8 +558,7 @@ impl Builder {
                     self.res.go_vars.push(format!("{name} {t}"));
                 }
             }
-            for k in 0..s.named_child_count() {
-                let Some(v) = s.named_child(k) else { continue };
+            for v in named_kids(s) {
                 if v.kind() != "identifier" {
                     continue;
                 }
@@ -627,10 +621,8 @@ impl Builder {
                     );
                 }
                 "argument_list" | "special_argument_list" => {
-                    for k in 0..c.named_child_count() {
-                        if let Some(a) = c.named_child(k)
-                            && (a.kind().ends_with("_type") || a.kind() == "type_identifier")
-                        {
+                    for a in named_kids(c) {
+                        if a.kind().ends_with("_type") || a.kind() == "type_identifier" {
                             self.go_refs(&file_id, Some(a), &no_skip, src, line(c), pkgs);
                         }
                     }
@@ -646,8 +638,7 @@ impl Builder {
 
     /// The field nodes of each struct type declared under the `type_declaration` n.
     fn go_struct_members(&mut self, n: Node<'_>, src: &[u8]) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() != "type_spec" {
                 continue;
             }
@@ -681,8 +672,7 @@ impl Builder {
     /// A node `Type.field` and a `defines` edge from the struct for each name of the field
     /// declaration `f` (upstream `engine.py:11716, 11730-11731`, as C++ members).
     fn go_field_nodes(&mut self, owner_id: &str, owner: &str, f: Node<'_>, src: &[u8]) {
-        for k in 0..f.named_child_count() {
-            let Some(fi) = f.named_child(k) else { continue };
+        for fi in named_kids(f) {
             if fi.kind() != "field_identifier" {
                 continue;
             }
@@ -707,8 +697,7 @@ impl Builder {
 
     /// The method nodes of each interface type declared under the `type_declaration` n.
     fn go_iface_members(&mut self, n: Node<'_>, src: &[u8], pkgs: &HashMap<String, String>) {
-        for i in 0..n.child_count() {
-            let Some(c) = n.child(i) else { continue };
+        for c in kids(n) {
             if c.kind() != "type_spec" {
                 continue;
             }
@@ -725,8 +714,7 @@ impl Builder {
             let id = self.id(&[&name]);
             let skip = go_type_params(c.child_by_field_name("type_parameters"), "identifier", src);
             self.res.go_ifaces.push(name.clone());
-            for j in 0..t.named_child_count() {
-                let Some(m) = t.named_child(j) else { continue };
+            for m in named_kids(t) {
                 if m.kind() == "method_elem" || m.kind() == "method_spec" {
                     self.go_iface_method(&id, &name, m, &skip, src, pkgs);
                 } else if m.kind() == "type_elem" {
@@ -1053,9 +1041,8 @@ impl Builder {
                     }
                     // D-152: `Wrap(s.Health)`; the resolver keeps it only for a typed receiver.
                     if let Some(args) = c.child_by_field_name("arguments") {
-                        for i in 0..args.named_child_count() {
-                            if let Some(a) = args.named_child(i)
-                                && a.kind() == "selector_expression"
+                        for a in named_kids(args) {
+                            if a.kind() == "selector_expression"
                                 && let Some(name) = a.child_by_field_name("field")
                             {
                                 sites.push(Site {
@@ -1106,10 +1093,8 @@ impl Builder {
                 }
                 "parameter_declaration" | "var_spec" => {
                     let typ = go_type_qual(c.child_by_field_name("type"), src);
-                    for i in 0..c.named_child_count() {
-                        if let Some(p) = c.named_child(i)
-                            && p.kind() == "identifier"
-                        {
+                    for p in named_kids(c) {
+                        if p.kind() == "identifier" {
                             if node_text(p, src) == self_name
                                 && recv_span
                                     .is_none_or(|(a, b)| p.start_byte() < a || p.start_byte() >= b)
@@ -1128,10 +1113,8 @@ impl Builder {
                         c.child_by_field_name("left")
                     };
                     if let Some(l) = l {
-                        for i in 0..l.named_child_count() {
-                            if let Some(v) = l.named_child(i)
-                                && v.kind() == "identifier"
-                            {
+                        for v in named_kids(l) {
+                            if v.kind() == "identifier" {
                                 rebound |= node_text(v, src) == self_name;
                                 bind_type(&mut types, &node_text(v, src), "");
                             }
@@ -1145,14 +1128,14 @@ impl Builder {
                     ) else {
                         return true;
                     };
-                    for i in 0..l.named_child_count() {
-                        let Some(v) = l.named_child(i) else { continue };
+                    let mut right = named_kids(r);
+                    for v in named_kids(l) {
+                        let mut e = right.next();
                         if v.kind() != "identifier" {
                             continue;
                         }
                         let mut typ = String::new();
                         if l.named_child_count() == r.named_child_count() {
-                            let mut e = r.named_child(i);
                             if let Some(u) = e
                                 && u.kind() == "unary_expression"
                                 && field_text(u, "operator", src) == "&"
@@ -1374,10 +1357,8 @@ impl<'t> GoDecls<'t> {
             _ => return,
         };
         let Some(names) = names else { return };
-        for i in 0..names.named_child_count() {
-            if let Some(v) = names.named_child(i)
-                && v.kind() == "identifier"
-            {
+        for v in named_kids(names) {
+            if v.kind() == "identifier" {
                 self.add(node_text(v, src).into_owned(), None);
             }
         }
@@ -1418,10 +1399,7 @@ impl<'t> GoDecls<'t> {
 
 /// The named children of n, without the comments.
 fn go_named<'t>(n: Node<'t>) -> Vec<Node<'t>> {
-    (0..n.named_child_count())
-        .filter_map(|i| n.named_child(i))
-        .filter(|c| c.kind() != "comment")
-        .collect()
+    named_kids(n).filter(|c| c.kind() != "comment").collect()
 }
 
 /// #867: the type of the value `T{}`, `(&T{})`, `newT()` or `pkg.NewT()`, as [`go_field_type`]

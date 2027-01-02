@@ -113,7 +113,10 @@ pub(crate) enum SendError {
 impl From<io::Error> for SendError {
     fn from(e: io::Error) -> SendError {
         match e.kind() {
-            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SendError::Timeout,
+            io::ErrorKind::WouldBlock => SendError::Timeout,
+            // With an errno it is the kernel's own ETIMEDOUT, before the deadline: a connection
+            // error. std's `connect_timeout` and `Timed::left` have none.
+            io::ErrorKind::TimedOut if e.raw_os_error().is_none() => SendError::Timeout,
             _ => SendError::Io(e.to_string()),
         }
     }

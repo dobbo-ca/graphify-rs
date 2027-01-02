@@ -118,13 +118,16 @@ pub fn generate_excluding(
     )
     .unwrap();
     writeln!(b, "- {confidence}").unwrap();
-    let parser_skips = g.over_budget - g.over_budget_dart;
+    let parser_skips = g.over_budget - g.over_budget_dart - g.too_deep;
     if parser_skips > 0 {
         writeln!(
             b,
             "- {parser_skips} file(s) skipped: parser made no progress (GRAPHIFY_PARSE_BUDGET)"
         )
         .unwrap();
+    }
+    if g.too_deep > 0 {
+        writeln!(b, "- {} file(s) skipped: nested too deep", g.too_deep).unwrap();
     }
     if g.over_budget_dart > 0 {
         writeln!(

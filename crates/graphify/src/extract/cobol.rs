@@ -5,7 +5,7 @@
 
 use crate::fasthash::{HashMap, HashSet};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
 use gostd::regexp::Regexp;
@@ -79,6 +79,10 @@ const NOT_PARAGRAPHS: &[&str] = &[
     "END-EXEC",
 ];
 const PERFORM_MODIFIERS: &[&str] = &["UNTIL", "VARYING", "TIMES", "WITH", "TEST", "FOREVER"];
+/// The paragraphs that the `PERFORM A THRU Z` ranges of a file reach, per line of it. Every
+/// paragraph can perform all the others, which is a product of the two; past this a range reaches
+/// only its last one.
+const RANGE_PER_LINE: usize = 16;
 /// The verbs a statement begins with (`_STATEMENT`; `NEXT SENTENCE` is [`NEXT_SENTENCE`]).
 const STATEMENTS: &[&str] = &[
     "ACCEPT",
@@ -202,16 +206,11 @@ fn code_lines(source: &str) -> Vec<(usize, String)> {
         }
         match logical.last_mut() {
             Some((_, prior)) if indicator == '-' => {
-                let joiner = if rstrip(prior).ends_with('-') {
-                    ""
-                } else {
-                    " "
-                };
-                let head = rstrip(prior).to_string();
-                *prior = format!(
-                    "{head}{joiner}{}",
-                    code.trim_start_matches(gostd::unicode::is_space)
-                );
+                prior.truncate(rstrip(prior).len());
+                if !prior.ends_with('-') {
+                    prior.push(' ');
+                }
+                prior.push_str(code.trim_start_matches(gostd::unicode::is_space));
             }
             _ => logical.push((number, code)),
         }
@@ -269,14 +268,6 @@ fn procedure_copybook_start(lines: &[(usize, String)]) -> Option<usize> {
         }
     }
     if has_statement { start } else { None }
-}
-
-/// Whether `offset` lies inside a COBOL quoted literal.
-fn starts_inside_string(code: &str, offset: usize) -> bool {
-    LITERALS
-        .find_all_string_index(code, -1)
-        .iter()
-        .any(|&(s, e)| s <= offset && offset < e)
 }
 
 /// Upstream `_go_to_targets`: the procedure names a GO TO jumps to, from the words after it.
@@ -536,8 +527,16 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
                 ));
             }
         }
-        for m in CALL.find_all_submatch_index(upper.as_bytes(), -1) {
-            if starts_inside_string(&upper, m[0].map_or(0, |g| g.0)) {
+        let calls = CALL.find_all_submatch_index(upper.as_bytes(), -1);
+        let literals = match calls[..] {
+            [] => Vec::new(),
+            _ => LITERALS.find_all_string_index(&upper, -1),
+        };
+        for m in calls {
+            // Not one written inside a quoted literal.
+            let at = m[0].map_or(0, |g| g.0);
+            let literal = literals.get(literals.partition_point(|l| l.1 <= at));
+            if literal.is_some_and(|l| l.0 <= at) {
                 continue;
             }
             let g = m[1].or(m[2]).map_or("", |(a, z)| &upper[a..z]);
@@ -557,6 +556,18 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
             c.jump(&caller, &t, ln, "go_to");
         }
     }
+    // Of each paragraph, its place in its program and the last place of its section.
+    let mut places: HashMap<(&str, &str), (usize, usize)> = HashMap::default();
+    for (program, ord) in &order {
+        let mut end = ord.len().saturating_sub(1);
+        for (i, (p, section)) in ord.iter().enumerate().rev() {
+            places.insert((program, p), (i, if *section { end } else { i }));
+            if *section {
+                end = i.saturating_sub(1);
+            }
+        }
+    }
+    let mut left = RANGE_PER_LINE * lines.len();
     for (caller, program, first, last, ln) in ranges {
         let (Some(s), Some(e)) = (
             paragraphs.get(&(program.clone(), to_lower(&first))),
@@ -564,23 +575,20 @@ pub(crate) fn extract_cobol(rel: &str, src: &[u8]) -> Option<Result> {
         ) else {
             continue;
         };
-        let ord = order.get(&program).cloned().unwrap_or_default();
-        let ids: Vec<&str> = ord.iter().map(|(p, _)| p.as_str()).collect();
-        let (Some(start), Some(mut end)) = (
-            ids.iter().position(|p| p == s),
-            ids.iter().position(|p| p == e),
-        ) else {
-            continue;
-        };
-        if end <= start {
+        let place = |p: &str| places[&(program.as_str(), p)];
+        let ((start, _), (at, end)) = (place(s), place(e));
+        if at <= start {
             continue;
         }
-        if ord[end].1 {
-            while end + 1 < ord.len() && !ord[end + 1].1 {
-                end += 1;
+        let reached = &order[&program][start + 1..=end];
+        let reached = match left.checked_sub(reached.len()) {
+            Some(n) => {
+                left = n;
+                reached
             }
-        }
-        for p in &ids[start + 1..=end] {
+            None => &reached[reached.len() - 1..],
+        };
+        for (p, _) in reached {
             c.jump(&caller, p, ln, "perform_range");
         }
     }
@@ -648,28 +656,14 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         .filter(|e| e.relation == Relation::CALLS)
         .map(|e| (e.source.to_string(), e.target.to_string()))
         .collect();
-    let mut by_scope: HashMap<&str, BTreeMap<String, Vec<&str>>> = HashMap::default();
+    // Label -> its paragraphs, each with its owner.
+    let mut by_label: HashMap<&str, Vec<(&str, &str)>> = HashMap::default();
     for (&p, &scope) in &owner {
-        by_scope
-            .entry(scope)
-            .or_default()
-            .entry(labels[p].clone())
-            .or_default()
-            .push(p);
+        by_label.entry(&labels[p]).or_default().push((scope, p));
     }
-    let files_of = |root: &str| -> BTreeSet<String> {
-        let mut seen: BTreeSet<String> = BTreeSet::from([root.to_string()]);
-        let mut stack = vec![root.to_string()];
-        while let Some(x) = stack.pop() {
-            for c in copied.get(&x).into_iter().flatten() {
-                if seen.insert(c.clone()) {
-                    stack.push(c.clone());
-                }
-            }
-        }
-        seen
-    };
-    let units: Vec<BTreeSet<String>> = programs.iter().map(|p| files_of(p)).collect();
+    let units: Vec<BTreeSet<&str>> = programs.iter().map(|p| files_of(p, &copied)).collect();
+    // The one paragraph of a name in each unit of a scope: many a `PERFORM` asks the same.
+    let mut found: HashMap<(&str, String), Vec<&str>> = HashMap::default();
     let mut made = Vec::new();
     for r in &cobol {
         for s in &r.cs_types {
@@ -678,34 +672,35 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
             };
             let p: Vec<&str> = rest.splitn(3, ' ').collect();
             let [caller, name, loc] = p[..] else { continue };
-            let name = to_upper(name);
             let scope = owner.get(caller).copied().unwrap_or(caller);
-            let mut pick: Vec<BTreeSet<String>> = units
-                .iter()
-                .filter(|u| u.contains(scope))
-                .cloned()
-                .collect();
-            if pick.is_empty() && files.contains(scope) {
-                pick.push(files_of(scope));
-            }
-            for u in pick {
-                let mut cand: Vec<&str> = u
-                    .iter()
-                    .filter(|o| o.as_str() != scope)
-                    .filter_map(|o| by_scope.get(o.as_str()))
-                    .flat_map(|m| m.get(&name).into_iter().flatten().copied())
-                    .collect();
-                cand.sort();
-                if cand.len() != 1 || cand[0] == caller {
-                    continue;
-                }
-                if !existing.insert((caller.to_string(), cand[0].to_string())) {
+            let targets = found
+                .entry((scope, to_upper(name)))
+                .or_insert_with_key(|key| {
+                    let Some(named) = by_label.get(key.1.as_str()) else {
+                        return Vec::new();
+                    };
+                    let one = |u: &BTreeSet<&str>| {
+                        let mut here = named.iter().filter(|(o, _)| *o != scope && u.contains(o));
+                        here.next().filter(|_| here.next().is_none()).map(|p| p.1)
+                    };
+                    let mut pick = units.iter().filter(|u| u.contains(scope)).peekable();
+                    let mut ids: Vec<&str> = if pick.peek().is_none() && files.contains(scope) {
+                        one(&files_of(scope, &copied)).into_iter().collect()
+                    } else {
+                        pick.filter_map(one).collect()
+                    };
+                    let mut seen: HashSet<&str> = HashSet::default();
+                    ids.retain(|id| seen.insert(id));
+                    ids
+                });
+            for &target in targets.iter() {
+                if target == caller || !existing.insert((caller.to_string(), target.to_string())) {
                     continue;
                 }
                 let n: i64 = loc.parse().unwrap_or(0);
                 made.push(Edge {
                     source: caller.into(),
-                    target: cand[0].into(),
+                    target: target.into(),
                     relation: Relation::CALLS,
                     confidence: Confidence::EXTRACTED,
                     confidence_score: 1.0,
@@ -718,4 +713,18 @@ pub(crate) fn copybook_performs(results: &[Cow<'_, Result>], edges: &[Vec<Edge>]
         }
     }
     made
+}
+
+/// `root` and every file that it copies, theirs included.
+fn files_of<'a>(root: &'a str, copied: &'a HashMap<String, BTreeSet<String>>) -> BTreeSet<&'a str> {
+    let mut seen = BTreeSet::from([root]);
+    let mut stack = vec![root];
+    while let Some(x) = stack.pop() {
+        for c in copied.get(x).into_iter().flatten() {
+            if seen.insert(c) {
+                stack.push(c);
+            }
+        }
+    }
+    seen
 }

@@ -2,6 +2,7 @@
 
 use super::{EmptyOp, Error, Flags, Inst, InstOp, Op, Prog, Regexp};
 use crate::unicode::simple_fold;
+use std::sync::Arc;
 
 /// Go `unicode.MaxRune`.
 const MAX_RUNE: u32 = 0x10FFFF;
@@ -114,8 +115,8 @@ impl Compiler {
                     return self.nop();
                 }
                 let mut f = Frag::default();
-                for (j, r) in re.rune.iter().enumerate() {
-                    let f1 = self.rune(std::slice::from_ref(r), re.flags);
+                for (j, &r) in re.rune.iter().enumerate() {
+                    let f1 = self.rune([r].into(), re.flags);
                     if j == 0 {
                         f = f1;
                     } else {
@@ -124,9 +125,9 @@ impl Compiler {
                 }
                 f
             }
-            Op::CharClass => self.rune(&re.rune, re.flags),
-            Op::AnyCharNotNL => self.rune(&ANY_RUNE_NOT_NL, Flags(0)),
-            Op::AnyChar => self.rune(&ANY_RUNE, Flags(0)),
+            Op::CharClass => self.rune(re.rune.clone(), re.flags),
+            Op::AnyCharNotNL => self.rune(ANY_RUNE_NOT_NL.into(), Flags(0)),
+            Op::AnyChar => self.rune(ANY_RUNE.into(), Flags(0)),
             Op::BeginLine => self.empty(EmptyOp::BEGIN_LINE),
             Op::EndLine => self.empty(EmptyOp::END_LINE),
             Op::BeginText => self.empty(EmptyOp::BEGIN_TEXT),
@@ -191,7 +192,7 @@ impl Compiler {
             op,
             out: 0,
             arg: 0,
-            rune: Vec::new(),
+            rune: Arc::default(),
         });
         f
     }
@@ -318,7 +319,7 @@ impl Compiler {
     }
 
     /// Go `compiler.rune` (compile.go:272).
-    fn rune(&mut self, r: &[u32], flags: Flags) -> Frag {
+    fn rune(&mut self, r: Arc<[u32]>, flags: Flags) -> Frag {
         let mut f = self.inst(InstOp::Rune);
         f.nullable = false;
         // Go: flags &= FoldCase // only relevant flag is FoldCase
@@ -330,7 +331,8 @@ impl Compiler {
         }
         let fold = flags != Flags(0);
         let i = &mut self.p.inst[f.i as usize];
-        i.rune = r.to_vec();
+        i.rune = r;
+        let r = &i.rune;
         i.arg = flags.0 as u32;
         f.out = PatchList::new(f.i << 1);
 

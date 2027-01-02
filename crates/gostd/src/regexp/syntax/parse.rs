@@ -1651,7 +1651,7 @@ impl<'a> Parser<'a> {
             op: n.op,
             flags: n.flags,
             sub: n.sub.into_iter().map(|s| self.build_regexp(s)).collect(),
-            rune: n.rune,
+            rune: n.rune.into(),
             min: n.min,
             max: n.max,
             cap: n.cap,

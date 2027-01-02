@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use arborist::Node;
 
-use super::builder::{bind_type, node_text};
+use super::builder::{bind_type, kids, named_kids, node_text};
 use super::golang::{field_text, unquote};
 use super::javascript::{JS_GIVEN_RECV, TS_DESTRUCTURED_RECV, TS_RETURNED_RECV, TS_TYPED_RECV};
 use super::lua::child_by_kind;
@@ -49,6 +49,8 @@ pub(super) struct JsNews {
     /// Every scope node in document order, so a lookup does not climb the tree: a
     /// `Node::parent` walks down from the root each time (#371).
     order: Vec<ScopeNode>,
+    /// The kinds of the nodes from the root to the one being visited, for [`holder`].
+    path: Vec<&'static str>,
     scopes: HashMap<Span, HashMap<String, String>>,
     /// Names assigned after their declaration (`x = ...`, `x++`, `for (x of ...)`).
     assigned: HashSet<String>,
@@ -173,10 +175,8 @@ fn pattern_names(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
         }
         _ => {}
     }
-    for i in 0..n.child_count() {
-        if let Some(c) = n.child(i) {
-            pattern_names(c, src, out);
-        }
+    for c in kids(n) {
+        pattern_names(c, src, out);
     }
 }
 
@@ -185,15 +185,19 @@ pub(super) fn is_class_name(name: &str) -> bool {
     name.chars().next().is_some_and(gostd::unicode::is_upper)
 }
 
-/// The node that holds the declaration `n`, exported or not: `program` for one of the file
-/// itself, `internal_module` or `module` for one of a TS namespace.
-fn holder(n: Node<'_>) -> Option<&'static str> {
-    let up = n.parent().filter(|p| p.kind() == "export_statement");
-    let p = up.unwrap_or(n).parent()?;
-    p.parent()
-        .filter(|g| matches!(g.kind(), "internal_module" | "module"))
-        .or(Some(p))
-        .map(|p| p.kind())
+/// The kind of the node that holds a declaration, exported or not: `program` for one of the file
+/// itself, `internal_module` or `module` for one of a TS namespace. `path` is the kinds of the
+/// nodes from the root down to the declaration.
+fn holder(path: &[&'static str]) -> Option<&'static str> {
+    let (_, mut up) = path.split_last()?;
+    if let Some((&"export_statement", over)) = up.split_last() {
+        up = over;
+    }
+    let (held, over) = up.split_last()?;
+    let over = over.last();
+    over.filter(|g| matches!(**g, "internal_module" | "module"))
+        .or(Some(held))
+        .copied()
 }
 
 /// `n` without the parentheses around it.
@@ -219,10 +223,8 @@ fn target_keys(n: Node<'_>, src: &[u8], out: &mut Vec<String>) {
             }
         }
         _ => {
-            for i in 0..n.named_child_count() {
-                if let Some(c) = n.named_child(i) {
-                    target_keys(c, src, out);
-                }
+            for c in named_kids(n) {
+                target_keys(c, src, out);
             }
         }
     }
@@ -295,11 +297,8 @@ fn returns<'t>(n: Node<'t>, out: &mut Vec<Option<Node<'t>>>) {
         out.push((0..n.named_child_count()).find_map(|i| n.named_child(i)));
         return;
     }
-    for i in 0..n.child_count() {
-        if let Some(c) = n.child(i)
-            && !is_function(c.kind())
-            && c.kind() != "class"
-        {
+    for c in kids(n) {
+        if !is_function(c.kind()) && c.kind() != "class" {
             returns(c, out);
         }
     }
@@ -326,10 +325,8 @@ impl JsNews {
     /// Binds the functions a block or the file declares directly in it, before its statements
     /// are visited, so an alias before a declaration sees it.
     fn hoist_functions(&mut self, n: Node<'_>, scope: Span, src: &[u8]) {
-        for i in 0..n.named_child_count() {
-            if let Some(c) = n.named_child(i) {
-                self.hoist_statement(c, scope, src);
-            }
+        for c in named_kids(n) {
+            self.hoist_statement(c, scope, src);
         }
     }
 
@@ -350,10 +347,8 @@ impl JsNews {
             }
             "switch_case" | "switch_default" | "labeled_statement" | "if_statement"
             | "else_clause" => {
-                for i in 0..c.named_child_count() {
-                    if let Some(x) = c.named_child(i) {
-                        self.hoist_statement(x, scope, src);
-                    }
+                for x in named_kids(c) {
+                    self.hoist_statement(x, scope, src);
                 }
             }
             _ => {}
@@ -401,9 +396,8 @@ impl JsNews {
         if !names.iter().any(|x| is_class_name(x)) {
             return;
         }
-        let Some(decl) = n.parent() else { return };
         // A class of a namespace, and a class value of the file, is still the class.
-        let holder = holder(decl);
+        let holder = holder(&self.path[..self.path.len() - 1]);
         if matches!(holder, Some("internal_module" | "module"))
             || at == self.root
                 && (holder != Some("program") || value.is_some_and(|v| v.kind() == "class"))
@@ -430,6 +424,7 @@ impl JsNews {
         src: &[u8],
     ) {
         let kind = n.kind();
+        self.path.push(kind);
         if is_function(kind) || is_block(kind) {
             self.order.push(ScopeNode {
                 span: span(n),
@@ -455,9 +450,8 @@ impl JsNews {
             }
             // `(r: Repo)`: a plain parameter with a simple class annotation is that class.
             if let Some(ps) = n.child_by_field_name("parameters") {
-                for i in 0..ps.named_child_count() {
-                    if let Some(p) = ps.named_child(i)
-                        && let Some(t) = annotated_class(p, "pattern", src)
+                for p in named_kids(ps) {
+                    if let Some(t) = annotated_class(p, "pattern", src)
                         && let Some(id) = p.child_by_field_name("pattern")
                     {
                         let id = node_text(id, src).into_owned();
@@ -497,10 +491,8 @@ impl JsNews {
                 }
             }
             "variable_declaration" => {
-                for i in 0..n.named_child_count() {
-                    if let Some(c) = n.named_child(i)
-                        && c.kind() == "variable_declarator"
-                    {
+                for c in named_kids(n) {
+                    if c.kind() == "variable_declarator" {
                         self.vars.insert(c.start_byte());
                     }
                 }
@@ -599,7 +591,7 @@ impl JsNews {
                             }
                             _ => typ == "!fn" || kind == "enum_declaration",
                         }
-                        && !matches!(holder(n), Some("internal_module" | "module"))
+                        && !matches!(holder(&self.path), Some("internal_module" | "module"))
                     {
                         self.hide(outer, &nm, true);
                         if kind.ends_with("class_declaration") {
@@ -619,11 +611,10 @@ impl JsNews {
             }
             _ => {}
         }
-        for i in 0..n.child_count() {
-            if let Some(c) = n.child(i) {
-                self.visit(c, scope, func, up, src);
-            }
+        for c in kids(n) {
+            self.visit(c, scope, func, up, src);
         }
+        self.path.pop();
     }
 
     fn declarator(&mut self, n: Node<'_>, at: Span, src: &[u8]) {
@@ -716,10 +707,7 @@ impl JsNews {
             };
             format!("{TS_DESTRUCTURED_RECV}{t}\0{o}")
         };
-        for i in 0..pattern.named_child_count() {
-            let Some(p) = pattern.named_child(i) else {
-                continue;
-            };
+        for p in named_kids(pattern) {
             let (key, name) = match p.kind() {
                 "shorthand_property_identifier_pattern" => (Some(p), Some(p)),
                 "pair_pattern" => (
@@ -962,9 +950,11 @@ impl JsNews {
                             // `import('./m').then((m) => m.f)`
                             ("then" | "bind", _) => first(f.child_by_field_name("object")),
                             ("all", Some(a)) if name == "Promise.all" && a.kind() == "array" => {
-                                let of =
-                                    (0..a.named_child_count()).filter_map(|i| a.named_child(i));
-                                Some(of.flat_map(|x| self.specs(x, src, given)).collect())
+                                Some(
+                                    named_kids(a)
+                                        .flat_map(|x| self.specs(x, src, given))
+                                        .collect(),
+                                )
                             }
                             _ => None,
                         }
@@ -1094,15 +1084,13 @@ impl JsNews {
             })?;
             let name = field_text(x, "property", src);
             let body = class.child_by_field_name("body")?;
-            let declares = |i| {
-                body.named_child(i).is_some_and(|f| {
-                    ["name", "property"]
-                        .iter()
-                        .any(|k| field_text(f, k, src) == name)
-                })
+            let declares = |f: Node<'_>| {
+                ["name", "property"]
+                    .iter()
+                    .any(|k| field_text(f, k, src) == name)
             };
-            let own = child_by_kind(class, "class_heritage").is_none()
-                || (0..body.named_child_count()).any(declares);
+            let own =
+                child_by_kind(class, "class_heritage").is_none() || named_kids(body).any(declares);
             let this = o.kind() == "this"
                 || o.kind() == "identifier"
                     && node_text(o, src) == field_text(class, "name", src)

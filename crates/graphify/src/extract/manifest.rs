@@ -482,6 +482,9 @@ fn child_text<'a>(e: &'a Element, local: &str) -> &'a str {
 }
 
 static POM_PLACEHOLDER: LazyLock<Regexp> = LazyLock::new(|| Regexp::must_compile(r"\$\{([^}]+)\}"));
+/// The most bytes that the properties of one value give it: no Maven coordinate is that long, and
+/// a value can name one property many times. A property past it stays as written.
+const MAX_POM_PROPERTIES: usize = 1024;
 
 /// Go `parsePom`: `groupId:artifactId` (or the bare artifactId) and the coordinates of every
 /// `project/dependencies/dependency` and `project/profiles/profile/dependencies/dependency` in
@@ -533,11 +536,13 @@ fn parse_pom(text: &[u8]) -> Option<Parsed> {
         }
     }
     let resolve = |s: &str| {
-        POM_PLACEHOLDER.replace_all_string_func(s, |m| {
-            props
-                .get(&m[2..m.len() - 1])
-                .cloned()
-                .unwrap_or_else(|| m.to_string())
+        let mut left = MAX_POM_PROPERTIES;
+        POM_PLACEHOLDER.replace_all_string_func(s, |m| match props.get(&m[2..m.len() - 1]) {
+            Some(v) if v.len() <= left => {
+                left -= v.len();
+                v.clone()
+            }
+            _ => m.to_string(),
         })
     };
     let gid = resolve(gid);

@@ -1222,6 +1222,20 @@ fn test_binary_dfm_is_empty() {
     assert!(r.nodes.is_empty() && r.edges.is_empty());
 }
 
+/// A no-break space is white space of two bytes: the list of names starts inside it.
+#[test]
+fn test_uses_of_a_wide_space() {
+    kinds::register_kinds();
+    let of = |space: &str| {
+        let text = format!("unit U;\ninterface\nuses {space};\nimplementation\nend.\n");
+        let r = file_from_bytes("U.pas", text.as_bytes());
+        (r.nodes, r.pas)
+    };
+    for space in ["\u{a0}", "\u{2028}", " \u{3000}"] {
+        assert_eq!(of(space), of("  "), "{space:?}");
+    }
+}
+
 /// A form is read line by line (Python `str.splitlines`): `end` closes a block only alone on its
 /// line, `inherited` and `inline` open one, a handler outside any object is not one, and an
 /// object that repeats a class (a second `TButton`) is one node under each parent.
@@ -1509,4 +1523,32 @@ fn test_a_type_body_ends_before_the_next_type() {
         assert_eq!(pairs(&r, "inherits"), set(&["TBaz->TFoo"]), "{body}");
         assert!(pairs(&r, "contains").contains("U->Helper()"), "{body}");
     }
+}
+
+/// A header that runs past the word `implementation`, as in a file half written.
+#[test]
+fn test_a_type_header_ends_before_the_implementation() {
+    for src in [
+        "unit a;\ninterface\ntype\n  TFoo = class(\nimplementation\nfunction F(a: Integer): Boolean;\nbegin\nend;\nend.\n",
+        "interface TFoo=class(implementation)x",
+    ] {
+        let r = file_from_bytes("a.pas", src.as_bytes());
+        let found = |label: &str| r.nodes.iter().any(|n| n.label == label);
+        assert!(found("a.pas") && found("TFoo"), "{src}");
+        assert_eq!(found("F()"), src.contains("F("), "{src}");
+    }
+}
+
+/// A call or a typecast in a default value does not end the header: `Low(Integer); Count: ..`.
+#[test]
+fn test_a_default_value_with_parentheses() {
+    let r = pas("unit U;\ninterface\ntype\n  TFoo = class\n    \
+         procedure Delete(Index: Integer = Low(Integer); Count: Integer = High(Integer));\n    \
+         function Find(const S: string; Opt: TOpts = TOpts(0); N: Integer = 1): Boolean;\n  \
+         end;\nimplementation\n\
+         procedure Log(Level: Integer = Ord(llInfo); const Msg: string = '');\nbegin\nend;\n\
+         procedure Each(procedure P(A: Integer); N: Integer);\nbegin\n  Log(1);\nend;\nend.\n");
+    let methods = pairs(&r, "method");
+    assert!(methods.contains("TFoo->Delete()") && methods.contains("TFoo->Find()"));
+    assert!(pairs(&r, "calls").contains("Each()->Log()"));
 }

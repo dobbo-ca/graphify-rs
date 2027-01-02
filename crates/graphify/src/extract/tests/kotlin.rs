@@ -1000,3 +1000,29 @@ fn kotlin_this_of_another_object_takes_no_property_type() {
         );
     }
 }
+
+#[test]
+fn a_long_call_chain_on_this_stays_fast() {
+    kinds::register_kinds();
+    for body in [
+        format!("this.sb{}", ".append(1)".repeat(500)),
+        format!("{}1{}", "this.sb.append(".repeat(500), ")".repeat(500)),
+    ] {
+        let src = format!("class A {{\n val sb: B\n fun f() {{ {body} }}\n}}\n");
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| file_from_bytes("A.kt", src.as_bytes()))
+        });
+    }
+}
+
+/// The grammar's scanner looked for the end of the annotation past the end of the file, for ever.
+#[test]
+fn a_file_that_ends_in_an_annotation_is_read() {
+    kinds::register_kinds();
+    for src in ["class A\n@a", "val x = 1\n@a", "class A\n@a(1)"] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || drop(tx.send(file_from_bytes("A.kt", src.as_bytes()))));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(60));
+        assert!(r.is_ok(), "{src:?} does not end");
+    }
+}

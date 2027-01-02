@@ -18,7 +18,7 @@ use super::builder::go_text;
 use super::extract::{DYN_IMPORT, Imp, Result};
 use super::javascript::extract_js;
 use crate::idutil::make_id;
-use crate::model::{Confidence, Edge, file_of, line as model_line, rel as relation};
+use crate::model::{Confidence, Edge, Loc, file_of, line as model_line, rel as relation};
 
 /// Go `componentScriptRE`: matches a <script> block, capturing its open tag, body, and close
 /// tag. The open-tag matcher skips over quoted attribute values so a `>` inside one (e.g.
@@ -55,6 +55,7 @@ pub(crate) fn extract_component(rel: &str, src: &[u8], is_astro: bool) -> Option
 /// body or the template layer the mask blanked out.
 fn dynamic_imports(res: &mut Result, rel: &str, src: &[u8]) {
     let file_id = make_id(&[rel]);
+    let mut line_of = lines(src);
     for m in DYNAMIC_IMPORT_RE.find_all_submatch_index(src, -1) {
         let (Some((at, _)), Some((s0, s1))) = (m[0], m[1]) else {
             continue;
@@ -71,7 +72,7 @@ fn dynamic_imports(res: &mut Result, rel: &str, src: &[u8]) {
             file_id: file_id.clone(),
             file: rel.to_string(),
             spec,
-            loc: model_line(line_of(src, at) as i64),
+            loc: line_of(at),
             dynamic: DYN_IMPORT,
             ..Imp::default()
         });
@@ -95,6 +96,7 @@ pub(crate) fn extract_ejs(rel: &str, src: &[u8]) -> Option<Result> {
     let masked = mask_ejs(src);
     let mut res = extract_js(rel, &masked, component_lang_ptr("ts"))?;
     dynamic_imports(&mut res, rel, src);
+    let mut line_of = lines(src);
     for m in EJS_INCLUDE_RE.find_all_submatch_index(src, -1) {
         let (Some((at, _)), Some((s0, s1))) = (m[0], m[1]) else {
             continue;
@@ -105,7 +107,7 @@ pub(crate) fn extract_ejs(rel: &str, src: &[u8]) -> Option<Result> {
             relation: relation("includes"),
             confidence: Confidence::EXTRACTED,
             source_file: file_of(rel),
-            source_location: model_line(line_of(src, at) as i64),
+            source_location: line_of(at),
             ..Edge::default()
         });
     }
@@ -237,12 +239,15 @@ fn component_lang_ptr(lang: &str) -> &'static Language {
     }
 }
 
-/// Go `lineOf`: the 1-based line number of byte offset `off` in `src`.
-fn line_of(src: &[u8], off: usize) -> usize {
-    1 + src[..off.min(src.len())]
-        .iter()
-        .filter(|&&c| c == b'\n')
-        .count()
+/// Go `lineOf`: the 1-based line of a byte offset in `src`. Counted from the offset before, as each
+/// caller asks in order.
+fn lines(src: &[u8]) -> impl FnMut(usize) -> Loc {
+    let (mut at, mut line) = (0, 1);
+    move |off| {
+        line += src[at..off].iter().filter(|&&c| c == b'\n').count() as i64;
+        at = off;
+        model_line(line)
+    }
 }
 
 #[cfg(test)]

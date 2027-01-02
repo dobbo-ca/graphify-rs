@@ -214,3 +214,11 @@ fn no_bind_into_scripts() {
         ext.edges
     );
 }
+
+/// Each import counted the lines from the start of the file.
+#[test]
+fn many_dynamic_imports_stay_fast() {
+    let src = "import('a')\n".repeat(12_000);
+    let r = crate::extract::tests::util::extract_fast("a.vue", &src);
+    assert_eq!(r.imps.last().unwrap().loc.to_string(), "L12000");
+}

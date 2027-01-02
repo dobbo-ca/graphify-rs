@@ -146,7 +146,7 @@ fn pom_shapes() {
     )
     .unwrap();
     assert_eq!(e.name.local, "project");
-    assert_eq!(e.name.space, "http://maven.apache.org/POM/4.0.0");
+    assert_eq!(&*e.name.space, "http://maven.apache.org/POM/4.0.0");
     assert_eq!(e.children.len(), 1);
     assert_eq!(e.children[0].name.local, "modelVersion");
     assert_eq!(e.children[0].chardata, "4.0.0");

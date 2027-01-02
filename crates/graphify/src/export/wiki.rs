@@ -54,14 +54,25 @@ pub(super) fn fold(s: &str) -> String {
     nfkc(&to_lower(&to_upper(s))).replace('ß', "ss")
 }
 
-/// `base`, or `base_2`, `base_3`, ... for the first name not `used` in any case.
-pub(super) fn unique(used: &mut HashSet<String>, base: String) -> String {
-    let (mut slug, mut n) = (base.clone(), 2);
-    while !used.insert(fold(&slug)) {
-        slug = format!("{base}_{n}");
+/// `base`, or `base_<first>`, `base_<first + 1>`, ... for the first name not `used` in any case.
+/// `used` maps each folded name to the next number to try after it, so that many nodes of one
+/// label do not each try the numbers of the ones before.
+pub(super) fn unique(used: &mut HashMap<String, usize>, base: String, first: usize) -> String {
+    let key = fold(&base);
+    let Some(&next) = used.get(&key) else {
+        used.insert(key, first);
+        return base;
+    };
+    let mut n = next;
+    loop {
+        let name = format!("{base}_{n}");
         n += 1;
+        let folded = fold(&name);
+        if !used.contains_key(&folded) {
+            used.extend([(folded, first), (key, n)]);
+            return name;
+        }
     }
-    slug
 }
 
 /// `s` as Markdown text: no HTML tag, link or code span starts in it.
@@ -353,11 +364,11 @@ pub fn wiki_from_json(
     }
     output_dir(dir)?;
     // `index` belongs to the catalog.
-    let mut used = HashSet::from(["index".to_string()]);
+    let mut used = HashMap::from([("index".to_string(), 2)]);
     let slugs: BTreeMap<i64, String> = v
         .communities
         .keys()
-        .map(|&c| (c, unique(&mut used, safe_filename(&v.community_name(c)))))
+        .map(|&c| (c, unique(&mut used, safe_filename(&v.community_name(c)), 2)))
         .collect();
     let index_of: HashMap<&str, usize> = v
         .ids
@@ -369,7 +380,7 @@ pub fn wiki_from_json(
         .iter()
         .filter_map(|g| {
             let &i = index_of.get(g.id.as_str())?;
-            Some((i, unique(&mut used, safe_filename(&g.label))))
+            Some((i, unique(&mut used, safe_filename(&g.label), 2)))
         })
         .collect();
     let god_slugs: HashMap<usize, String> = god_articles.iter().cloned().collect();

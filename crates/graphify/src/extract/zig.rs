@@ -10,7 +10,10 @@ use std::sync::OnceLock;
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, full_recv_text, kids, line, named_kids, node_text, parse_root, short_text, walk,
+    walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::child_by_kind;
@@ -23,7 +26,7 @@ pub(crate) fn extract_zig(rel: &str, src: &[u8]) -> Option<Result> {
         let mut b = Builder::new(rel);
         let mut s = Scan::default();
         // The top-level types first: they keep the plain id over a nested namesake.
-        for n in (0..root.child_count()).filter_map(|i| root.child(i)) {
+        for n in kids(root) {
             if n.kind() == "variable_declaration"
                 && zig_var_value(n).is_some_and(|v| is_type_decl(v.kind()))
             {
@@ -43,8 +46,7 @@ pub(crate) fn extract_zig(rel: &str, src: &[u8]) -> Option<Result> {
 /// every node but a function and a variable declaration: an `ERROR` node, a `comptime` or
 /// `test` block, so `_ = @import("x.zig")` there is an import too.
 fn zig_top<'t>(b: &mut Builder, s: &mut Scan<'t>, parent: Node<'t>, src: &[u8]) {
-    for i in 0..parent.child_count() {
-        let Some(n) = parent.child(i) else { continue };
+    for n in kids(parent) {
         match n.kind() {
             "function_declaration" => zig_func(b, s, n, src),
             "variable_declaration" => {
@@ -96,10 +98,7 @@ fn zig_var_decl<'t>(b: &mut Builder, s: &mut Scan<'t>, n: Node<'t>, scope: &str,
             // Upstream `zig.py:173-199`: the type plus a `case_of` member per identifier.
             let type_id = type_id(b, s, &name, scope);
             b.def(&type_id, &name, &name, line(n));
-            for i in 0..val.child_count() {
-                let Some(c) = val.child(i).filter(|c| c.kind() == "identifier") else {
-                    continue;
-                };
+            for c in kids(val).filter(|c| c.kind() == "identifier") {
                 let mname = node_text(c, src);
                 if !mname.is_empty() {
                     b.enum_member(&type_id, &mname, line(c), false, false);
@@ -153,18 +152,14 @@ fn zig_type<'t>(
     let cases = zig_has_cases(container);
     // The ids a nested type can take here: a case of that id (`resize` beside `Resize`) claims
     // its spelling, so whichever comes second is salted.
-    let types: HashSet<String> = (0..container.child_count())
-        .filter_map(|i| container.child(i))
+    let types: HashSet<String> = kids(container)
         .filter(|m| {
             m.kind() == "variable_declaration"
                 && zig_var_value(*m).is_some_and(|v| is_type_decl(v.kind()))
         })
         .map(|m| crate::idutil::make_id(&[type_id, &zig_var_name(m, src)]))
         .collect();
-    for i in 0..container.child_count() {
-        let Some(m) = container.child(i) else {
-            continue;
-        };
+    for m in kids(container) {
         if cases && m.kind() == "container_field" {
             zig_case(b, &types, type_id, m, src);
             continue;
@@ -213,17 +208,14 @@ fn zig_type<'t>(
 /// (`union(enum)`, `union(Tag)`: a `(` child). A bare union's or struct's are not.
 fn zig_has_cases(container: Node<'_>) -> bool {
     container.kind() == "enum_declaration"
-        || (container.kind() == "union_declaration"
-            && (0..container.child_count())
-                .any(|i| container.child(i).is_some_and(|c| c.kind() == "(")))
+        || (container.kind() == "union_declaration" && kids(container).any(|c| c.kind() == "("))
 }
 
 /// A case member `m` of the enum `type_id`.
 fn zig_case(b: &mut Builder, types: &HashSet<String>, type_id: &str, m: Node<'_>, src: &[u8]) {
     let mname = match m.child_by_field_name("name") {
         Some(n) => node_text(n, src).into_owned(),
-        None => (0..m.child_count())
-            .filter_map(|j| m.child(j))
+        None => kids(m)
             .find(|c| c.kind() == "identifier")
             .map(|c| node_text(c, src).into_owned())
             .unwrap_or_default(),
@@ -244,14 +236,11 @@ fn zig_anon_cases(
     n: Node<'_>,
     src: &[u8],
 ) {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind() == "enum_declaration" || c.kind() == "union_declaration" {
             if zig_has_cases(c) {
-                for j in 0..c.child_count() {
-                    if let Some(m) = c.child(j).filter(|m| m.kind() == "container_field") {
-                        zig_case(b, types, type_id, m, src);
-                    }
+                for m in kids(c).filter(|m| m.kind() == "container_field") {
+                    zig_case(b, types, type_id, m, src);
                 }
             }
         } else {
@@ -263,8 +252,7 @@ fn zig_anon_cases(
 /// Go `zigVarName`: the bound name of a variable_declaration: the leading `identifier` child
 /// (the `:` type and any alignment clauses come after it).
 fn zig_var_name(n: Node<'_>, src: &[u8]) -> String {
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if c.kind() == "identifier" {
             return node_text(c, src).into_owned();
         }
@@ -278,8 +266,7 @@ fn zig_var_name(n: Node<'_>, src: &[u8]) -> String {
 fn zig_var_value(n: Node<'_>) -> Option<Node<'_>> {
     let type_field = n.child_by_field_name("type");
     let mut seen_name = false;
-    for i in 0..n.child_count() {
-        let Some(c) = n.child(i) else { continue };
+    for c in kids(n) {
         if !c.is_named() {
             continue;
         }
@@ -309,8 +296,7 @@ fn zig_var_value(n: Node<'_>) -> Option<Node<'_>> {
 fn zig_import_spec(bf: Node<'_>, src: &[u8]) -> String {
     let mut ident = None;
     let mut args = None;
-    for i in 0..bf.child_count() {
-        let Some(c) = bf.child(i) else { continue };
+    for c in kids(bf) {
         match c.kind() {
             "builtin_identifier" => ident = Some(c),
             "arguments" => args = Some(c),
@@ -384,7 +370,7 @@ fn zig_member_call<'t>(
     let object = func.child_by_field_name("object");
     // `var l: Lexer = try .init();`: the annotation names the receiver.
     let receiver = object.or_else(|| t.annotated.get(&call.start_byte()).copied());
-    let text = recv_text(Some(func), Some(member), src);
+    let text = full_recv_text(Some(func), Some(member), src);
     match receiver.and_then(|r| t.resolve(r, &f.scope, 0)) {
         Some(Ty::Local(owner)) => {
             let target = t.s.methods.get(&(owner, callee.into_owned()));
@@ -412,12 +398,12 @@ fn zig_member_call<'t>(
             b.call_recv(&f.id, &callee, &recv, line(call));
         }
         Some(Ty::Value(_)) => {}
-        Some(Ty::Module(_)) => b.call_recv(&f.id, &callee, &text, line(call)),
+        Some(Ty::Module(_)) => b.call_recv(&f.id, &callee, &short_text(text), line(call)),
         // An unknown receiver that is written as a type (`Lexer(u8).init()`) still names one.
         None => {
             let tail = text.rsplit('.').next().unwrap_or("");
             if object.is_some() && tail.starts_with(gostd::unicode::is_upper) {
-                b.call_recv(&f.id, &callee, &text, line(call));
+                b.call_recv(&f.id, &callee, &short_text(text), line(call));
             }
         }
     }
@@ -499,15 +485,11 @@ impl<'t> Scan<'t> {
 
     fn fields(&mut self, container: Node<'t>, scope: &str, src: &[u8]) {
         let cases = container.kind() == "enum_declaration";
-        for i in 0..container.child_count() {
-            let Some(c) = container.child(i).filter(|c| c.kind() == "container_field") else {
-                continue;
-            };
-            let Some(name) = c.child_by_field_name("name").or_else(|| {
-                (0..c.child_count())
-                    .filter_map(|j| c.child(j))
-                    .find(|n| n.kind() == "identifier")
-            }) else {
+        for c in kids(container).filter(|c| c.kind() == "container_field") {
+            let Some(name) = c
+                .child_by_field_name("name")
+                .or_else(|| kids(c).find(|n| n.kind() == "identifier"))
+            else {
                 continue;
             };
             let decl = if cases {
@@ -663,9 +645,7 @@ impl<'a, 't> Types<'a, 't> {
 
     fn resolve_node(&mut self, n: Node<'t>, scope: &str, depth: u32) -> Option<Ty> {
         let s = self.s;
-        let first = (0..n.named_child_count())
-            .filter_map(|i| n.named_child(i))
-            .next();
+        let first = named_kids(n).next();
         let last = n
             .named_child_count()
             .checked_sub(1)
@@ -692,10 +672,7 @@ impl<'a, 't> Types<'a, 't> {
             }
             "catch_expression" => self.resolve(first?, scope, depth),
             "struct_initializer" => self.decl(first?, true, scope, depth),
-            "binary_expression"
-                if (0..n.child_count())
-                    .any(|i| n.child(i).is_some_and(|c| c.kind() == "orelse")) =>
-            {
+            "binary_expression" if kids(n).any(|c| c.kind() == "orelse") => {
                 self.resolve(first?, scope, depth)
             }
             "field_expression" => {
@@ -798,7 +775,7 @@ impl<'a, 't> Types<'a, 't> {
         let mut stack = vec![n];
         for _ in 0..ZIG_ARG_NODES {
             let Some(n) = stack.pop() else { break };
-            if n.kind() == "builtin_function" && node_text(n, self.src).starts_with("@import") {
+            if n.kind() == "builtin_function" && n.utf8_text(self.src).starts_with(b"@import") {
                 return true;
             }
             push_named(&mut stack, n);

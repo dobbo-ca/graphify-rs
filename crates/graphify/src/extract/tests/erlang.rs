@@ -175,3 +175,17 @@ fn erlang_endless_quotes_are_not_parsed() {
     let r = file_from_bytes("a.erl", src.as_bytes());
     assert!(!r.over_budget && r.nodes.len() == 2);
 }
+
+/// Each call of a chain kept the text of the chain before it.
+#[test]
+fn a_long_remote_chain_keeps_little_text() {
+    let n = 2_000;
+    let src = format!(
+        "-module(a).\nf() -> {}x{}.\n",
+        "(".repeat(n),
+        "):f()".repeat(n)
+    );
+    let r = crate::extract::tests::util::extract_fast("a.erl", &src);
+    let kept: usize = r.call_text.iter().map(String::len).sum();
+    assert!(kept < 2 << 20, "{kept}");
+}

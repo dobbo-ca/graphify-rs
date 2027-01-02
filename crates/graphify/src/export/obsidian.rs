@@ -14,7 +14,7 @@ use super::cypher::{arc, text};
 use super::export::{Error, path_err};
 use super::formats::read_object;
 use super::view::View;
-use super::wiki::{code, fold, md, output_dir, write_if_changed};
+use super::wiki::{code, md, output_dir, unique, write_if_changed};
 use crate::security::sanitize_label;
 
 const MANIFEST: &str = ".graphify_obsidian_manifest.json";
@@ -101,16 +101,6 @@ pub(crate) fn yaml(s: &str) -> String {
     out
 }
 
-/// `base`, or `base_1`, `base_2`, ... for the first name not `used` in any case.
-fn unique(used: &mut HashSet<String>, base: String) -> String {
-    let (mut name, mut n) = (base.clone(), 1);
-    while !used.insert(fold(&name)) {
-        name = format!("{base}_{n}");
-        n += 1;
-    }
-    name
-}
-
 struct Vault<'a> {
     v: &'a View,
     /// The community of each node.
@@ -122,16 +112,16 @@ struct Vault<'a> {
 
 impl Vault<'_> {
     fn new(v: &View) -> Vault<'_> {
-        let mut used = HashSet::new();
+        let mut used = HashMap::new();
         let notes = (0..v.nodes.len())
-            .map(|i| unique(&mut used, stem(&v.label(i))))
+            .map(|i| unique(&mut used, stem(&v.label(i)), 1))
             .collect();
         let community_notes = v
             .communities
             .keys()
             .map(|&c| {
                 let base = format!("{COMMUNITY}{}", stem(&v.community_name(c)));
-                (c, unique(&mut used, base))
+                (c, unique(&mut used, base, 1))
             })
             .collect();
         let member = v

@@ -809,3 +809,32 @@ fn import_of_a_salted_file_with_an_empty_plain_id() {
     let want = ("main.sh".into(), "imports_from".into(), "__".into());
     assert!(edges(&ext).contains(&want), "{:?}", edges(&ext));
 }
+
+/// The class `Ts` of `a.ts` has the id of the file `a_ts.ts`, so it is salted. Its typed fields
+/// must move with it: a subclass still reads the type of `this.repo` from them.
+#[test]
+fn test_salted_ts_class_keeps_its_fields_for_a_subclass() {
+    let srcs = |third: &'static str| {
+        [
+            ("repo.ts", "export class Repo { save() {} }\n"),
+            (
+                "a.ts",
+                "import { Repo } from \"./repo\";\nexport class Ts { repo: Repo; }\n",
+            ),
+            (third, "export const q = 1;\n"),
+            (
+                "sub.ts",
+                "import { Ts } from \"./a\";\nexport class Sub extends Ts { run() { this.repo.save(); } }\n",
+            ),
+        ]
+    };
+    for third in ["zz.ts", "a_ts.ts"] {
+        let ext = run(&srcs(third));
+        assert!(has_edge(&ext, "Sub", "inherits", "Ts"), "{third}");
+        assert!(
+            has_edge(&ext, "Sub.run()", "calls", "Repo.save()"),
+            "{third}: {:?}",
+            edges(&ext)
+        );
+    }
+}

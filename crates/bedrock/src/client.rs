@@ -136,7 +136,8 @@ impl Client {
     }
 
     /// Asks the model one question, with no tools: the text of its answer (`graphify prs
-    /// --triage`, which graphify-go does not have).
+    /// --triage`, which graphify-go does not have). One that the token limit cut ends in a line that
+    /// says so.
     pub fn complete(&self, prompt: &str) -> Result<String, Error> {
         let mut body = String::from(r#"{"max_tokens":1024,"messages":[{"content":[{"text":"#);
         write_string(&mut body, prompt.as_bytes());
@@ -147,10 +148,14 @@ impl Client {
         let Some(Kind::Array(blocks)) = root.get("content").map(|v| &v.kind) else {
             return Ok(String::new());
         };
-        Ok(blocks
+        let mut answer: String = blocks
             .iter()
             .filter_map(|b| b.get("text").and_then(Value::as_str))
-            .collect())
+            .collect();
+        if root.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
+            answer.push_str("\n[cut: the answer reached the token limit]");
+        }
+        Ok(answer)
     }
 
     /// One Messages call with its retries: the response text and its parsed JSON.

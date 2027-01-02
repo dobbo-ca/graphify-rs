@@ -358,3 +358,17 @@ fn inherited_field_fails_closed() {
     )]);
     assert!(e.is_empty(), "{e:?}");
 }
+
+/// A base that many paths reach was read once per path: 2^n times here.
+#[test]
+fn a_ladder_of_diamonds_stays_fast() {
+    for member in ["", "void go();"] {
+        let mut src = format!("struct A0 {{ {member} }};\nstruct B0 {{}};\n");
+        for i in 1..=24 {
+            let bases = format!("virtual A{0}, virtual B{0}", i - 1);
+            src += &format!("struct A{i} : {bases} {{}};\nstruct B{i} : {bases} {{}};\n");
+        }
+        src += "void f() { A24 x; x.go(); }\n";
+        crate::testutil::in_time(|| edges(&[("a.cpp", &src)]));
+    }
+}

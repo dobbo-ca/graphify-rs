@@ -12,11 +12,12 @@
 
 use std::fmt::Write as _;
 
-use super::{AFFECTED_JSON, ids, load_str, tie_keys, write_graph_json};
+use super::{AFFECTED_JSON, graph_json, ids, load_str, node_json, tie_keys, write_graph_json};
 use crate::query::{
-    AffectedOptions, Match, Neighbor, Node, affected, explain, load, path_edges, query, validate,
+    AffectedOptions, Error, Match, Neighbor, Node, affected, explain, load, path_edges, query,
+    validate,
 };
-use crate::testutil::{TempDir, on_worker_stack};
+use crate::testutil::{TempDir, in_child, on_worker_stack};
 
 /// Nodes in a chain for `deep_path_chain`.
 const CHAIN: usize = 100_000;
@@ -69,6 +70,31 @@ fn deep_path_chain() {
         let res = affected(&g, &[seed], &AffectedOptions::default());
         assert_eq!(ids(&res.changed), [last.as_str()], "changed");
         assert_eq!(res.impacted.len(), CHAIN - 1, "impacted: every other node");
+    });
+}
+
+/// `serve` answers on a smaller stack than the CLI's, so the length of a route must not be its
+/// depth: this runs on the test thread, not on `on_worker_stack`.
+#[test]
+fn path_edges_does_not_recurse_per_hop() {
+    let test = concat!(module_path!(), "::path_edges_does_not_recurse_per_hop");
+    in_child(test, || {
+        let nodes = ["n0", "n100000"].map(|id| node_json(id, id, "f.go", "L1"));
+        let links: Vec<String> = (0..CHAIN)
+            .map(|i| {
+                format!(
+                    r#"{{"source":"n{i}","target":"n{}","relation":"calls"}}"#,
+                    i + 1
+                )
+            })
+            .collect();
+        let g = load_str(&graph_json(&nodes, &links));
+        match path_edges(&g, "n0", "n100000", 8, false) {
+            Err(Error::MaxHops(over)) => assert_eq!(over.hops, CHAIN as i64),
+            r => panic!("err = {:?}, want MaxHopsError", r.err()),
+        }
+        let all = path_edges(&g, "n0", "n100000", 0, false).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(all.edges.len(), CHAIN);
     });
 }
 

@@ -42,6 +42,8 @@ struct Declared<'t> {
     params: HashMap<String, Node<'t>>,
     /// The first method of each name, one with a body before a declaration.
     methods: HashMap<String, Node<'t>>,
+    /// The names that the patterns of a `case` or a `for` bind, each with its type.
+    bound: HashMap<String, Option<Node<'t>>>,
 }
 
 /// The type of a name: `None` when a scope does not declare it, `Some(None)` when the class is
@@ -50,6 +52,9 @@ type Found<'t> = Option<Option<Node<'t>>>;
 
 /// The most classes of one linearization, as the resolver bounds an `inherits` chain.
 const CLASSES: usize = 64;
+
+/// D-1370: the scopes around a receiver that are read at most: it binds nothing in more.
+const SCOPES: usize = 256;
 
 /// The named children, read once: `named_child(i)` scans from the first one.
 fn kids(n: Node<'_>) -> impl Iterator<Item = Node<'_>> {
@@ -103,7 +108,7 @@ pub(super) struct Scopes<'t> {
     /// `Node::parent` walks down from the root (#371): one walk notes the scope above each call,
     /// type name and scope.
     up: Up<'t>,
-    declared: HashMap<(u32, u32, String), Rc<Declared<'t>>>,
+    declared: HashMap<(u32, u32, &'static str), Rc<Declared<'t>>>,
     /// Each class of a linearization, by the byte of its definition.
     orders: HashMap<u32, Option<Rc<Vec<Node<'t>>>>>,
 }
@@ -111,16 +116,21 @@ pub(super) struct Scopes<'t> {
 impl<'t> Scopes<'t> {
     pub(super) fn new(root: Node<'t>) -> Self {
         let mut up = Up::default();
-        let mut stack = vec![(root, None)];
-        while let Some((n, above)) = stack.pop() {
+        let mut stack = vec![(root, None, 0)];
+        while let Some((n, above, depth)) = stack.pop() {
             let scope = is_scope(n);
             if scope || matches!(n.kind(), "call_expression" | "type_identifier") {
+                let above = above.filter(|_| depth <= SCOPES);
                 up.entry(span(n)).or_default().push((n, above));
             }
-            let below = if scope { Some(n) } else { above };
+            let (below, depth) = if scope {
+                (Some(n), depth + 1)
+            } else {
+                (above, depth)
+            };
             let mut all = Vec::new();
             n.children(&mut all);
-            stack.extend(all.into_iter().map(|c| (c, below)));
+            stack.extend(all.into_iter().map(|c| (c, below, depth)));
         }
         Scopes {
             up,
@@ -135,15 +145,23 @@ impl<'t> Scopes<'t> {
     }
 
     fn declared(&mut self, scope: Node<'t>, src: &[u8]) -> Rc<Declared<'t>> {
-        let key = (
-            scope.start_byte(),
-            scope.end_byte(),
-            scope.kind().to_string(),
-        );
+        let key = (scope.start_byte(), scope.end_byte(), scope.kind());
         if let Some(d) = self.declared.get(&key) {
             return d.clone();
         }
         let mut out = Declared::default();
+        let patterns: Vec<Node<'t>> = match scope.kind() {
+            "case_clause" => scope.child_by_field_name("pattern").into_iter().collect(),
+            "for_expression" => kids(scope)
+                .filter(|c| c.kind() == "enumerators")
+                .flat_map(kids)
+                .filter_map(|e| e.named_child(0))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for (name, t) in patterns.into_iter().flat_map(|p| pattern(p, src)) {
+            out.bound.entry(name).or_insert(t);
+        }
         for s in kids(scope) {
             let name = field_text(s, "name", src);
             match s.kind() {
@@ -317,26 +335,15 @@ impl<'t> Scopes<'t> {
 
     /// The type that `scope` itself gives `name`.
     fn bound(&mut self, scope: Node<'t>, name: &str, src: &[u8]) -> Found<'t> {
-        let patterns: Vec<Node<'t>> = match scope.kind() {
-            "case_clause" => scope.child_by_field_name("pattern").into_iter().collect(),
-            "for_expression" => kids(scope)
-                .filter(|c| c.kind() == "enumerators")
-                .flat_map(kids)
-                .filter_map(|e| e.named_child(0))
-                .collect(),
-            "lambda_expression" => {
-                let p = scope.child_by_field_name("parameters");
-                if p.is_some_and(|p| p.kind() == "identifier" && node_text(p, src) == name) {
-                    return Some(None);
-                }
-                Vec::new()
+        if scope.kind() == "lambda_expression" {
+            let p = scope.child_by_field_name("parameters");
+            if p.is_some_and(|p| p.kind() == "identifier" && node_text(p, src) == name) {
+                return Some(None);
             }
-            _ => Vec::new(),
-        };
-        for p in patterns {
-            if let Some((_, t)) = pattern(p, src).into_iter().find(|(n, _)| n == name) {
-                return Some(self.type_of(t, src));
-            }
+        }
+        let t = self.declared(scope, src).bound.get(name).copied();
+        if let Some(t) = t {
+            return Some(self.type_of(t, src));
         }
         if !BODIES.contains(&scope.kind())
             && let Some(p) = self.declared(scope, src).params.get(name).copied()
@@ -358,9 +365,7 @@ impl<'t> Scopes<'t> {
             }
             let params = kids(base).filter(|c| c.kind() == "class_parameters");
             for p in params.flat_map(kids) {
-                let field = (0..p.child_count())
-                    .filter_map(|i| p.child(i))
-                    .any(|c| matches!(c.kind(), "val" | "var"));
+                let field = super::builder::kids(p).any(|c| matches!(c.kind(), "val" | "var"));
                 if field && !private(p, src) && field_text(p, "name", src) == name {
                     return Some(self.type_of(p.child_by_field_name("type"), src));
                 }

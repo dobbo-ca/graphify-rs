@@ -29,6 +29,7 @@ pub(crate) fn extract_julia(rel: &str, src: &[u8]) -> Option<Result> {
             b: &mut b,
             src,
             bodies: Vec::new(),
+            import_text: (0, 0, false),
         };
         let file_id = j.b.file_id.clone();
         j.walk(root, &file_id);
@@ -61,6 +62,8 @@ struct Julia<'a, 't> {
     src: &'a [u8],
     /// (definition id, body node, body is a short function's right side).
     bodies: Vec<(String, Node<'t>, bool)>,
+    /// Where the text [`Julia::imports`] read last starts and ends, and whether it holds `.:`.
+    import_text: (usize, usize, bool),
 }
 
 impl<'t> Julia<'_, 't> {
@@ -400,17 +403,34 @@ impl<'t> Julia<'_, 't> {
         let loc = line(n);
         // A quoted operator (`Base.:+`, `Base.:(==)`) parses as one `scoped_identifier` upstream,
         // but this grammar leaves it as ERROR nodes whose shape depends on what follows, so a
-        // statement whose line holds `.:` is read from its text instead.
+        // statement with `.:` is read from its text (see `import_len`). That text is read once: a
+        // second statement in it has no names of its own. An ERROR can hold the word of the next
+        // statement (`Base.:+; using A`), which is then a part of `n`, so it is read here too.
         let start = n.start_byte() as usize;
-        let end = self.src[start..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(self.src.len(), |i| start + i);
-        let text = std::str::from_utf8(&self.src[start..end]).unwrap_or_default();
-        if text.contains(".:") {
-            for name in op_import_names(text) {
-                self.import_node(scope, &name, loc);
-            }
+        let (from, to, mut op) = self.import_text;
+        if !(from..to).contains(&start) {
+            let (mut at, mut loc) = (start, loc);
+            op = false;
+            let end = loop {
+                let end = at + import_len(&self.src[at..]);
+                let text = std::str::from_utf8(&self.src[at..end]).unwrap_or_default();
+                op |= text.contains(".:");
+                if !op {
+                    break end;
+                }
+                for name in op_import_names(text) {
+                    self.import_node(scope, &name, loc);
+                }
+                let next = end + next_statement(&self.src[end..]);
+                if next >= n.end_byte() as usize || !starts_import(&self.src[next..]) {
+                    break end;
+                }
+                loc.0 += self.src[at..next].iter().filter(|&&b| b == b'\n').count() as u32;
+                at = next;
+            };
+            self.import_text = (start, end, op);
+        }
+        if op {
             return;
         }
         // The grammar here has no `scoped_identifier`: `Base.Threads` is an `import_path` like
@@ -450,15 +470,15 @@ impl<'t> Julia<'_, 't> {
                 None
             };
             if let Some(name) = name.filter(|m| !m.is_empty()) {
-                if let Some(x) = name.strip_prefix("Base.") {
-                    self.b.res.jl_base.push(x.to_string());
-                }
                 self.import_node(scope, &name, loc);
             }
         }
     }
 
     fn import_node(&mut self, scope: &str, name: &str, loc: Loc) {
+        if let Some(x) = name.strip_prefix("Base.") {
+            self.b.res.jl_base.push(x.to_string());
+        }
         // Upstream's id is `make_id(name)`, which a same-named definition (`using Foo` and
         // `foo`) or the import of another file would share; here it is the file's.
         let id = self.b.plain_id(&["import", name]);
@@ -531,6 +551,43 @@ impl<'t> Julia<'_, 't> {
 #[path = "tests/julia.rs"]
 mod julia_tests;
 
+/// `src` starts with the word `import` or `using`.
+fn starts_import(src: &[u8]) -> bool {
+    let rest = (src.strip_prefix(b"import")).or_else(|| src.strip_prefix(b"using"));
+    rest.is_some_and(|r| !r.first().is_some_and(|&b| is_ident(b)))
+}
+
+fn is_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'!' || b >= 0x80
+}
+
+/// The length of the import statement `src` starts with: to a `;` outside parentheses, a comment,
+/// the end of the line or the next statement of its kind (`if a import B else using C end`).
+fn import_len(src: &[u8]) -> usize {
+    let mut depth = 0i32;
+    let end = (1..src.len()).find(|&i| {
+        let b = src[i];
+        depth += i32::from(b == b'(') - i32::from(b == b')');
+        matches!(b, b'\n' | b'#')
+            || (b == b';' && depth <= 0)
+            || (matches!(b, b'i' | b'u')
+                && !is_ident(src[i - 1])
+                && !matches!(src[i - 1], b'.' | b':' | b'@')
+                && starts_import(&src[i..]))
+    });
+    end.unwrap_or(src.len())
+}
+
+/// The length of the space, `;` and comments `src` starts with.
+fn next_statement(src: &[u8]) -> usize {
+    let mut comment = false;
+    let end = src.iter().position(|&b| {
+        comment = b == b'#' || (comment && b != b'\n');
+        !(comment || b == b';' || b.is_ascii_whitespace())
+    });
+    end.unwrap_or(src.len())
+}
+
 /// The module names of a `using`/`import` line holding a quoted operator, as upstream's
 /// `scoped_identifier` items give them (`julia.py:448-484`): each comma item `Mod.Path` or
 /// `Mod.Path.:op` / `Mod.Path.:(op)` is named by its text; a relative item (`..Rel`) is named by
@@ -571,7 +628,11 @@ fn named(items: impl Iterator<Item = String>) -> Vec<String> {
     items
         .filter_map(|it| {
             let it = gostd::strings::trim_space(&it);
-            if it.is_empty() {
+            // `A as B` makes none (D-186); another word (`else`, `end`) is not of the statement.
+            let from = it.rfind(')').unwrap_or(0);
+            let space = it[from..].find(gostd::unicode::is_space);
+            let (it, rest) = it.split_at(space.map_or(it.len(), |i| from + i));
+            if it.is_empty() || gostd::strings::trim_space(rest).starts_with("as ") {
                 return None;
             }
             if it.starts_with('.') {

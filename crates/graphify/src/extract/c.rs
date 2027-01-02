@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 
 use arborist::Node;
 
-use super::builder::{Builder, line, node_text, parse_root, recv_text, walk, walk_kinds};
+use super::builder::{
+    Builder, kids, line, named_kids, node_text, parse_root, recv_text, walk, walk_kinds,
+};
 use super::extract::{Def, Result};
 use super::golang::{field_text, unquote};
 use super::lua::first_named;
@@ -29,8 +31,7 @@ pub(crate) fn extract_c(rel: &str, src: &[u8]) -> Option<Result> {
 /// Go `cItems`: handles each item directly under n, and the items behind a preprocessor
 /// conditional or inside an `extern "C"` block.
 fn c_items(b: &mut Builder, root: Node<'_>, src: &[u8]) {
-    for i in 0..root.child_count() {
-        let Some(n) = root.child(i) else { continue };
+    for n in kids(root) {
         match n.kind() {
             "preproc_if"
             | "preproc_ifdef"
@@ -140,14 +141,9 @@ pub(crate) fn sig_types<'t>(func: Node<'t>, mut r: impl FnMut(Node<'t>)) {
             d = cur.child_by_field_name("declarator");
         }
         if let Some(ps) = c.child_by_field_name("parameters") {
-            for i in 0..ps.named_child_count() {
-                if let Some(t) = ps
-                    .named_child(i)
-                    .and_then(|p| p.child_by_field_name("type"))
-                {
-                    r(t);
-                }
-            }
+            named_kids(ps)
+                .filter_map(|p| p.child_by_field_name("type"))
+                .for_each(&mut r);
         }
         false
     });
@@ -167,8 +163,7 @@ fn c_type(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     let type_id = b.id(&[&name]);
     b.def(&type_id, &name, &name, line(n));
 
-    for i in 0..body.child_count() {
-        let Some(f) = body.child(i) else { continue };
+    for f in kids(body) {
         if f.kind() != "field_declaration" {
             continue;
         }
@@ -307,10 +302,8 @@ fn trim_angle(s: &str) -> String {
 /// Go `cStringContent`: the inner text of a "..." string_literal include path, reading its
 /// string_content child and falling back to a quote-trimmed literal.
 fn c_string_content(p: Node<'_>, src: &[u8]) -> String {
-    for i in 0..p.child_count() {
-        if let Some(c) = p.child(i)
-            && c.kind() == "string_content"
-        {
+    for c in kids(p) {
+        if c.kind() == "string_content" {
             return node_text(c, src).into_owned();
         }
     }
@@ -339,11 +332,8 @@ pub(crate) fn c_typedef(b: &mut Builder, n: Node<'_>, src: &[u8]) {
         "struct_specifier" | "union_specifier" | "enum_specifier" => field_text(spec, "name", src),
         _ => String::new(),
     };
-    for i in 0..n.child_count() {
-        if n.field_name_for_child(i) != Some("declarator") {
-            continue;
-        }
-        let mut d = n.child(i);
+    for d in n.children_by_field_name("declarator", &mut n.walk()) {
+        let mut d = Some(d);
         while let Some(p) = d.filter(|d| d.kind() == "pointer_declarator") {
             d = p.child_by_field_name("declarator");
         }
@@ -370,11 +360,7 @@ fn c_static_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
     if !c_is_static(n, src) {
         return;
     }
-    for i in 0..n.child_count() {
-        let Some(mut d) = n.child(i) else { continue };
-        if n.field_name_for_child(i) != Some("declarator") {
-            continue;
-        }
+    for mut d in n.children_by_field_name("declarator", &mut n.walk()) {
         while matches!(d.kind(), "pointer_declarator" | "parenthesized_declarator") {
             let Some(x) = d.child_by_field_name("declarator") else {
                 break;
@@ -394,8 +380,5 @@ fn c_static_decl(b: &mut Builder, n: Node<'_>, src: &[u8]) {
 
 /// Whether the declaration or definition `n` has the `static` storage class.
 fn c_is_static(n: Node<'_>, src: &[u8]) -> bool {
-    (0..n.child_count()).any(|i| {
-        n.child(i)
-            .is_some_and(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static")
-    })
+    kids(n).any(|c| c.kind() == "storage_class_specifier" && node_text(c, src) == "static")
 }

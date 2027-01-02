@@ -1,6 +1,6 @@
 //! graphify-go `internal/extract/python_test.go`.
 
-use crate::extract::tests::util::want_edges;
+use crate::extract::tests::util::{extract_fast, want_edges};
 use crate::extract::{file, file_from_bytes, resolve};
 use crate::idutil::make_id;
 use crate::testutil::testdata;
@@ -364,4 +364,41 @@ fn test_python_defs_under_module_level_blocks() {
         .collect();
     got.sort();
     assert_eq!(got, ["C", "f()", "g()", "h()"], "{edges:?}");
+}
+
+/// Each test read all `pytestmark`s, and each name of a mark all assignments of the module.
+#[test]
+fn test_python_many_pytestmarks_stay_fast() {
+    let src = "pytestmark=a\ndef test_a(b): pass\n".repeat(400);
+    extract_fast("test_a.py", &src);
+}
+
+/// A type name climbed to the module, and each step of a climb walks down again.
+#[test]
+fn test_python_deep_annotation_stays_fast() {
+    let (open, close) = ("Foo[".repeat(500), "]".repeat(500));
+    extract_fast("a.py", &format!("def f(x: {open}A{close}): pass\n"));
+}
+
+/// Each assignment in a `try` read the whole `try` for imports.
+#[test]
+fn test_python_long_try_stays_fast() {
+    let lines: String = (0..3_500).map(|i| format!(" x{i} = 1\n")).collect();
+    let src = format!("from a import b\ntry:\n{lines}except E: pass\n");
+    extract_fast("a.py", &src);
+}
+
+/// Each child was found by a scan from the first one.
+#[test]
+fn test_python_wide_error_node_stays_fast() {
+    extract_fast("a.py", &"(".repeat(20_000));
+}
+
+/// Each fixture that returns a class read the whole module for an assignment to its name.
+#[test]
+fn test_python_many_fixtures_stay_fast() {
+    let src: String = (0..2_500)
+        .map(|i| format!("@pytest.fixture\ndef a{i}(): return A()\ndef test_{i}(a{i}): a{i}.m()\n"))
+        .collect();
+    extract_fast("test_a.py", &src);
 }

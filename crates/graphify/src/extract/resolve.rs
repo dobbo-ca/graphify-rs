@@ -22,7 +22,7 @@ use gostd::path;
 use gostd::regexp::Regexp;
 use gostd::strings::{equal_fold, to_lower, trim_space};
 
-use super::builder::base_type_name;
+use super::builder::{base_type_name, short_label};
 use super::cpp_resolve::{CIncludes, CppTypes, FnKind};
 use super::csharp_resolve::{CsIndex, CsMemo, new_cs_index};
 use super::dispatch::{
@@ -304,6 +304,8 @@ impl Corpus {
 
 /// A Go `[2]string` map key.
 type Key2 = [String; 2];
+/// See [`Py::followed`].
+type Followed = Mutex<HashMap<(Key2, bool), (String, bool)>>;
 
 /// Go `callSite`: caller, callee, location.
 type CallSite = (String, String, Loc);
@@ -672,14 +674,16 @@ fn resolve_all(
     files: &[String],
     workers: usize,
 ) -> (Vec<Vec<Node>>, Vec<Vec<Edge>>) {
-    // A pass that rewrites results starts again, without the vector it replaces (#764).
-    if let Some(fixed) = super::idsalt::salt_file_collisions(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
-    }
-    if let Some(fixed) = super::idsalt::merge_cs_partials(&results) {
-        drop(results);
-        return resolve_all(fixed, files, workers);
+    // A pass that rewrites results starts again, without the vector it replaces (#764). A few
+    // rounds settle what an extractor wrote. A cache that holds one path twice never settles: both
+    // nodes take the same salt again, so the rounds end.
+    for _ in 0..MAX_ROUNDS {
+        let Some(fixed) = super::idsalt::salt_file_collisions(&results)
+            .or_else(|| super::idsalt::merge_cs_partials(&results))
+        else {
+            break;
+        };
+        results = fixed;
     }
     // D-128: only the first overload of a Java method is a def; calls move to theirs below.
     let jovl = java_overloads(&results);
@@ -1338,19 +1342,31 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
     drop(targets);
     // A Python module gives a name it imports to its own importers.
     let mut reexports: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
-    let mut in_body: HashSet<Key2> = HashSet::default();
+    let mut in_body: HashMap<Key2, Vec<&ImportAlias>> = HashMap::default();
     let mut py_imps: HashMap<&str, &[Imp]> = HashMap::default();
+    let mut py_plain: HashMap<(&str, &str), Vec<&Imp>> = HashMap::default();
     let mut classes: HashSet<&str> = HashSet::default();
     for r in results {
         for a in &r.import_aliases {
             if !a.in_func {
                 reexports.entry(k2(&r.file, &a.local)).or_default().push(a);
             } else {
-                in_body.insert(k2(&r.file, &a.local));
+                let all = in_body.entry(k2(&r.file, &a.local)).or_default();
+                // Each test function of a file can have the same import.
+                let same = |b: &&ImportAlias| b.spec == a.spec && b.imported == a.imported;
+                if all.len() < MAX_NAMESAKES && !all.iter().any(same) {
+                    all.push(a);
+                }
             }
         }
         if has_ext(&r.file, ".py") {
             py_imps.insert(&r.file, &r.imps);
+            for im in r.imps.iter().filter(|im| !im.from_import) {
+                let root = im.spec.split('.').next().filter(|_| im.binds.is_empty());
+                for name in root.into_iter().chain(im.binds.iter().map(String::as_str)) {
+                    py_plain.entry((&r.file, name)).or_default().push(im);
+                }
+            }
             let not_fn = r.nodes.iter().filter(|n| !n.label.ends_with(')'));
             classes.extend(not_fn.map(|n| n.id.as_str()));
         }
@@ -1398,9 +1414,12 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         nested: &nested,
         classes: &classes,
         imps: &py_imps,
+        plain: &py_plain,
         objects: &py_objects,
         root_names: &OnceLock::new(),
         followed: &Mutex::default(),
+        elsewhere: &Mutex::default(),
+        stars: &Mutex::default(),
     };
     let (guided, resolved) = resolve_import_guided(results, &id_file, py);
 
@@ -1723,6 +1742,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         let imported = ImportedSet::new(&imp_targets);
         let js = !r.type_refs.is_empty() && js_like(&r.file);
         let js_modules: OnceCell<HashMap<String, String>> = OnceCell::new();
+        // The nodes of this file by label, without the `()` of a function.
+        let named: OnceCell<HashMap<&str, Vec<&Node>>> = OnceCell::new();
         let mut bound = if js {
             jm().bound(r)
         } else {
@@ -1753,6 +1774,13 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         // the answer and whether it is all there is.
         let mut as_memo: HashMap<(String, bool, bool), (String, bool)> = HashMap::default();
         let cs_scopes: OnceCell<CsScopes> = OnceCell::new();
+        let java_members: OnceCell<JavaMembers> = OnceCell::new();
+        // What the imports of this file say of a Python type reference, by its path and scope.
+        let mut py_outside: HashMap<(Text, Text, bool), bool> = HashMap::default();
+        // The modules that the imports of a name are from, unless one can pass any class on.
+        let mut py_stems: HashMap<String, Option<HashSet<&str>>> = HashMap::default();
+        // The classes that the imports of a `uses` reference bind.
+        let mut py_used: HashMap<Text, Vec<String>> = HashMap::default();
         // D-199: where a Go file's walk first meets a method on a type: from there the file has a
         // node for the type (upstream `ensure_named_node` asks the nodes made so far).
         let mut go_recv: HashMap<&str, usize> = HashMap::default();
@@ -1805,16 +1833,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             }
             // D-248: the one imported class or constant of another file; never a stub.
             if t.relation == "uses" && has_ext(&t.file, ".py") {
-                let mut hits: Vec<String> = (t.qual.split(' '))
-                    .filter_map(|from| from.split_once(':'))
-                    .filter(|(_, name)| !name.starts_with('_'))
-                    .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
-                    .filter(|id| {
-                        classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
-                    })
-                    .collect();
-                hits.sort_by(Ord::cmp);
-                hits.dedup();
+                let hits = py_used.entry(t.qual).or_insert_with(|| {
+                    let mut hits: Vec<String> = (t.qual.split(' '))
+                        .filter_map(|from| from.split_once(':'))
+                        .filter(|(_, name)| !name.starts_with('_'))
+                        .map(|(spec, name)| py.symbol(&r.file, spec, name, py_use_mods))
+                        .filter(|id| {
+                            classes.contains(id.as_str()) && text(&id_file, id) != r.file.as_str()
+                        })
+                        .collect();
+                    hits.sort_by(Ord::cmp);
+                    hits.dedup();
+                    hits
+                });
                 if let [tgt] = hits.as_slice() {
                     out.py_uses.push(Edge {
                         source: t.from_id,
@@ -1901,7 +1932,10 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
             let mut go_ahead = false;
             // D-242: "-", an anonymous class's base that is a member type in scope.
             if t.relation == JAVA_ANON_BASE && name == "-" {
-                if let Some(id) = java_member_base(r, &t.from_id) {
+                if let Some(id) = java_members
+                    .get_or_init(|| JavaMembers::new(r))
+                    .base(&t.from_id)
+                {
                     out.supers.push((t.from_id.to_string(), id, false));
                 }
                 continue;
@@ -2054,13 +2088,19 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     tgt = bound.get(t.name.as_str()).cloned().unwrap_or_default();
                     if tgt.is_empty() {
                         // A definition in a namespace of the file is no Def.
-                        for n in &r.nodes {
-                            if (n.label == name || n.label == format!("{name}()"))
-                                && n.id != t.from_id
-                            {
-                                tgt = n.id.to_string();
-                                break;
+                        let named = named.get_or_init(|| {
+                            let mut m: HashMap<&str, Vec<&Node>> = HashMap::default();
+                            for n in &r.nodes {
+                                let l = n.label.as_str();
+                                m.entry(l.strip_suffix("()").unwrap_or(l))
+                                    .or_default()
+                                    .push(n);
                             }
+                            m
+                        });
+                        let mut same = named.get(name.as_str()).into_iter().flatten();
+                        if let Some(n) = same.find(|n| n.id != t.from_id) {
+                            tgt = n.id.to_string();
                         }
                         let g = type_defs(ids(&global, &name), &name, &id_file);
                         if tgt.is_empty() && g.len() == 1 {
@@ -2281,18 +2321,20 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     && all.len() > 1
                     && let Some(imports) = alias.get(name.as_str())
                     && let f = text(&id_file, &tgt)
-                    // a module that assigns the name (`N = _impl.N`) can pass any class on
-                    && !imports.iter().any(|a| {
-                        let module = resolve_py_module(&t.file, &a.spec, &corpus);
-                        py_vars.contains(&k2(&module, &a.imported))
+                    && let Some(stems) = py_stems.entry(name.to_string()).or_insert_with(|| {
+                        // a module that assigns the name (`N = _impl.N`) can pass any class on
+                        let passes = imports.iter().any(|a| {
+                            let module = resolve_py_module(&t.file, &a.spec, &corpus);
+                            py_vars.contains(&k2(&module, &a.imported))
+                        });
+                        (!passes).then(|| imports.iter().map(|a| a.module_stem.as_str()).collect())
                     })
-                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another
-                    && !imports.iter().any(|a| {
-                        // `from . import N` names no module to compare with
-                        a.module_stem.is_empty()
-                            || stem_name(f) == a.module_stem
-                            || path::base(&path::dir(f)) == a.module_stem
-                }) {
+                    // any of the imports: a `try` or `TYPE_CHECKING` fallback names another;
+                    // `from . import N` names no module to compare with
+                    && !stems.contains("")
+                    && !stems.contains(stem_name(f).as_str())
+                    && !stems.contains(path::base(&path::dir(f)).as_str())
+                {
                     tgt.clear();
                 }
                 // D-366: an annotation names what the import does, also outside the corpus.
@@ -2300,7 +2342,8 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
                     && is_ref
                     && !t.deco
                     && has_ext(&t.file, ".py")
-                    && py.outside(r, t, &alias)
+                    && *(py_outside.entry((t.qual, t.name, t.scoped)))
+                        .or_insert_with(|| py.outside(r, t, &alias))
                 {
                     tgt.clear();
                 }
@@ -2677,13 +2720,17 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         .into_iter()
         .map(|(cls, name, v)| (cls.into(), name.into(), v))
         .collect();
+    let (mut met, mut told): (HashSet<Text>, HashSet<(Text, Text)>) = Default::default();
     for (cls, name, v) in from_traits {
         if let Some(l) = labels.get(cls.as_str()) {
             for id in v.iter().filter(|_| v.len() == 1) {
-                if let Some(q) = quals.get_mut(id)
-                    && !contains(&q.own, l)
-                {
-                    q.own.push((*l).to_string());
+                if let Some(q) = quals.get_mut(id) {
+                    if met.insert(*id) {
+                        told.extend(q.own.iter().map(|o| (*id, Text::from(o.as_str()))));
+                    }
+                    if told.insert((*id, Text::from(*l))) {
+                        q.own.push((*l).to_string());
+                    }
                 }
             }
         }
@@ -2950,6 +2997,7 @@ fn resolve_scoped<'scope, 'env: 'scope, 'a: 'env>(
         anon: &anon,
         arities: &arities,
         py_fixtures: &py_fixtures,
+        py_passed: Mutex::default(),
         py_props: &py_props,
         py_rebound: &py_rebound,
         abs_go: &abs_go,
@@ -4056,7 +4104,7 @@ fn py_external(im: &Imp, corpus: &Corpus) -> Vec<(String, Relation)> {
         let dir = spec.replace('.', "/");
         let mut base = path::dir(&im.file);
         let mut bases = vec![String::new()];
-        while base != "." && !base.is_empty() {
+        while base != "." && base != "/" && !base.is_empty() {
             bases.push(format!("{base}/"));
             base = path::dir(&base);
         }
@@ -4944,7 +4992,7 @@ impl RsCrates {
         let rank = |on: char| order.find(on).unwrap_or(3);
         let m = label.split_once('.').map_or("", |(_, m)| m);
         if let Some(last) = inherent.iter().map(|on| rank(*on)).max()
-            && self.default_impls(ty, m).any(|(tr, files)| {
+            && self.default_impls(ty, m).iter().any(|(tr, files)| {
                 self.defaults
                     .get(&(tr.to_string(), m.to_string()))
                     .is_some_and(|on| rank(*on) < last)
@@ -4972,10 +5020,8 @@ impl RsCrates {
         // one crate root must lead to both.
         if !own && caller != file {
             if inherent.is_empty()
-                && !impls.iter().any(|i| {
-                    self.in_scope(caller, file, &i.of, corpus)
-                        || self.near_scope(caller, file, &i.of, near, corpus)
-                })
+                && !rs_traits(impls.iter().copied())
+                    .any(|tr| self.trait_seen(caller, file, tr, near, corpus))
             {
                 return false;
             }
@@ -4999,13 +5045,11 @@ impl RsCrates {
         })
     }
 
-    /// The traits with a default method `m` that an `impl` gives the type name `ty`.
-    fn default_impls<'a>(
-        &'a self,
-        ty: &str,
-        m: &str,
-    ) -> impl Iterator<Item = (&'a str, &'a RsImplFiles)> {
+    /// The traits with a default method `m` that an `impl` gives the type name `ty`; none when
+    /// each call would try too many.
+    fn default_impls(&self, ty: &str, m: &str) -> Vec<(&str, &RsImplFiles)> {
         let both = self.implers.get(ty).zip(self.defaulting.get(m));
+        let both = both.filter(|(of, with)| of.len().min(with.len()) <= MAX_TRIED);
         // Whichever are fewer: one type can have thousands of traits, and `m` as well.
         let (few, by_name) = match both {
             Some((of, with)) if of.len() <= with.len() => (Some((of, with)), None),
@@ -5019,7 +5063,11 @@ impl RsCrates {
             with.iter()
                 .filter_map(|tr| Some((tr.as_str(), of.get(tr)?)))
         });
-        few.chain(by_name)
+        let mut all: Vec<_> = few.chain(by_name).take(MAX_NAMESAKES + 1).collect();
+        if all.len() > MAX_NAMESAKES {
+            all.clear();
+        }
+        all
     }
 
     /// Whether `caller` can name the trait that `from`, the file of an `impl`, calls `tr`: the
@@ -5236,10 +5284,9 @@ impl RsCrates {
             };
         if !same
             || self.delegates.contains(id)
-            || !impls.iter().any(|i| {
-                i.on != 'n'
-                    && (i.of.is_empty() || self.trait_seen(caller, file, &i.of, near, corpus))
-            })
+            || !impls.iter().any(|i| i.on != 'n' && i.of.is_empty())
+                && !rs_traits(impls.iter().filter(|i| i.on != 'n'))
+                    .any(|tr| self.trait_seen(caller, file, tr, near, corpus))
         {
             return String::new();
         }
@@ -5264,7 +5311,11 @@ impl RsCrates {
         }
         let mut found = HashSet::default();
         let impls = self.default_impls(ty, name);
-        for (f, tr) in impls.flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr))) {
+        if impls.iter().map(|(_, f)| f.all.len()).sum::<usize>() > MAX_TRIED {
+            return String::new();
+        }
+        for (f, tr) in (impls.iter()).flat_map(|(tr, files)| files.all.iter().map(move |f| (f, tr)))
+        {
             let key = (tr.to_string(), name.to_string());
             let Some(ids) = self.default_ids.get(&key) else {
                 continue;
@@ -5317,10 +5368,14 @@ impl RsCrates {
 
     /// The crate roots whose `mod` declarations lead to `file`.
     fn roots(&self, file: &str, corpus: &Corpus) -> HashSet<String> {
-        self.chains(file, corpus)
-            .into_iter()
-            .filter_map(|c| c.into_iter().next())
-            .collect()
+        let mut roots = HashSet::default();
+        self.climb(file, corpus, |f, ups| {
+            if ups.is_none() {
+                roots.insert(f.to_string());
+            }
+            false
+        });
+        roots
     }
 
     /// Reads the mounts and bindings of one file ([`Result::rs_mods`]).
@@ -5400,11 +5455,11 @@ impl RsCrates {
         holds_path(&self.paths, file)
     }
 
-    /// Each way that `mod` declarations lead from `lib.rs` or `main.rs` to `file`: the files
-    /// from the crate root down to `file`.
-    fn chains(&self, file: &str, corpus: &Corpus) -> Vec<Vec<String>> {
+    /// The files whose `mod` declarations lead to `file`; `None` for a `lib.rs` or `main.rs`, where
+    /// they start.
+    fn ups(&self, file: &str, corpus: &Corpus) -> Option<Vec<String>> {
         if self.path_mounted(file) || self.odd.contains(file) {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let base = path::base(&native_name(file));
         if matches!(base.as_str(), "lib.rs" | "main.rs")
@@ -5412,22 +5467,34 @@ impl RsCrates {
                 .iter()
                 .any(|f| f == file)
         {
-            return vec![vec![file.to_string()]];
+            return None;
         }
-        let name = match base.as_str() {
-            "mod.rs" => path::base(&path::dir(file)),
-            b => b.trim_end_matches(".rs").to_string(),
-        };
-        let mut out = Vec::new();
-        for p in rs_module_files(file, "super", corpus) {
-            if self.decls.get(&p).is_some_and(|d| d.contains(&name)) {
-                for mut chain in self.chains(&p, corpus) {
-                    chain.push(file.to_string());
-                    out.push(chain);
-                }
+        let name = rs_mod_name(file);
+        let mut ups = rs_module_files(file, "super", corpus);
+        ups.retain(|p| self.decls.get(p).is_some_and(|d| d.contains(&name)));
+        Some(ups)
+    }
+
+    /// Calls `f` for `file` and for each file on a way up from it, with the files above that one,
+    /// until `f` is true: whether it was. Two files can each lead to two more, so the ways up are
+    /// not followed one by one.
+    fn climb(
+        &self,
+        file: &str,
+        corpus: &Corpus,
+        mut f: impl FnMut(&str, Option<&[String]>) -> bool,
+    ) -> bool {
+        let mut seen = HashSet::from_iter([file.to_string()]);
+        let mut todo = vec![file.to_string()];
+        while let Some(at) = todo.pop() {
+            let ups = self.ups(&at, corpus);
+            if f(&at, ups.as_deref()) {
+                return true;
             }
+            let new = ups.into_iter().flatten();
+            todo.extend(new.filter(|p| seen.insert(p.clone())));
         }
-        out
+        false
     }
 
     /// The file whose module `path` (only `crate`, `self`, `super`) names, seen from `from`.
@@ -5442,21 +5509,22 @@ impl RsCrates {
         if !in_crate && ups == 0 {
             return Some(from.to_string());
         }
-        let mut found: Vec<String> = self
-            .chains(from, corpus)
-            .into_iter()
-            .filter_map(|c| {
-                let at = if in_crate {
-                    0
-                } else {
-                    c.len().checked_sub(ups + 1)?
-                };
-                c.into_iter().nth(at)
-            })
-            .collect();
-        found.sort();
-        found.dedup();
-        (found.len() == 1).then(|| found.remove(0))
+        let found = if in_crate {
+            self.roots(from, corpus)
+        } else {
+            let mut level = HashSet::from_iter([from.to_string()]);
+            for _ in 0..ups {
+                let above = level.iter().filter_map(|f| self.ups(f, corpus)).flatten();
+                level = above.collect();
+                if level.is_empty() {
+                    break;
+                }
+            }
+            level.retain(|f| !self.roots(f, corpus).is_empty());
+            level
+        };
+        let mut found = found.into_iter();
+        found.next().filter(|_| found.next().is_none())
     }
 
     /// #932: the file and the name of what the file-level `use path::name` of `from` binds, for a
@@ -5633,16 +5701,12 @@ impl RsCrates {
 
     /// Whether a `mod` under `cfg` leads to `file`.
     fn under_cfg(&self, file: &str, corpus: &Corpus) -> bool {
-        self.chains(file, corpus).iter().any(|c| {
-            c.iter().any(|f| self.inner_cfg.contains(f))
-                || c.windows(2).any(|w| {
-                    let base = path::base(&native_name(&w[1]));
-                    let name = match base.as_str() {
-                        "mod.rs" => path::base(&path::dir(&w[1])),
-                        b => b.trim_end_matches(".rs").to_string(),
-                    };
-                    self.cfg_mods.contains(&(w[0].clone(), name))
-                })
+        let rooted = |f: &str| !self.roots(f, corpus).is_empty();
+        self.climb(file, corpus, |f, ups| {
+            let name = rs_mod_name(f);
+            self.inner_cfg.contains(f) && rooted(f)
+                || (ups.into_iter().flatten())
+                    .any(|p| self.cfg_mods.contains(&(p.clone(), name.clone())) && rooted(p))
         })
     }
 
@@ -5896,6 +5960,14 @@ fn rs_spec(from: &str, spec: &str, corpus: &Corpus) -> String {
     spec.to_string()
 }
 
+/// The name of the module that the Rust file `file` is.
+fn rs_mod_name(file: &str) -> String {
+    match path::base(&native_name(file)).as_str() {
+        "mod.rs" => path::base(&path::dir(file)),
+        b => b.trim_end_matches(".rs").to_string(),
+    }
+}
+
 /// The files that can declare the items of the module that a `use` path of `from` names
 /// (`crate::a`, `self::b`, `super`): `<mod>.rs` or `<mod>/mod.rs` under the `src/` of `from`, or
 /// `lib.rs` and `main.rs` for the crate root. Empty when the path leaves the file tree (an inline
@@ -5982,35 +6054,56 @@ fn java_foreign(label: &str, imps: &[Imp], pkg: &str) -> bool {
     !(q == pkg || outer.is_some_and(upper) || imp.is_none() && upper(q))
 }
 
-/// D-242: the member type that the anonymous class `anon` of `r` names: the innermost of that name
-/// declared by a type around it.
-fn java_member_base(r: &Result, anon: &str) -> Option<String> {
-    let label = |id: &str| r.nodes.iter().find(|n| n.id == id).map(|n| &n.label);
-    let name = base_type_name(label(anon)?);
-    let around = |id: &&str| {
-        r.edges
-            .iter()
-            .find(|e| {
-                e.target == *id && matches!(e.relation, Relation::CONTAINS | Relation::METHOD)
-            })
-            .map(|e| e.source.as_str())
-    };
-    let anons: HashSet<&str> = (r.type_refs.iter())
-        .filter(|t| t.relation == JAVA_ANON_BASE)
-        .map(|t| t.from_id.as_str())
-        .collect();
-    std::iter::successors(around(&anon), around)
-        .take(64)
-        .find_map(|k| {
-            r.edges.iter().find(|e| {
-                e.source == k
-                    && e.relation == Relation::CONTAINS
-                    && !anons.contains(e.target.as_str())
-                    && label(&e.target).is_some_and(|l| *l == name)
-            })
-        })
-        .map(|e| e.target)
-        .map(String::from)
+/// D-242: the types of a Java file by what holds them: one pass, as each anonymous class asks.
+struct JavaMembers<'a> {
+    /// id -> its label.
+    label: HashMap<&'a str, &'a str>,
+    /// id -> what holds it.
+    around: HashMap<&'a str, &'a str>,
+    /// The holder and the label of a type that is not anonymous -> its id.
+    inner: HashMap<(&'a str, &'a str), &'a str>,
+}
+
+impl<'a> JavaMembers<'a> {
+    fn new(r: &'a Result) -> Self {
+        let anons: HashSet<&str> = (r.type_refs.iter())
+            .filter(|t| t.relation == JAVA_ANON_BASE)
+            .map(|t| t.from_id.as_str())
+            .collect();
+        let (mut label, mut around) = (HashMap::default(), HashMap::default());
+        let mut inner = HashMap::default();
+        for n in &r.nodes {
+            label.entry(n.id.as_str()).or_insert(n.label.as_str());
+        }
+        for e in &r.edges {
+            let (from, to) = (e.source.as_str(), e.target.as_str());
+            if matches!(e.relation, Relation::CONTAINS | Relation::METHOD) {
+                around.entry(to).or_insert(from);
+            }
+            if e.relation == Relation::CONTAINS
+                && !anons.contains(to)
+                && let Some(l) = label.get(to)
+            {
+                inner.entry((from, *l)).or_insert(to);
+            }
+        }
+        JavaMembers {
+            label,
+            around,
+            inner,
+        }
+    }
+
+    /// The member type that the anonymous class `anon` names: the innermost of that name declared
+    /// by a type around it.
+    fn base(&self, anon: &str) -> Option<String> {
+        let name = base_type_name(self.label.get(anon)?);
+        let up = |id: &&str| self.around.get(*id).copied();
+        std::iter::successors(up(&anon), up)
+            .take(64)
+            .find_map(|k| self.inner.get(&(k, name.as_str())))
+            .map(|id| id.to_string())
+    }
 }
 
 /// D-242: the Java anonymous classes.
@@ -6357,6 +6450,8 @@ struct Binder<'a, 'j> {
     /// #861: see `Result::py_rebound`.
     py_rebound: &'a HashSet<&'a str>,
     py_fixtures: &'a HashMap<Key2, (&'a str, String)>,
+    /// A Python file -> the `name=` fixtures whose def it imports.
+    py_passed: Mutex<HashMap<String, Arc<HashSet<&'a str>>>>,
 }
 
 impl<'a, 'j> Binder<'a, 'j> {
@@ -6489,7 +6584,11 @@ impl<'a, 'j> Binder<'a, 'j> {
     where
         'a: 'k,
     {
-        while self.anon.contains(k) {
+        // Bounded so ids that own each other can't hang.
+        for _ in 0..64 {
+            if !self.anon.contains(k) {
+                break;
+            }
             k = self.class_around(k);
         }
         k
@@ -6647,7 +6746,9 @@ impl<'a, 'j> Binder<'a, 'j> {
             args.zip(self.kt_sigs.get(id))
                 .is_none_or(|(args, sig)| sig.fits(args))
         };
-        fits(id) || (self.jovl.get(id)).is_some_and(|g| g.iter().any(|(id, _, _)| fits(id)))
+        let any =
+            |g: &Vec<(String, usize, bool)>| (g.iter().take(MAX_TRIED)).any(|(id, _, _)| fits(id));
+        fits(id) || self.jovl.get(id).is_some_and(any)
     }
 
     /// D-566: whether the Java file `r` imports a type `recv` of another package than the type of
@@ -7007,10 +7108,11 @@ impl<'a, 'j> Binder<'a, 'j> {
         // The class and its bases, nearest first.
         let bases = |class| {
             let mut all: Vec<&str> = vec![class];
+            let mut seen: HashSet<&str> = HashSet::from_iter([class]);
             let mut i = 0;
-            while i < all.len() {
-                for p in ids(self.supers, all[i]) {
-                    if !all.contains(&p.as_str()) {
+            while i < all.len() && all.len() < MAX_TRIED {
+                for p in ids(self.supers, all[i]).iter().take(MAX_TRIED) {
+                    if seen.insert(p) {
                         all.push(p);
                     }
                 }
@@ -7038,20 +7140,13 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             // An imported fixture, by name, by star or by the def of its `name=`, is not
             // followed: it hides the farther ones.
-            let imported = self.py.imps.get(file.as_str()).is_some_and(|imps| {
-                (imps.iter()).filter(|im| im.from_import).any(|im| {
-                    self.py.module(&file, &im.spec).is_some_and(|f| {
-                        if im.names.is_empty() {
-                            return self.py_fixtures.contains_key(&k2(&f, name));
-                        }
-                        im.names.iter().any(|n| {
-                            (self.py_fixtures.get(&k2(&f, &format!("\t{n}"))))
-                                .is_some_and(|(_, fixture)| fixture == name)
-                        })
-                    })
-                })
-            });
-            if imported || self.py.reexports.contains_key(&k2(&file, name)) {
+            let stars = self.py.star_files(&file);
+            if stars
+                .iter()
+                .any(|f| self.py_fixtures.contains_key(&k2(f, name)))
+                || self.py_passed(&file).contains(name)
+                || self.py.reexports.contains_key(&k2(&file, name))
+            {
                 return String::new();
             }
             let conftest = |d: &str| match d {
@@ -7067,6 +7162,25 @@ impl<'a, 'j> Binder<'a, 'j> {
             }
             file = conftest(&dir);
         }
+    }
+
+    /// The `name=` fixtures that the Python file `file` imports by their def: read once, as each
+    /// test asks.
+    fn py_passed(&self, file: &str) -> Arc<HashSet<&'a str>> {
+        let read = || {
+            let imps = self.py.imps.get(file).into_iter().copied().flatten();
+            let mut all = HashSet::default();
+            for im in imps.filter(|im| im.from_import && !im.names.is_empty()) {
+                let Some(f) = self.py.module(file, &im.spec) else {
+                    continue;
+                };
+                let of = |n| self.py_fixtures.get(&k2(&f, &format!("\t{n}")));
+                all.extend((im.names.iter().filter_map(of)).map(|(_, name)| name.as_str()));
+            }
+            Arc::new(all)
+        };
+        let mut known = (self.py_passed.lock()).unwrap_or_else(PoisonError::into_inner);
+        (known.entry(file.to_string()).or_insert_with(read)).clone()
     }
 
     /// D-261: the method `callee` of the Go variable `name` that a call in r names: of the type
@@ -7162,6 +7276,7 @@ impl<'a, 'j> Binder<'a, 'j> {
     /// See [`Self::go_method`].
     fn go_promoted(&self, typ: &str, scope: GoScope, callee: &str) -> String {
         let (typ, scope) = self.go_named(typ, scope);
+        let mut tried = 0;
         let mut level = vec![(typ, scope)];
         let mut seen: HashSet<String> = HashSet::default();
         while !level.is_empty() {
@@ -7189,6 +7304,10 @@ impl<'a, 'j> Binder<'a, 'j> {
                 hidden |= ["", "+"]
                     .iter()
                     .any(|mark| (self.go_fields).contains_key(&format!("{key}\0{mark}{callee}")));
+                tried += ty.embeds.len();
+                if tried > MAX_TRIED {
+                    continue;
+                }
                 for t in &ty.embeds {
                     let at = GoScope::Dir(path::dir(ty.file), ty.pkg.to_string());
                     let (t, at) = self.go_named(t, at);
@@ -7204,7 +7323,7 @@ impl<'a, 'j> Binder<'a, 'j> {
             if let ([hit], false) = (&hits[..], hidden) {
                 return hit.to_string();
             }
-            if !hits.is_empty() || hidden || unknown {
+            if !hits.is_empty() || hidden || unknown || tried > MAX_TRIED {
                 break;
             }
             seen.extend(count.into_keys());
@@ -7454,7 +7573,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // #1020: only an import of a module of the corpus is ordered against the rest.
                 let mut ordered = String::new();
                 if let Some(rest) = c.recv.strip_prefix(PY_ORDER_RECV)
-                    && let Some((val, recv)) = rest[1..].split_once('\0')
+                    && let Some((val, recv)) = rest.get(1..).and_then(|r| r.split_once('\0'))
                 {
                     let module = match val.split_once(':') {
                         Some((s, n)) => format!("{}.{n}", s.strip_suffix('.').unwrap_or(s)),
@@ -7647,9 +7766,14 @@ impl<'a, 'j> Binder<'a, 'j> {
                 if let Some(rest) = c.recv.strip_prefix(TS_BASE_RECV)
                     && let Some((key, orig)) = rest.split_once('\0')
                 {
-                    let (k, f) = key.split_at(1);
-                    if let Some((t, cls)) =
-                        ts_base_field(self.ts_fields, self.supers, text(owner, &c.caller_id), k, f)
+                    if let Some((k, f)) = key.split_at_checked(1)
+                        && let Some((t, cls)) = ts_base_field(
+                            self.ts_fields,
+                            self.supers,
+                            text(owner, &c.caller_id),
+                            k,
+                            f,
+                        )
                     {
                         typed = t.to_string();
                         typed_file = text(id_file, cls);
@@ -8246,7 +8370,8 @@ impl<'a, 'j> Binder<'a, 'j> {
                 } else if let Some(args) = kt_calls.get(&i).filter(|_| c.recv.is_empty())
                     && let [id] = ids2(self.methods, text(owner, &c.caller_id), &c.callee)
                     && let Some(group) = self.jovl.get(id.as_str())
-                    && kt_own(group.iter().filter_map(|o| self.kt_sigs.get(&o.0)), args)
+                    && let first = group.iter().take(MAX_TRIED)
+                    && kt_own(first.filter_map(|o| self.kt_sigs.get(&o.0)), args)
                 {
                     // D-564: an overload of the caller's own type, whatever another type declares.
                     tgt = id.to_string();
@@ -8651,9 +8776,11 @@ impl<'a, 'j> Binder<'a, 'j> {
                             "".into()
                         };
                         let q = match super::cpp::cpp_split_qual(&spec).1 {
-                            q if q.contains('<') => q,
-                            _ => recv_tail(&c.recv),
+                            // The label of the type, which is what qualifies its members.
+                            q if q.contains('<') => short_label(q),
+                            _ => recv_tail(&c.recv).into(),
                         };
+                        let q = &*q;
                         // An interface method answers to a receiver typed as its interface, not to
                         // a path segment or a variable of that name: `store.Put()` on an untyped
                         // `store` is no `Store.Put`. A qualified type (`p.Store`) names an
@@ -9300,7 +9427,7 @@ impl<'a, 'j> Binder<'a, 'j> {
                 // D-564: the arguments pick the Kotlin overload.
                 let mut kt_unsure = false;
                 if let (Some(args), Some(group)) = (kt_calls.get(&i), self.jovl.get(&tgt)) {
-                    let group: Vec<_> = (group.iter())
+                    let group: Vec<_> = (group.iter().take(MAX_TRIED))
                         .filter_map(|(id, _, _)| Some((id.as_str(), self.kt_sigs.get(id)?)))
                         .collect();
                     let pick = kt_pick(&group, args);
@@ -9573,6 +9700,32 @@ impl<'a, 'j> Binder<'a, 'j> {
         edges
     }
 }
+
+/// The traits that give a method by `impls`, as many as one call tries.
+fn rs_traits<'i>(impls: impl Iterator<Item = &'i RsImpl>) -> impl Iterator<Item = &'i str> {
+    let mut seen = HashSet::default();
+    (impls.map(|i| i.of.as_str()))
+        .filter(move |of| !of.is_empty() && seen.insert(*of))
+        .take(MAX_NAMESAKES)
+}
+
+/// ponytail: D-1390, what the search for one call passes: the types that a Go type embeds, the
+/// bases of a class, and the overloads of a Kotlin method. Past it the call has no target, or the
+/// one that its name alone gives. A table of the methods of each type if real code needs more.
+pub(super) const MAX_TRIED: usize = 256;
+
+/// ponytail: D-1390, the imports of one name in a Python file (the last ones, which bind it) and
+/// the traits that give a Rust type one method: each call or reference reads them all. Keep the
+/// answer for each name if real code needs more.
+const MAX_NAMESAKES: usize = 32;
+
+/// ponytail: D-1390, the methods that the PHP classes of the corpus take from traits: each is an
+/// entry per class. Past it a class takes none. Look in the traits for each call if real code
+/// needs more.
+const MAX_TRAIT_METHODS: usize = 1 << 20;
+
+/// The passes of [`resolve_all`] that may give results new ids.
+const MAX_ROUNDS: usize = 16;
 
 /// Go `impPart` (`resolve.go:1048`): how many import edges [`resolve_parts`] puts in one part.
 pub(crate) const IMP_PART: usize = 4096;
@@ -9890,21 +10043,23 @@ impl<'a> PathSymbols<'a> {
 
     /// Upstream `_resolve_chain`: the one node of `file` that `Outer::name` names, each
     /// written owner being the direct owner, or "". A class wins over its own constructor.
-    fn resolve(&self, file: &str, chain: &str) -> &'a str {
-        let named = |n: &str| self.ids.get(&(file, n)).cloned().unwrap_or_default();
+    fn resolve<'c>(&self, file: &'c str, chain: &'c str) -> &'a str {
+        let named = |n: &'c str| self.ids.get(&(file, n));
         let mut names = chain.rsplit("::");
-        let mut ids = named(names.next().unwrap_or(""));
-        for (depth, owner) in names.enumerate() {
-            let wanted = named(owner);
-            ids.retain(|id| {
-                let up = (0..=depth).fold(HashSet::from_iter([*id]), |at, _| self.owners(&at));
-                !up.is_disjoint(&wanted)
+        // Each node of the last name, with its owners as many levels up as names are read.
+        let last = named(names.next().unwrap_or("")).into_iter().flatten();
+        let mut ids: Vec<(&str, HashSet<&str>)> =
+            last.map(|id| (*id, HashSet::from_iter([*id]))).collect();
+        for wanted in names.map(named) {
+            ids.retain_mut(|(_, up)| {
+                *up = self.owners(up);
+                wanted.is_some_and(|w| !up.is_disjoint(w))
             });
         }
-        let all = ids.clone();
-        ids.retain(|id| self.owners(&HashSet::from_iter([*id])).is_disjoint(&all));
-        match ids.len() {
-            1 => ids.into_iter().next().unwrap_or(""),
+        let all: HashSet<&str> = ids.iter().map(|(id, _)| *id).collect();
+        ids.retain(|(id, _)| self.owners(&HashSet::from_iter([*id])).is_disjoint(&all));
+        match ids[..] {
+            [(id, _)] => id,
             _ => "",
         }
     }
@@ -10579,7 +10734,16 @@ fn php_trait_methods<'m>(
     traits: &'m HashMap<String, Vec<String>>,
 ) -> Vec<(&'m str, &'m str, Vec<Text>)> {
     let mut add: Vec<(&str, &str, Vec<Text>)> = Vec::new();
-    for (cls, used) in traits {
+    // The classes that take the most come last: they are the ones to go without.
+    let mut users: Vec<_> = traits.iter().collect();
+    users.sort_by_cached_key(|(cls, used)| {
+        let of = used.iter().filter_map(|t| methods.get(t.as_str()));
+        (of.map(HashMap::len).sum::<usize>(), *cls)
+    });
+    for (cls, used) in users {
+        if add.len() >= MAX_TRAIT_METHODS {
+            break;
+        }
         let mut seen: HashSet<&str> = HashSet::from_iter([cls.as_str()]);
         let mut level: Vec<&str> = used.iter().map(String::as_str).collect();
         let names = |t: &str| methods.get(t).into_iter().flatten();
@@ -10590,13 +10754,10 @@ fn php_trait_methods<'m>(
             if level.is_empty() {
                 break;
             }
-            let mut found: Vec<(&str, Vec<Text>)> = Vec::new();
+            let mut found: HashMap<&str, Vec<Text>> = HashMap::default();
             for t in &level {
                 for (n, ids) in names(t).filter(|(n, _)| !got.contains(n.as_str())) {
-                    match found.iter_mut().find(|(m, _)| m == n) {
-                        Some((_, v)) => v.extend_from_slice(ids),
-                        None => found.push((n, ids.to_vec())),
-                    }
+                    found.entry(n).or_default().extend_from_slice(ids);
                 }
             }
             let mut next: Vec<&str> = Vec::new();
@@ -10628,10 +10789,6 @@ fn no_ext(file: &str) -> &str {
     file.strip_suffix(path::ext(file)).unwrap_or(file)
 }
 
-/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
-/// the method of that name on `cls`, else on the nearest ancestor reached over resolved
-/// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
-/// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
 /// #491 (upstream `_resolve_typescript_member_calls` `_field_type`): the type of `field` (`k`:
 /// `i` instance, `s` static) in the bases of `cls`, depth first, at most 8 levels, and the class
 /// that declares it. As upstream, the walk goes only through bases that type some field.
@@ -10642,33 +10799,33 @@ fn ts_base_field<'m>(
     k: &str,
     field: &str,
 ) -> Option<(&'m str, &'m str)> {
-    fn walk<'m>(
-        fields: &'m HashMap<String, String>,
-        supers: &'m HashMap<String, Vec<String>>,
-        cls: &str,
-        k: &str,
-        field: &str,
-        depth: u32,
-    ) -> Option<(&'m str, &'m str)> {
-        if depth >= 8 {
-            return None;
+    // A base read once at a depth has nothing the second time: many ways can lead to it.
+    let mut seen = HashSet::default();
+    let bases = |c: &str, depth: u32| {
+        ids(supers, c)
+            .iter()
+            .rev()
+            .map(move |b| (b.as_str(), depth))
+    };
+    let mut todo: Vec<(&str, u32)> = bases(cls, 1).collect();
+    while let Some((b, depth)) = todo.pop() {
+        if !seen.insert((b, depth)) || !fields.contains_key(&format!("{b}\0{k}")) {
+            continue;
         }
-        for b in ids(supers, cls) {
-            if !fields.contains_key(&format!("{b}\0{k}")) {
-                continue;
-            }
-            if let Some(t) = fields.get(&format!("{b}\0{k}\0{field}")) {
-                return Some((t, b));
-            }
-            if let Some(hit) = walk(fields, supers, b, k, field, depth + 1) {
-                return Some(hit);
-            }
+        if let Some(t) = fields.get(&format!("{b}\0{k}\0{field}")) {
+            return Some((t, b));
         }
-        None
+        if depth < 8 {
+            todo.extend(bases(b, depth + 1));
+        }
     }
-    walk(fields, supers, cls, k, field, 0)
+    None
 }
 
+/// Go `selfTarget` (`resolve.go:1269`): binds a self/this call made from a method of type `cls`:
+/// the method of that name on `cls`, else on the nearest ancestor reached over resolved
+/// inherits edges. A super call starts at the parents. It returns "" on a tie or when the chain
+/// passes a base outside the corpus. `methods` is keyed `class + "\0" + name`.
 pub(crate) fn self_target(
     cls: &str,
     name: &str,
@@ -10738,6 +10895,9 @@ fn self_target_where(
                 return stub;
             }
             for p in ids(supers, c) {
+                if seen.len() > MAX_TRIED {
+                    return stub;
+                }
                 if seen.insert(p) {
                     next.push(p);
                 }
@@ -10878,6 +11038,9 @@ fn open_jvm_chain<'a>(
         for c in &level {
             open |= open_super.contains(*c);
             for p in ids(supers, c) {
+                if seen.len() > MAX_TRIED {
+                    return Some(seen);
+                }
                 if seen.insert(p) {
                     next.push(p.as_str());
                 }
@@ -10921,28 +11084,22 @@ fn unique_code_def(
     if !call && sym.contains("::") && is_const(name) {
         return String::new();
     }
-    let mut prefix = prefix;
-    loop {
-        let mut hit = "";
-        for index in index {
-            if !hit.is_empty() {
-                break;
-            }
-            for id in ids(index, name) {
-                if value.contains(id) || !prefix.iter().all(|q| qual_has(quals, id, q)) {
-                    continue;
-                }
-                if !hit.is_empty() {
-                    return String::new(); // several definitions match
-                }
-                hit = id;
+    // The first qualifier from which on `id` answers to all. A `\` span may start at any of them,
+    // the earliest that a definition answers to.
+    let from =
+        |id: &str| (prefix.iter().rposition(|q| !qual_has(quals, id, q))).map_or(0, |i| i + 1);
+    let last = if sym.contains('\\') { prefix.len() } else { 0 };
+    let mut best = ((last + 1, 0), "");
+    for (k, index) in index.into_iter().enumerate() {
+        for id in ids(index, name).iter().filter(|id| !value.contains(*id)) {
+            let at = (from(id), k);
+            if at <= best.0 {
+                // Several definitions match equally: none is meant.
+                best = (at, if at == best.0 { "" } else { id });
             }
         }
-        if !hit.is_empty() || !sym.contains('\\') || prefix.is_empty() {
-            return hit.to_string();
-        }
-        prefix = &prefix[1..];
     }
+    best.1.to_string()
 }
 
 /// Go `resolveMDTarget` (`resolve.go:1356`): the corpus file a markdown link target names (an
@@ -11113,20 +11270,68 @@ struct Py<'a> {
     owner: &'a HashMap<Text, Text>,
     /// file, name -> the module-level from-imports of the name, in order
     reexports: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
-    /// D-366: file, name -> a function or class body of the file has a from-import of the name.
-    in_body: &'a HashSet<Key2>,
+    /// D-366: file, name -> the from-imports of the name in function and class bodies of the
+    /// file, each once and at most [`MAX_NAMESAKES`].
+    in_body: &'a HashMap<Key2, Vec<&'a ImportAlias>>,
     methods: &'a NamesIn,
     nested: &'a HashSet<Text>,
     /// D-235: the classes, by id.
     classes: &'a HashSet<&'a str>,
     /// D-235: file -> its module-level imports.
     imps: &'a HashMap<&'a str, &'a [Imp]>,
+    /// file, name -> the plain imports that bind the name
+    plain: &'a HashMap<(&'a str, &'a str), Vec<&'a Imp>>,
     /// D-368: (file, name) of each Python module-level name bound once, to an object.
     objects: &'a HashSet<Key2>,
     /// D-366: see [`Py::root_names`].
     root_names: &'a OnceLock<HashSet<String>>,
-    /// D-366: file, name, whether for a type -> what [`Py::left_bound`] found.
-    followed: &'a Mutex<HashMap<(Key2, bool), String>>,
+    /// D-366: file, name, whether for a type -> what [`Py::follow`] found, and whether that is what it
+    /// finds on the way from any other name too: no cycle leads back to the name.
+    followed: &'a Followed,
+    /// D-366: file, name -> what [`Py::bound_elsewhere`] found.
+    elsewhere: &'a Mutex<HashMap<Key2, bool>>,
+    /// A file -> the modules of its star imports.
+    stars: &'a Mutex<HashMap<String, Arc<Vec<String>>>>,
+}
+
+/// A name on the way of [`Py::follow`].
+struct PyStep<'a> {
+    key: Key2,
+    /// See [`Py::own_def`].
+    own: Option<String>,
+    aliases: &'a [&'a ImportAlias],
+    /// The imports marked `lost` that are not followed yet.
+    rest: std::vec::IntoIter<&'a ImportAlias>,
+    lost: u32,
+    /// What those imports bind the name to: two things when they differ.
+    hits: Vec<String>,
+    /// The first place on the way that `hits` rests on.
+    low: usize,
+    /// How many names were read before this one.
+    ring: usize,
+}
+
+/// The place of a name that is not on the way.
+const NO_PLACE: usize = usize::MAX;
+
+impl<'a> PyStep<'a> {
+    /// D-366: the next import that can bind the name. One that the module leaves bound comes
+    /// before a definition of its own, and that before the others.
+    fn next(&mut self, types: bool) -> Option<&'a ImportAlias> {
+        loop {
+            let lost = self.lost;
+            if let Some(a) = self.rest.next() {
+                return Some(a);
+            }
+            self.lost = match lost {
+                0 if self.hits.is_empty() && self.own.is_none() => PY_FALLBACK,
+                PY_FALLBACK if self.hits.len() != 1 && types => PY_TYPE_ONLY,
+                _ => return None,
+            };
+            self.hits.clear();
+            self.rest = marked(self.aliases, self.lost);
+        }
+    }
 }
 
 impl Py<'_> {
@@ -11140,7 +11345,7 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, true, mods, &mut HashSet::default())
+        self.follow(from, spec, name, true, mods)
     }
 
     /// D-366: [`Self::symbol`] for `mod.name`: an import under `if TYPE_CHECKING:` binds nothing.
@@ -11151,9 +11356,21 @@ impl Py<'_> {
         name: &str,
         mods: &mut HashMap<Key2, String>,
     ) -> String {
-        self.follow(from, spec, name, false, mods, &mut HashSet::default())
+        self.follow(from, spec, name, false, mods)
     }
 
+    /// The file of the module `spec` that `from` imports, or "", with the memo `mods`.
+    fn py_file(&self, from: &str, spec: &str, mods: &mut HashMap<Key2, String>) -> String {
+        let key = k2(from, spec);
+        if let Some(f) = mods.get(&key) {
+            return f.clone();
+        }
+        let f = resolve_py_module(from, spec, self.corpus);
+        mods.insert(key, f.clone());
+        f
+    }
+
+    /// Follows the imports in a loop, as a chain of them can be long, and reads each name once.
     fn follow(
         &self,
         from: &str,
@@ -11161,95 +11378,122 @@ impl Py<'_> {
         name: &str,
         types: bool,
         mods: &mut HashMap<Key2, String>,
-        seen: &mut HashSet<Key2>,
     ) -> String {
-        let key = k2(from, spec);
-        let f = match mods.get(&key) {
-            Some(f) => f.clone(),
-            None => {
-                let f = resolve_py_module(from, spec, self.corpus);
-                mods.insert(key, f.clone());
-                f
-            }
-        };
+        let f = self.py_file(from, spec, mods);
         if f.is_empty() {
             return String::new();
         }
-        let key = k2(&f, name);
-        if !seen.is_empty() || !self.reexports.contains_key(&key) {
-            return self.left_bound(&f, name, types, mods, seen);
-        }
-        // Many calls of a name that many branches import follow the imports once.
         let memo = || (self.followed.lock()).unwrap_or_else(PoisonError::into_inner);
-        let key = (key, types);
-        let known = memo().get(&key).cloned();
-        known.unwrap_or_else(|| {
-            let id = self.left_bound(&f, name, types, mods, seen);
-            memo().insert(key, id.clone());
-            id
-        })
-    }
-
-    /// D-366: what the file `f` leaves `name` bound to, for [`Self::follow`].
-    fn left_bound(
-        &self,
-        f: &str,
-        name: &str,
-        types: bool,
-        mods: &mut HashMap<Key2, String>,
-        seen: &mut HashSet<Key2>,
-    ) -> String {
-        let key = k2(f, name);
-        let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
-        // A cycle of re-exports names nothing.
-        let aliases = if seen.insert(key) { aliases } else { &[] };
-        // D-366: what the imports that `lost` marks so bind the name to; `None` when they differ.
-        let mut bound = |lost: u32| -> Option<String> {
-            let mut hits: Vec<String> = (aliases.iter().filter(|a| a.lost == lost))
-                .map(|a| self.follow(f, &a.spec, &a.imported, types, mods, seen))
-                .filter(|id| !id.is_empty())
-                .collect();
-            hits.sort_by(Ord::cmp);
-            hits.dedup();
-            (hits.len() < 2).then(|| hits.pop().unwrap_or_default())
-        };
-        // An import that the module leaves bound comes before a definition of its own.
-        match bound(0) {
-            Some(id) if id.is_empty() => {}
-            hit => return hit.unwrap_or_default(),
-        }
-        // A method or a nested type of that name is not what the import binds.
-        let (mut hit, mut n) = ("", 0);
-        for id in ids2(self.local, f, name) {
-            if text(self.owner, id).is_empty() {
-                (hit, n) = (id, n + 1);
+        let mut way: Vec<PyStep<'_>> = Vec::new();
+        // Each name on the way, by its place, and each one read that rests on a name on the way:
+        // what it is, and the first such place.
+        let mut seen: HashMap<Key2, (Option<String>, usize)> = HashMap::default();
+        // The names of `seen` that are read, and whether each is nothing in any case.
+        let mut ring: Vec<(Key2, bool)> = Vec::new();
+        let mut key = k2(&f, name);
+        loop {
+            let aliases = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
+            let mut found = match seen.get(&key) {
+                _ if aliases.is_empty() => Some((self.own_def(&key).unwrap_or_default(), NO_PLACE)),
+                // A cycle of re-exports names nothing.
+                Some((None, at)) => Some((self.own_def(&key).unwrap_or_default(), *at)),
+                Some((Some(id), low)) => Some((id.clone(), *low)),
+                None => (memo().get(&(key.clone(), types)))
+                    .filter(|(_, anywhere)| *anywhere || way.is_empty())
+                    .map(|(id, _)| (id.clone(), NO_PLACE)),
+            };
+            if found.is_none() {
+                seen.insert(key.clone(), (None, way.len()));
+                way.push(PyStep {
+                    own: self.own_def(&key),
+                    key,
+                    aliases,
+                    rest: marked(aliases, 0),
+                    lost: 0,
+                    hits: Vec::new(),
+                    low: NO_PLACE,
+                    ring: ring.len(),
+                });
             }
-        }
-        if n > 0 {
-            return if n > 1 {
-                String::new()
-            } else {
-                hit.to_string()
+            // Each name that has no more imports to follow is found, and so a hit of the one before.
+            key = loop {
+                let Some(mut top) = way.pop() else {
+                    return found.unwrap_or_default().0;
+                };
+                if let Some((id, low)) = found.take() {
+                    top.low = top.low.min(low);
+                    if !id.is_empty() && top.hits.len() < 2 && !top.hits.contains(&id) {
+                        top.hits.push(id);
+                    }
+                }
+                if let Some(a) = top.next(types) {
+                    let f = self.py_file(&top.key[0], &a.spec, mods);
+                    way.push(top);
+                    if f.is_empty() {
+                        continue;
+                    }
+                    break k2(&f, &a.imported);
+                }
+                let at = way.len();
+                let nothing = top.own.as_ref().is_none_or(String::is_empty);
+                let id = match &top.hits[..] {
+                    [] => top.own.unwrap_or_default(),
+                    [id] => id.clone(),
+                    _ => String::new(),
+                };
+                let nothing = nothing && id.is_empty();
+                if top.low < at {
+                    seen.insert(top.key.clone(), (Some(id.clone()), top.low));
+                    ring.push((top.key, nothing));
+                    found = Some((id, top.low));
+                    continue;
+                }
+                // The names of a cycle are each another thing when the search starts elsewhere,
+                // unless all are nothing.
+                // ponytail: so a search from each name of a cycle reads all of it again.
+                seen.remove(&top.key);
+                let all = nothing && ring[top.ring..].iter().all(|(_, nothing)| *nothing);
+                for (k, _) in ring.drain(top.ring..) {
+                    seen.remove(&k);
+                    if all {
+                        memo().insert((k, types), (String::new(), true));
+                    }
+                }
+                let anywhere = all || top.low == NO_PLACE;
+                memo().insert((top.key, types), (id.clone(), anywhere));
+                found = Some((id, NO_PLACE));
             };
         }
-        let mut id = bound(PY_FALLBACK).unwrap_or_default();
-        if id.is_empty() && types {
-            id = bound(PY_TYPE_ONLY).unwrap_or_default();
-        }
-        id
+    }
+
+    /// The one top-level definition of its own that a file has for a name; empty for two.
+    fn own_def(&self, [f, name]: &Key2) -> Option<String> {
+        // A method or a nested type of that name is not what the import binds.
+        let own = ids2(self.local, f, name).iter();
+        let mut own = own.filter(|id| text(self.owner, id).is_empty());
+        let id = own.next()?;
+        Some(own.next().map_or_else(|| id.to_string(), |_| String::new()))
     }
 
     /// D-366: whether the module `spec`, which has no one definition for `name`, binds the name
     /// to something else, to one of several, or only in a function: no namesake is meant.
     fn bound_elsewhere(&self, from: &str, spec: &str, name: &str) -> bool {
         let (mut from, mut spec, mut name) = (from.to_string(), spec.to_string(), name.to_string());
+        let memo = || (self.elsewhere.lock()).unwrap_or_else(PoisonError::into_inner);
+        // What the last name of the way is, each name on it is.
         let mut seen: HashSet<Key2> = HashSet::default();
-        while let Some(f) = self.module(&from, &spec) {
+        let elsewhere = loop {
+            let Some(f) = self.module(&from, &spec) else {
+                break false;
+            };
             let key = k2(&f, &name);
+            if let Some(&known) = memo().get(&key) {
+                break known;
+            }
             let all = self.reexports.get(&key).map_or(&[][..], Vec::as_slice);
             let mut live = all.iter().filter(|a| matches!(a.lost, 0 | PY_FALLBACK));
             let Some(a) = live.next() else {
-                return !all.is_empty() || self.in_body.contains(&key);
+                break !all.is_empty() || self.in_body.contains_key(&key);
             };
             let sub = format!(
                 "{}.{}",
@@ -11264,11 +11508,12 @@ impl Py<'_> {
             let module = self.module(&f, &sub).is_some()
                 && !self.module(&f, &a.spec).is_some_and(|p| star(&p));
             if live.next().is_some() || module || !seen.insert(key) {
-                return true;
+                break true;
             }
             (from, spec, name) = (f, a.spec.clone(), a.imported.clone());
-        }
-        false
+        };
+        memo().extend(seen.into_iter().map(|k| (k, elsewhere)));
+        elsewhere
     }
 
     /// D-235: the file of the module `spec` that the file `from` imports.
@@ -11293,7 +11538,11 @@ impl Py<'_> {
         }
         if def.is_some() || self.reexports.contains_key(&key) {
             // A definition and an import of one name (`except ImportError: class conn`) must agree.
-            let as_ = self.reexports.get(&key).into_iter().flatten();
+            let as_ = self
+                .reexports
+                .get(&key)
+                .map_or(&[][..], |a| last_of(a))
+                .iter();
             // D-366: a name bound again is not what the import names, but still no namesake of a
             // name from outside the corpus.
             let own = def.is_some();
@@ -11312,17 +11561,42 @@ impl Py<'_> {
             return PyName::Module(f);
         }
         // ponytail: `__all__` is not read.
-        let stars = (self.imps.get(file).into_iter().copied().flatten())
-            .filter(|im| im.from_import && im.names.is_empty() && !name.starts_with('_'));
-        let hits: Vec<PyName> = stars
-            .filter_map(|im| self.module(file, &im.spec))
-            .map(|f| self.attr(&f, name, seen))
+        let stars = if name.starts_with('_') {
+            Arc::default()
+        } else {
+            self.star_files(file)
+        };
+        let hits: Vec<PyName> = (stars.iter())
+            .map(|f| self.attr(f, name, seen))
             .filter(|n| *n != PyName::Unknown)
             .collect();
         if hits.is_empty() {
             return PyName::Unknown;
         }
         agreed(hits)
+    }
+
+    /// The modules that the star imports of `file` are of, read once. One can come twice: a name
+    /// that a module both defines and imports is only its definition at the second look. No later
+    /// one differs.
+    fn star_files(&self, file: &str) -> Arc<Vec<String>> {
+        let read = || {
+            let imps = self.imps.get(file).into_iter().copied().flatten();
+            let mut times: HashMap<String, u8> = HashMap::default();
+            let mut files = Vec::new();
+            for im in imps.filter(|im| im.from_import && im.names.is_empty()) {
+                if let Some(f) = self.module(file, &im.spec) {
+                    let n = times.entry(f.clone()).or_default();
+                    if *n < 2 {
+                        *n += 1;
+                        files.push(f);
+                    }
+                }
+            }
+            Arc::new(files)
+        };
+        let mut all = self.stars.lock().unwrap_or_else(PoisonError::into_inner);
+        (all.entry(file.to_string()).or_insert_with(read)).clone()
     }
 
     /// D-235: what the from-import `a` of the file `from` binds.
@@ -11341,15 +11615,21 @@ impl Py<'_> {
         }
     }
 
-    /// D-235: what each plain import of the file `from` that binds `segs[0]` makes of `segs`: a
-    /// module, and how many of the names it takes.
+    /// D-235: what the plain imports of the file `from` that bind `segs[0]` make of `segs`: each a
+    /// module, and how many of the names it takes. `import a.b` and `import a.c` are one `a`.
     fn plain(&self, from: &str, segs: &[&str]) -> Vec<(PyName, usize)> {
-        let imps = self.imps.get(from).into_iter().copied().flatten();
-        imps.filter(|im| !im.from_import)
-            .filter_map(|im| match im.binds.as_slice() {
-                // `import a.b` names a, `import a.b as m` names a.b.
-                [] => (im.spec.split('.').next() == Some(segs[0])).then_some(segs[0]),
-                b => contains(b, segs[0]).then_some(im.spec.as_str()),
+        let imps = self.plain.get(&(from, segs[0])).into_iter().flatten();
+        let mut root = false;
+        imps.rev()
+            .filter(|im| !im.binds.is_empty() || !std::mem::replace(&mut root, true))
+            .take(MAX_NAMESAKES)
+            // `import a.b` names a, `import a.b as m` names a.b.
+            .map(|im| {
+                if im.binds.is_empty() {
+                    segs[0]
+                } else {
+                    &im.spec
+                }
             })
             .map(|base| {
                 // The longest prefix that is a module: a namespace package has no file.
@@ -11366,9 +11646,8 @@ impl Py<'_> {
     /// agree; `None` with no such import.
     /// ponytail: which body holds an import is not recorded, so two that differ name nothing.
     fn body_import(&self, r: &Result, name: &str) -> Option<PyName> {
-        let mut found = (r.import_aliases.iter())
-            .filter(|a| a.in_func && a.local == name)
-            .map(|a| self.imported(&r.file, a, &mut HashSet::default()));
+        let all = self.in_body.get(&k2(&r.file, name))?;
+        let mut found = (all.iter()).map(|a| self.imported(&r.file, a, &mut HashSet::default()));
         let first = found.next()?;
         Some(if found.all(|n| n == first) {
             first
@@ -11504,21 +11783,26 @@ impl Py<'_> {
         };
         // The module of each import, the name it takes of it, and the dotted path that `qual` is
         // by it.
-        let body = (r.import_aliases.iter()).filter(|a| t.scoped && a.in_func && a.local == first);
-        let top = (alias.get(first).filter(|_| !t.scoped).into_iter()).flatten();
-        let from = body.chain(top.copied()).map(|a| {
-            let path = format!("{}.{}.{rest}", a.spec, a.imported);
-            (a.spec.clone(), a.imported.as_str(), path)
-        });
-        let plain = (r.imps.iter())
-            .filter(|im| !im.from_import && !t.scoped)
-            .filter_map(|im| match im.binds.as_slice() {
-                // `import a.b` binds a, `import a.b as m` binds a.b.
-                [] => (im.spec.split('.').next() == Some(first))
-                    .then(|| (im.spec.clone(), &*t.name, t.qual.to_string())),
-                b => contains(b, first)
-                    .then(|| (im.spec.clone(), &*t.name, format!("{}.{rest}", im.spec))),
+        let from = if t.scoped {
+            self.in_body.get(&k2(&r.file, first))
+        } else {
+            alias.get(first)
+        };
+        let from = last_of(from.map_or(&[][..], Vec::as_slice))
+            .iter()
+            .map(|a| {
+                let path = format!("{}.{}.{rest}", a.spec, a.imported);
+                (a.spec.clone(), a.imported.as_str(), path)
             });
+        let plain = self.plain.get(&(&*r.file, first)).filter(|_| !t.scoped);
+        let plain = (plain.into_iter().flatten().take(MAX_TRIED)).map(|im| {
+            // `import a.b` binds a, `import a.b as m` binds a.b.
+            let path = match im.binds.is_empty() {
+                true => t.qual.to_string(),
+                false => format!("{}.{rest}", im.spec),
+            };
+            (im.spec.clone(), &*t.name, path)
+        });
         let in_corpus = |m: &str| {
             let rel = m.replace('.', "/");
             self.corpus.py_modules().contains_key(&rel)
@@ -11567,6 +11851,17 @@ impl Py<'_> {
             _ => String::new(),
         }
     }
+}
+
+/// The last imports of `all` that are marked `lost`, as [`last_of`].
+fn marked<'a>(all: &[&'a ImportAlias], lost: u32) -> std::vec::IntoIter<&'a ImportAlias> {
+    let of: Vec<_> = (all.iter().copied()).filter(|a| a.lost == lost).collect();
+    last_of(&of).to_vec().into_iter()
+}
+
+/// The last [`MAX_NAMESAKES`] imports of a name: the last one binds it.
+fn last_of<T>(all: &[T]) -> &[T] {
+    &all[all.len().saturating_sub(MAX_NAMESAKES)..]
 }
 
 /// The definition of the corpus that a call of `caller` in `r` is made in: a Python def inside a
@@ -12088,8 +12383,8 @@ struct CsScopes<'a> {
 #[derive(Default, PartialEq)]
 struct CsScope<'a> {
     ns: &'a str,
-    usings: HashSet<&'a str>,
-    aliases: HashSet<&'a str>,
+    usings: Rc<HashSet<&'a str>>,
+    aliases: Rc<HashSet<&'a str>>,
     /// #674: each `+using` and `&alias=type`, with the length of the name of the namespace whose
     /// declaration it is in (0 for the file): the longer, the nearer
     uses: Vec<(usize, &'a str)>,
@@ -12100,6 +12395,8 @@ struct CsScope<'a> {
 impl<'a> CsScopes<'a> {
     fn new(r: &'a Result) -> Self {
         let mut types: HashMap<&str, Vec<CsScope>> = HashMap::default();
+        // The `using`s in front of a type -> its sets: the types of a file share them.
+        let mut sets: HashMap<Vec<&str>, [Rc<HashSet<&str>>; 2]> = HashMap::default();
         for e in &r.cs_types {
             let mut f = e.split(' ');
             let id = f.next().unwrap_or("");
@@ -12108,6 +12405,7 @@ impl<'a> CsScopes<'a> {
                 ..CsScope::default()
             };
             let mut at = 0;
+            let mut used = Vec::new();
             for c in f {
                 if let Some(ns) = c.strip_prefix('|') {
                     at = ns.parse().unwrap_or(0);
@@ -12117,12 +12415,19 @@ impl<'a> CsScopes<'a> {
                 {
                     s.uses.push((at, c));
                 }
-                if let Some(u) = c.strip_prefix('+') {
-                    s.usings.insert(u);
-                } else if let Some((a, _)) = c.strip_prefix('&').and_then(|a| a.split_once('=')) {
-                    s.aliases.insert(a);
+                if c.starts_with(['+', '&']) {
+                    used.push(c);
                 }
             }
+            [s.usings, s.aliases] = (sets.entry(used))
+                .or_insert_with_key(|used| {
+                    let usings = used.iter().filter_map(|c| c.strip_prefix('+'));
+                    let aliases = used
+                        .iter()
+                        .filter_map(|c| c.strip_prefix('&')?.split_once('='));
+                    [usings.collect(), aliases.map(|a| a.0).collect()].map(Rc::new)
+                })
+                .clone();
             let bytes: usize = s.uses.iter().map(|(_, u)| u.len()).sum();
             s.long = s.uses.len() > CS_USES || bytes > CS_BYTES || s.ns.len() > CS_PATH;
             let at = types.entry(id).or_default();

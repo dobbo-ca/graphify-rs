@@ -26,7 +26,7 @@ use super::semantic::{google_env, settle_google};
 use super::{Error, Out, msg, path_error};
 use crate::cache;
 use crate::detect::{self, go_lossy, hardened_git, output_within};
-use crate::fsutil::write_file_atomic;
+use crate::fsutil::{rewrite_file, write_file_atomic};
 
 /// Go `hookMarker`: the first line of graphify's block in a hook script.
 const HOOK_MARKER: &str = "# graphify-managed hook";
@@ -915,7 +915,7 @@ fn ensure_merge_attr(root: &str) -> Result<(), Error> {
     }
     data.extend_from_slice(want.as_bytes());
     data.push(b'\n');
-    write_file(path, &data, 0o644)
+    rewrite_file(path, &data, 0o644).map_err(msg)
 }
 
 /// Go `gitConfig`: sets a local git config key in `root`'s repository.
@@ -1017,7 +1017,7 @@ fn remove_merge_attr(root: &str, stderr: Out<'_>) -> Result<(), Error> {
         }
         return Ok(());
     }
-    if let Err(e) = write_file(path, &joined, 0o644) {
+    if let Err(e) = rewrite_file(path, &joined, 0o644) {
         w!(stderr, "  warning: could not update .gitattributes: {e}\n")?;
     }
     Ok(())

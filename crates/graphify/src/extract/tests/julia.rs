@@ -388,3 +388,40 @@ fn test_julia_method_of_an_imported_base_name_d402() {
         assert!(calls.is_empty(), "{import}: {calls:?}");
     }
 }
+
+/// Each statement read the rest of its line when that held a `.:`.
+#[test]
+fn test_julia_import_operator_ends_at_the_statement() {
+    let (labels, _) = one("using A, B; using C; import Base.:+; x = 1\n");
+    assert_eq!(labels, ["A", "B", "Base.:+", "C", "t.jl"], "{labels:?}");
+    let src = format!("{} .:\n", "using a,b;".repeat(300));
+    let r = crate::extract::file_from_bytes("t.jl", src.as_bytes());
+    assert_eq!(r.edges.len(), 600);
+}
+
+/// The ERROR of an operator takes the word of the next statement, whose names were lost.
+#[test]
+fn test_julia_import_after_an_operator_import() {
+    for (src, want) in [
+        ("import Base.:+; using D1, D2\n", "Base.:+ D1 D2 t.jl"),
+        // `Base.:+` and `Base.:-` share an id.
+        (
+            "import Base.:+; import Base.:-; using D1: x\n",
+            "Base.:+ D1 t.jl",
+        ),
+        (
+            "import Base.:+; import D1 as D; import Base.f\n",
+            "Base.:+ Base.f t.jl",
+        ),
+        ("import Base.:+; # using Q\nusing D1\n", "Base.:+ D1 t.jl"),
+        ("import Base.:+; f(x) = 1; using D1\n", "Base.:+ D1 t.jl"),
+        (
+            "if true import Base.:/ else using H2 end\n",
+            "Base.:/ H2 t.jl",
+        ),
+    ] {
+        assert_eq!(one(src).0.join(" "), want, "{src}");
+    }
+    let r = crate::extract::file_from_bytes("t.jl", b"import Base.:+;\nusing D1\n");
+    assert_eq!(r.edges[1].source_location.to_string(), "L2");
+}
