@@ -15,13 +15,13 @@ path = "src/main.rs"
 bedrock = { path = "../bedrock" }
 gostd = { path = "../gostd" }
 # arborist-rs (pure-Rust tree-sitter runtime and its grammars), pinned by rev. Bump both together.
-arborist = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c" }
-arborist-grammars = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c" }
+arborist = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "86c7d0b27b395a4f1c4706c331b3d90778c06522" }
+arborist-grammars = { git = "https://github.com/dobbo-ca/arborist-rs", rev = "86c7d0b27b395a4f1c4706c331b3d90778c06522" }
 # deflate-rs (pure-Rust zlib), pinned by rev: compresses .graphify_cache.json.
 deflate = { git = "https://github.com/dobbo-ca/deflate-rs", rev = "ae5a0e743fd7169be12892710270860deb457d00" }
 
 # yaml-rs (pure-Rust YAML loader with PyYAML safe_load semantics and node marks), pinned by rev.
-yaml-rs = { git = "https://github.com/dobbo-ca/yaml-rs", rev = "ec1a93623daf9523aa6e85b63bf88b7754120b23" }
+yaml-rs = { git = "https://github.com/dobbo-ca/yaml-rs", rev = "13a141fea3bde310bfb3efa1bed4d55015fbf4dc" }
 # TLS of `export neo4j --push` (#375), as in crates/bedrock: no crate more in Cargo.lock.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 rustls-graviola = "0.4"

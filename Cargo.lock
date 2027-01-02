@@ -5,12 +5,12 @@ version = 4
 [[package]]
 name = "arborist"
 version = "0.2.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c#75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=86c7d0b27b395a4f1c4706c331b3d90778c06522#86c7d0b27b395a4f1c4706c331b3d90778c06522"
 
 [[package]]
 name = "arborist-grammars"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/arborist-rs?rev=75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c#75a0df5f6d1cd938c0630db3e8e9f68f4d33c05c"
+source = "git+https://github.com/dobbo-ca/arborist-rs?rev=86c7d0b27b395a4f1c4706c331b3d90778c06522#86c7d0b27b395a4f1c4706c331b3d90778c06522"
 dependencies = [
  "arborist",
  "deflate",
@@ -299,7 +299,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "yaml-rs"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/yaml-rs?rev=ec1a93623daf9523aa6e85b63bf88b7754120b23#ec1a93623daf9523aa6e85b63bf88b7754120b23"
+source = "git+https://github.com/dobbo-ca/yaml-rs?rev=13a141fea3bde310bfb3efa1bed4d55015fbf4dc#13a141fea3bde310bfb3efa1bed4d55015fbf4dc"
 
 [[package]]
 name = "zeroize"
