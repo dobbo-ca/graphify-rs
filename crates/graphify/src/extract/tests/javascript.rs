@@ -226,7 +226,7 @@ fn deep_namespaces_keep_ids_bounded() {
     let r = crate::extract::tests::util::extract_fast("a.ts", &src);
     assert!(r.nodes.iter().any(|n| n.label == "Abcdefgh"));
     let longest = r.nodes.iter().map(|n| n.id.len()).max();
-    assert!(longest <= Some(600), "{longest:?}");
+    assert!(longest <= Some(1024), "{longest:?}");
 }
 
 /// Each field looked at every type reference of the file.

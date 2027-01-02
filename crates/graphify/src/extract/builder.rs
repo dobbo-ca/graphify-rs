@@ -84,24 +84,19 @@ pub(crate) struct Builder {
 
 /// A JS/TS namespace.
 pub(crate) struct JsNs {
-    /// The names of the namespaces down to this one, `\0` between them. D-1340: past
-    /// [`MAX_NS_PATH`] bytes a hash of them, so ids do not grow with the depth.
+    /// The names of the namespaces down to this one, `\0` between them, cut as an id is (D-1360).
     pub(crate) path: String,
     /// The namespace around it.
     pub(crate) up: Option<Rc<JsNs>>,
 }
 
-const MAX_NS_PATH: usize = 512;
-
 impl JsNs {
     pub(crate) fn new(name: &str, up: Option<Rc<JsNs>>) -> JsNs {
-        let mut path = match &up {
+        let path = match &up {
             Some(up) => format!("{}\0{name}", up.path),
             None => name.to_string(),
         };
-        if path.len() > MAX_NS_PATH {
-            path = salt_id("", &path);
-        }
+        let path = bound_id(&path).into_owned();
         JsNs { path, up }
     }
 }

@@ -501,3 +501,20 @@ fn pom_repeated_property_is_bounded() {
     let want = format!("{}{}", "x".repeat(1000), "${p}".repeat(999));
     assert!(res.nodes.iter().any(|n| n.label == want));
 }
+
+/// Each element kept a copy of the namespace: 310 KB took many gigabytes.
+#[test]
+fn pom_elements_of_a_long_namespace() {
+    let root = TempDir::new();
+    root.write(
+        "pom.xml",
+        format!(
+            "<project xmlns=\"{}\"><artifactId>a</artifactId>{}</project>",
+            "x".repeat(150_000),
+            "<b/>".repeat(40_000)
+        )
+        .as_bytes(),
+    );
+    let res = introspect(root.path(), &["pom.xml"]);
+    assert!(res.nodes.iter().any(|n| n.label == "a"));
+}
