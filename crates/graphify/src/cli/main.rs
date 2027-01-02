@@ -1227,7 +1227,9 @@ pub(crate) fn write_outputs(
     }
     // Still under the lock. No page shows a graph with no community. Before the stat sidecar: a
     // run stopped here is not current, so the next one renders again.
-    super::pages::refresh(&out_dir, !no_cluster && !no_viz, !no_cluster, false, stderr)?;
+    let html = !no_cluster && !no_viz;
+    let mem = Some((&g, &communities));
+    super::pages::refresh(&out_dir, html, !no_cluster, false, mem, stderr)?;
     cache::save_stat(
         Path::new(&join(&[&out_dir, cache::STAT_FILE_NAME])),
         &cache_stamp(),
@@ -1993,7 +1995,7 @@ pub fn cmd_update(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> Result
             // Only under the lock: without it another writer is at work, and makes the page.
             if held.as_ref().is_some_and(|d| still_at(d, &out_dir)) {
                 if opts.no_viz {
-                    super::pages::graph_page(&out_dir, false, false, stderr)?;
+                    super::pages::graph_page(&out_dir, false, false, None, stderr)?;
                 } else if !no_cluster {
                     super::pages::unchanged(&out_dir, out.nodes, out.communities, stderr)?;
                 }
@@ -2232,7 +2234,7 @@ pub fn cmd_cluster_only(args: &[OsString], stdout: Out<'_>, stderr: Out<'_>) -> 
     fsutil::write_file_atomic(Path::new(&report_path), md.as_bytes(), 0o644).map_err(msg)?;
     let labels_path = join(&[&out_dir, ".graphify_labels.json"]);
     prune_labels(&labels_path, &previous, &communities, stderr)?;
-    super::pages::refresh(&out_dir, !no_viz, true, no_hulls, stderr)?;
+    super::pages::refresh(&out_dir, !no_viz, true, no_hulls, None, stderr)?;
     w!(
         stdout,
         "re-clustered graph: {} nodes · {} edges · {} communities → {out_dir}\n",

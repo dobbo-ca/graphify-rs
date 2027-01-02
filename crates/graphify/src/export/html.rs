@@ -7,12 +7,15 @@ use gostd::json::{Value, marshal};
 
 use super::cypher::{py_str, text};
 use super::export::Error;
+use super::formats::read_object;
 use super::obsidian::COLORS;
 use super::view::View;
+use crate::cluster::{label_communities_by_hub, node_community};
 use crate::detect::graphify_out_name;
 use crate::fsutil::write_file_atomic;
+use crate::model::{Graph, Text};
 use crate::reflect::{Lesson, load_overlay, py_float};
-use crate::security::sanitize_label;
+use crate::security::{check_graph_file_size, sanitize_label};
 
 /// The upstream page, its `@@name@@` slots at the odd positions of a split on `@@`.
 pub(crate) const HTML_PAGE: &str = include_str!("graph.html");
@@ -268,6 +271,169 @@ fn render(
     write_file_atomic(out, page.as_bytes(), 0o644).map_err(|e| Error::Other(e.to_string()))
 }
 
+/// The page over `limit` nodes: one page node per community. `member`: the community of each
+/// node id that has one; `ends`: those of the two ends of each link. `None`: the Canvas page of
+/// the communities, which needs the View `v`.
+#[allow(clippy::too_many_arguments)]
+fn aggregated(
+    v: Option<&View>,
+    legend: &BTreeMap<i64, (String, usize)>,
+    member: &HashMap<&str, i64>,
+    ends: impl Iterator<Item = (Option<i64>, Option<i64>)>,
+    hyperedges: &[Value],
+    out: &Path,
+    limit: usize,
+    hulls: Option<bool>,
+) -> Option<Result<Html, Error>> {
+    let mut links: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+    for end in ends {
+        if let (Some(a), Some(b)) = end
+            && a != b
+        {
+            *links.entry((a.min(b), a.max(b))).or_default() += 1;
+        }
+    }
+    if legend.len() <= 1 {
+        return Some(Ok(Html::Skipped));
+    }
+    let most = limit.max(MAX_NODES_FOR_VIZ);
+    if legend.len() > most {
+        return Some(Err(Error::Other(format!(
+            "graph has {} communities - too large for HTML viz (limit: {most})",
+            legend.len()
+        ))));
+    }
+    // In one pass: a scan of the links for each community is quadratic.
+    let mut degrees: BTreeMap<i64, usize> = BTreeMap::new();
+    for &(a, b) in links.keys() {
+        *degrees.entry(a).or_default() += 1;
+        *degrees.entry(b).or_default() += 1;
+    }
+    let nodes: Vec<Node> = legend
+        .iter()
+        .map(|(&c, (name, count))| Node {
+            id: c.to_string(),
+            label: name.clone(),
+            community: c,
+            community_name: name.clone(),
+            source_file: String::new(),
+            file_type: String::new(),
+            degree: degrees.get(&c).copied().unwrap_or(0),
+            members: Some(*count),
+            lesson: None,
+        })
+        .collect();
+    let edges: Vec<Edge> = links
+        .iter()
+        .map(|(&(a, b), &w)| Edge {
+            from: a.to_string(),
+            to: b.to_string(),
+            title: format!("{w} cross-community edges [AGGREGATED]"),
+            confidence: "AGGREGATED".to_string(),
+        })
+        .collect();
+    let hyperedges = hyperedges
+        .iter()
+        .filter_map(|h| {
+            let Value::Object(h) = h else { return None };
+            let Some(Value::Array(ids)) = h.get("nodes") else {
+                return None;
+            };
+            let mut seen = BTreeSet::new();
+            let of: Vec<Value> = ids
+                .iter()
+                .filter_map(|id| member.get(py_str(id).as_str()))
+                .filter(|&&c| seen.insert(c))
+                .map(|c| s(c.to_string()))
+                .collect();
+            if of.len() < 2 {
+                return None;
+            }
+            let label = text(h, "label")
+                .unwrap_or_else(|| text(h, "relation").unwrap_or_default().replace('_', " "));
+            Some(object([
+                ("id", s(text(h, "id").unwrap_or_default())),
+                ("label", s(label)),
+                ("nodes", Value::Array(of)),
+            ]))
+        })
+        .collect();
+    // More communities than the vis page draws, within the limit: their graph is the
+    // Canvas page, as upstream.
+    let done = if nodes.len() > MAX_NODES_FOR_VIZ {
+        super::html_large::render_communities(v?, legend, &links, hyperedges, out, limit, hulls)
+    } else {
+        render(out, &nodes, &edges, legend, hyperedges, hulls)
+    };
+    Some(done.map(|()| Html::Aggregated {
+        nodes: nodes.len(),
+        edges: edges.len(),
+    }))
+}
+
+/// [`html_from_json`] from the graph that graph.json was just written from, so a build does not
+/// read it again. The same bytes. `None`: only graph.json gives this page (one node per graph
+/// node, the Canvas page, or a graph.json over the size cap, which is refused there).
+#[allow(clippy::too_many_arguments)]
+pub fn html_from_graph(
+    g: &Graph,
+    communities: &BTreeMap<i64, Vec<Text>>,
+    json_path: &Path,
+    labels: &Path,
+    out: &Path,
+    limit: usize,
+    hulls: Option<bool>,
+) -> Option<Result<Html, Error>> {
+    if g.num_nodes() <= limit || check_graph_file_size(json_path).is_err() {
+        return None;
+    }
+    let of = node_community(communities);
+    let member: HashMap<&str, i64> = g
+        .node_ids()
+        .iter()
+        .filter_map(|id| Some((id.as_str(), *of.get(id.as_str())?)))
+        .collect();
+    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for &c in member.values() {
+        *counts.entry(c).or_default() += 1;
+    }
+    let names = if labels.exists() {
+        match read_object(labels) {
+            Ok(m) => m
+                .iter()
+                .filter_map(|(k, name)| Some((k.parse().ok()?, py_str(name))))
+                .collect(),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        label_communities_by_hub(g, communities)
+    };
+    // As `View::community_name`; graph.json leaves out an empty `community_name`.
+    let name = |c: i64| match names.get(&c).filter(|n| !n.is_empty() || labels.exists()) {
+        Some(n) => sanitize_label(n),
+        None => format!("Community {c}"),
+    };
+    let legend: BTreeMap<i64, (String, usize)> = counts
+        .into_iter()
+        .map(|(c, count)| (c, (name(c), count)))
+        .collect();
+    let of_end = |id: &str| member.get(id).copied();
+    let ends = g
+        .edges()
+        .iter()
+        .map(|e| (of_end(e.source.as_str()), of_end(e.target.as_str())));
+    aggregated(
+        None,
+        &legend,
+        &member,
+        ends,
+        &g.hyperedges,
+        out,
+        limit,
+        hulls,
+    )
+}
+
 /// `export html`: over `limit` nodes, the page shows communities and the links between them.
 /// A graph over [`MAX_NODES_FOR_VIZ`] within a higher `limit` is the Canvas page.
 /// `hulls`: whether it starts with the hyperedges drawn; `None` decides by their number.
@@ -298,94 +464,21 @@ pub fn html_from_json(
             .flat_map(|(&c, m)| m.iter().map(move |&i| (i, c)))
             .map(|(i, c)| (v.ids[i].as_str(), c))
             .collect();
-        let mut links: BTreeMap<(i64, i64), usize> = BTreeMap::new();
-        for e in &v.edges {
+        let ends = v.edges.iter().map(|e| {
             let end = |k: &str| member.get(text(e, k)?.as_str()).copied();
-            if let (Some(a), Some(b)) = (end("source"), end("target"))
-                && a != b
-            {
-                *links.entry((a.min(b), a.max(b))).or_default() += 1;
-            }
-        }
-        if legend.len() <= 1 {
-            return Ok(Html::Skipped);
-        }
-        let most = limit.max(MAX_NODES_FOR_VIZ);
-        if legend.len() > most {
-            return Err(Error::Other(format!(
-                "graph has {} communities - too large for HTML viz (limit: {most})",
-                legend.len()
-            )));
-        }
-        // In one pass: a scan of the links for each community is quadratic.
-        let mut degrees: BTreeMap<i64, usize> = BTreeMap::new();
-        for &(a, b) in links.keys() {
-            *degrees.entry(a).or_default() += 1;
-            *degrees.entry(b).or_default() += 1;
-        }
-        let nodes: Vec<Node> = legend
-            .iter()
-            .map(|(&c, (name, count))| Node {
-                id: c.to_string(),
-                label: name.clone(),
-                community: c,
-                community_name: name.clone(),
-                source_file: String::new(),
-                file_type: String::new(),
-                degree: degrees.get(&c).copied().unwrap_or(0),
-                members: Some(*count),
-                lesson: None,
-            })
-            .collect();
-        let edges: Vec<Edge> = links
-            .iter()
-            .map(|(&(a, b), &w)| Edge {
-                from: a.to_string(),
-                to: b.to_string(),
-                title: format!("{w} cross-community edges [AGGREGATED]"),
-                confidence: "AGGREGATED".to_string(),
-            })
-            .collect();
-        let hyperedges = v
-            .hyperedges
-            .iter()
-            .filter_map(|h| {
-                let Value::Object(h) = h else { return None };
-                let Some(Value::Array(ids)) = h.get("nodes") else {
-                    return None;
-                };
-                let mut seen = BTreeSet::new();
-                let of: Vec<Value> = ids
-                    .iter()
-                    .filter_map(|id| member.get(py_str(id).as_str()))
-                    .filter(|&&c| seen.insert(c))
-                    .map(|c| s(c.to_string()))
-                    .collect();
-                if of.len() < 2 {
-                    return None;
-                }
-                let label = text(h, "label")
-                    .unwrap_or_else(|| text(h, "relation").unwrap_or_default().replace('_', " "));
-                Some(object([
-                    ("id", s(text(h, "id").unwrap_or_default())),
-                    ("label", s(label)),
-                    ("nodes", Value::Array(of)),
-                ]))
-            })
-            .collect();
-        // More communities than the vis page draws, within the limit: their graph is the
-        // Canvas page, as upstream.
-        if nodes.len() > MAX_NODES_FOR_VIZ {
-            super::html_large::render_communities(
-                &v, &legend, &links, hyperedges, out, limit, hulls,
-            )?;
-        } else {
-            render(out, &nodes, &edges, &legend, hyperedges, hulls)?;
-        }
-        return Ok(Html::Aggregated {
-            nodes: nodes.len(),
-            edges: edges.len(),
+            (end("source"), end("target"))
         });
+        let done = aggregated(
+            Some(&v),
+            &legend,
+            &member,
+            ends,
+            &v.hyperedges,
+            out,
+            limit,
+            hulls,
+        );
+        return done.expect("the View draws the Canvas page");
     }
 
     if v.nodes.len() > MAX_NODES_FOR_VIZ {

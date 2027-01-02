@@ -2,7 +2,9 @@
 
 use std::fs;
 
-use crate::export::{Html, html_from_json};
+use super::to_json_at;
+use crate::export::{Html, html_from_graph, html_from_json};
+use crate::model::{Edge, Graph, Node, Relation};
 use crate::testutil::TempDir;
 
 #[test]
@@ -211,4 +213,79 @@ fn the_canvas_script_marks_stale_lessons_and_draws_every_hyperedge() {
     assert!(page.contains("if (pass !== ((code & 4) ? 2 : status - 1)) continue;"));
     assert!(page.contains("'#9ca3af'][pass]") && page.contains("pass === 2 ? [4, 4] : []"));
     assert!(page.contains("h < meta.hyperedges.length; h++"));
+}
+
+/// A build draws the community page from its graph, not from the graph.json it wrote: the same
+/// bytes, with names from the hubs or from the labels file.
+#[test]
+fn html_from_the_graph_is_the_page_from_graph_json() {
+    let d = TempDir::new();
+    let p = |n: &str| d.path().join(n);
+    let mut g = Graph::new();
+    for id in ["a", "b", "c", "d", "lone"] {
+        g.add_node(Node {
+            id: id.into(),
+            label: format!("<{id}>\u{2028}").into(),
+            file_type: "code".into(),
+            ..Node::default()
+        });
+    }
+    // Two links of one pair, one each way; one inside a community; one to no community.
+    for (a, b) in [
+        ("a", "c"),
+        ("c", "a"),
+        ("a", "b"),
+        ("d", "b"),
+        ("d", "lone"),
+    ] {
+        g.add_edge(Edge {
+            source: a.into(),
+            target: b.into(),
+            relation: Relation::CALLS,
+            ..Edge::default()
+        });
+    }
+    let h = r#"{"id":"h","relation":"both_of","nodes":["a","d"]}"#;
+    g.set_hyperedges(vec![gostd::json::unmarshal(h.as_bytes()).unwrap()]);
+    let communities = [
+        (0, vec!["a".into(), "b".into()]),
+        (1, vec!["c".into(), "d".into()]),
+    ]
+    .into();
+    to_json_at(&g, &communities, &p("graph.json"), "", true).unwrap();
+    let labels = p("labels.json");
+    for file in [None, Some(r#"{"0":"Zero <0>","1":""}"#)] {
+        if let Some(text) = file {
+            fs::write(&labels, text).unwrap();
+        }
+        let json = html_from_json(&p("graph.json"), &labels, &p("a.html"), 2, None).unwrap();
+        let mem = html_from_graph(
+            &g,
+            &communities,
+            &p("graph.json"),
+            &labels,
+            &p("b.html"),
+            2,
+            None,
+        );
+        assert_eq!(mem.unwrap().unwrap(), json);
+        assert_eq!(json, Html::Aggregated { nodes: 2, edges: 1 });
+        let page = |n| {
+            fs::read_to_string(p(n))
+                .unwrap()
+                .replace("a.html", "b.html")
+        };
+        assert_eq!(page("b.html"), page("a.html"));
+    }
+    // Within the limit the page draws the nodes: graph.json gives it.
+    let full = html_from_graph(
+        &g,
+        &communities,
+        &p("graph.json"),
+        &labels,
+        &p("b.html"),
+        5,
+        None,
+    );
+    assert!(full.is_none());
 }
