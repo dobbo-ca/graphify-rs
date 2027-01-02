@@ -49,6 +49,8 @@ pub(super) struct JsNews {
     /// Every scope node in document order, so a lookup does not climb the tree: a
     /// `Node::parent` walks down from the root each time (#371).
     order: Vec<ScopeNode>,
+    /// The kinds of the nodes from the root to the one being visited, for [`holder`].
+    path: Vec<&'static str>,
     scopes: HashMap<Span, HashMap<String, String>>,
     /// Names assigned after their declaration (`x = ...`, `x++`, `for (x of ...)`).
     assigned: HashSet<String>,
@@ -183,15 +185,19 @@ pub(super) fn is_class_name(name: &str) -> bool {
     name.chars().next().is_some_and(gostd::unicode::is_upper)
 }
 
-/// The node that holds the declaration `n`, exported or not: `program` for one of the file
-/// itself, `internal_module` or `module` for one of a TS namespace.
-fn holder(n: Node<'_>) -> Option<&'static str> {
-    let up = n.parent().filter(|p| p.kind() == "export_statement");
-    let p = up.unwrap_or(n).parent()?;
-    p.parent()
-        .filter(|g| matches!(g.kind(), "internal_module" | "module"))
-        .or(Some(p))
-        .map(|p| p.kind())
+/// The kind of the node that holds a declaration, exported or not: `program` for one of the file
+/// itself, `internal_module` or `module` for one of a TS namespace. `path` is the kinds of the
+/// nodes from the root down to the declaration.
+fn holder(path: &[&'static str]) -> Option<&'static str> {
+    let (_, mut up) = path.split_last()?;
+    if let Some((&"export_statement", over)) = up.split_last() {
+        up = over;
+    }
+    let (held, over) = up.split_last()?;
+    let over = over.last();
+    over.filter(|g| matches!(**g, "internal_module" | "module"))
+        .or(Some(held))
+        .copied()
 }
 
 /// `n` without the parentheses around it.
@@ -390,9 +396,8 @@ impl JsNews {
         if !names.iter().any(|x| is_class_name(x)) {
             return;
         }
-        let Some(decl) = n.parent() else { return };
         // A class of a namespace, and a class value of the file, is still the class.
-        let holder = holder(decl);
+        let holder = holder(&self.path[..self.path.len() - 1]);
         if matches!(holder, Some("internal_module" | "module"))
             || at == self.root
                 && (holder != Some("program") || value.is_some_and(|v| v.kind() == "class"))
@@ -419,6 +424,7 @@ impl JsNews {
         src: &[u8],
     ) {
         let kind = n.kind();
+        self.path.push(kind);
         if is_function(kind) || is_block(kind) {
             self.order.push(ScopeNode {
                 span: span(n),
@@ -585,7 +591,7 @@ impl JsNews {
                             }
                             _ => typ == "!fn" || kind == "enum_declaration",
                         }
-                        && !matches!(holder(n), Some("internal_module" | "module"))
+                        && !matches!(holder(&self.path), Some("internal_module" | "module"))
                     {
                         self.hide(outer, &nm, true);
                         if kind.ends_with("class_declaration") {
@@ -608,6 +614,7 @@ impl JsNews {
         for c in kids(n) {
             self.visit(c, scope, func, up, src);
         }
+        self.path.pop();
     }
 
     fn declarator(&mut self, n: Node<'_>, at: Span, src: &[u8]) {

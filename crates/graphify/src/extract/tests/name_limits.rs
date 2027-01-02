@@ -195,6 +195,21 @@ fn jvm_types_are_quick() {
     quick("a.kt", &[("deep types", format!("{open}val a=f(){close}"))]);
 }
 
+#[test]
+fn ts_deep_namespaces_are_quick() {
+    let source = |n: usize, body: &str| {
+        let open = rep(n, |i| format!("namespace Abcdefgh{i}{{{body}"));
+        open + &"}".repeat(n)
+    };
+    quick(
+        "a.ts",
+        &[
+            ("classes", source(4000, "class C{m(){}}")),
+            ("calls", source(1500, "export function f(){g()};")),
+        ],
+    );
+}
+
 /// Comments, and the code after an open brace, are the children of one node.
 #[test]
 fn wide_nodes_are_quick() {
@@ -252,6 +267,14 @@ fn reads_stop_at_the_limits() {
     assert!(binds("a.cpp", cpp(200), "zz"));
     assert!(!binds("a.cpp", cpp(300), "zz"));
 
+    // A function 50 namespaces up, and one 100 up.
+    let ts = |n: usize| {
+        let deep = "namespace B{".repeat(n) + "function f(){zz()}" + &"}".repeat(n);
+        format!("namespace A{{function zz(){{}}{deep}}}")
+    };
+    assert!(binds("a.ts", ts(50), "zz"));
+    assert!(!binds("a.ts", ts(100), "zz"));
+
     let nodes = |rel: &str, src: String| on_worker_stack(|| extract_bytes(rel, src.as_bytes()));
     let types = |rel: &str, src: String| {
         let file = nodes(rel, src);
@@ -259,7 +282,7 @@ fn reads_stop_at_the_limits() {
     };
     assert_eq!(types("a.cs", deep(100, "class Aa{", "}")), 100);
     assert_eq!(types("a.scala", deep(100, "class Aa{", "}")), 100);
-    // No call is lost with the nodes of the deeper classes.
+    // The deeper anonymous classes have no node, but no call of them is lost.
     let java = format!(
         "class A{{void m(){{{}}}}}",
         deep(100, "new Aa(){void m(){f();", "}};")

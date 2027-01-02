@@ -233,6 +233,14 @@ fn ids_and_labels_have_a_limit() {
             format!("namespace {} {{", "x".repeat(40)).repeat(n) + "class C {}" + &"}".repeat(n),
         ),
         (
+            // A pattern in a pattern: only the outer one keeps its text.
+            "c.ts",
+            (0..n)
+                .map(|i| format!("export const {{ a{i}{} = () => {{\n", "x".repeat(40)))
+                .collect::<String>()
+                + &"}} = b;\n".repeat(n),
+        ),
+        (
             "b.swift",
             format!(
                 "class {long} {{\n{}}}\n",
@@ -291,4 +299,14 @@ fn ids_and_labels_have_a_limit() {
             ids.len()
         );
     }
+}
+
+/// D-1360: generated API clients export hundreds of names in one pattern, which is one node.
+#[test]
+fn a_long_pattern_keeps_its_names() {
+    let names: String = (0..300).map(|i| format!("  useGet{i}Query,\n")).collect();
+    let src = format!("export const {{\n{names}}} = api;\n");
+    let r = on_worker_stack(|| extract_bytes("a.ts", src.as_bytes()));
+    let found = |name: &str| r.nodes.iter().any(|n| n.label.contains(name));
+    assert!((0..300).all(|i| found(&format!("useGet{i}Query"))));
 }

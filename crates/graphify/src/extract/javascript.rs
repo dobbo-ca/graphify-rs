@@ -49,6 +49,9 @@ fn js_masks(lang: &'static Language) -> [u32; 5] {
     }
 }
 
+/// D-1370: the namespaces around a call that are searched for the function it names.
+const JS_SCOPES: usize = 64;
+
 /// Go `jsPrimitive`: the type names that are no symbols.
 static JS_PRIMITIVE: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     set(&[
@@ -679,6 +682,8 @@ impl Js {
     /// edge, as upstream's export facts do. Any export statement counts, nested or under a parse
     /// error. A const or let with an identifier value also names its whole pattern.
     fn js_export_orphans(&mut self, root: Node<'_>, src: &[u8], mask: u32) {
+        // The end of the last text that a label keeps whole.
+        let mut whole = 0;
         walk_kinds(Some(root), mask, |ev| {
             let Some(d) = ev.child_by_field_name("declaration") else {
                 return true;
@@ -707,6 +712,14 @@ impl Js {
                 let id = make_id(&[&self.b.stem, &name]);
                 if !degenerate_name(&name) && !self.b.seen.contains(&id) {
                     self.b.add_node(&id, &name, line(ev));
+                    // D-1360: this text has the name of each variable of a pattern, so the label
+                    // keeps all of it. Not of a pattern in another one: its text is there already.
+                    if nm.start_byte() >= whole
+                        && let Some(n) = self.b.res.nodes.last_mut()
+                    {
+                        whole = nm.end_byte();
+                        n.label = name.into();
+                    }
                 }
             }
             true
@@ -763,7 +776,7 @@ impl Js {
                 }
             }
             "function_declaration" | "generator_function_declaration" => self.js_func(n, src),
-            "class_declaration" | "abstract_class_declaration" => self.js_class(n, src),
+            "class_declaration" | "abstract_class_declaration" => self.js_class(n, up, src),
             "interface_declaration" | "type_alias_declaration" | "enum_declaration" => {
                 self.js_named_type(n, src)
             }
@@ -1265,7 +1278,7 @@ impl Js {
     }
 
     /// Go `jsClass`.
-    fn js_class(&mut self, n: Node<'_>, src: &[u8]) {
+    fn js_class(&mut self, n: Node<'_>, up: Node<'_>, src: &[u8]) {
         let name = field_text(n, "name", src);
         if degenerate_name(&name) {
             return;
@@ -1283,10 +1296,8 @@ impl Js {
 
         // `@D export class X {}` hangs the decorator on the export statement.
         self.js_decorators(&class_id, n, src);
-        if let Some(p) = n.parent()
-            && p.kind() == "export_statement"
-        {
-            self.js_decorators(&class_id, p, src);
+        if up.kind() == "export_statement" {
+            self.js_decorators(&class_id, up, src);
         }
 
         let Some(body) = n.child_by_field_name("body") else {
@@ -2767,7 +2778,8 @@ impl Js {
                     return;
                 }
                 // Innermost namespace first; a name in none is a plain global call.
-                for ns in std::iter::successors(body.ns.as_ref(), |ns| ns.up.as_ref()) {
+                let scopes = std::iter::successors(body.ns.as_ref(), |ns| ns.up.as_ref());
+                for ns in scopes.take(JS_SCOPES) {
                     let mut parts: Vec<&str> = vec![self.b.stem.as_str(), "ns"];
                     parts.extend(ns.path.split('\0'));
                     parts.push(&name);

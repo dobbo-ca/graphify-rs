@@ -403,10 +403,12 @@ struct Rec {
 }
 
 /// How much of the bodies of a file is read more than once: a header with no `begin` of its own
-/// (a `forward` one, or one around a nested routine) takes the next body, as upstream.
+/// (a `forward` one, or one around a nested routine) takes the next body, and a `begin` that never
+/// closes reaches to the end of the file, as upstream.
 const SHARED_BODIES: usize = 1 << 20;
 
-/// Empties the bodies past [`SHARED_BODIES`]. The header nearest to a body keeps it.
+/// Empties the bodies past [`SHARED_BODIES`], from the last routine back: of the headers that
+/// share a body the nearest keeps it.
 fn limit_bodies(recs: &mut [Rec]) {
     let (mut first, mut left) = (usize::MAX, SHARED_BODIES);
     for r in recs.iter_mut().rev().filter(|r| !r.body.is_empty()) {
