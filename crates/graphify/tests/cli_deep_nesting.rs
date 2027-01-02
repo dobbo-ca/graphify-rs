@@ -1,8 +1,6 @@
 //! D-1362: a source file nested too deep for the walks of the extractors must not abort the build.
 //! It runs the binary, as a stack overflow cannot be caught.
 
-#![allow(clippy::disallowed_methods)] // no graphify-go twin
-
 mod common;
 
 use common::{TempDir, ok_in, read};
