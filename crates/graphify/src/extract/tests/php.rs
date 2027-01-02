@@ -3044,26 +3044,24 @@ fn test_php_deep_closures_stay_fast() {
         ";}".repeat(n)
     );
     kinds::register_kinds();
-    let start = std::time::Instant::now();
-    crate::testutil::on_worker_stack(|| extract_php("a.php", src.as_bytes()).expect("parses"));
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    crate::testutil::in_time(|| {
+        crate::testutil::on_worker_stack(|| extract_php("a.php", src.as_bytes()).expect("parses"))
+    });
 }
 
-/// The closure of each nested function or method climbed to the file.
+/// The closure of each nested function climbed to the file, and that of a method to the method.
 #[test]
 fn test_php_closures_of_deep_functions_stay_fast() {
-    for (open, close) in [
-        ("function f(){ $x=function(){}; ", "}"),
-        (
-            "class A{ function f(){ $x=function(){ $this->f(); }; ",
-            "}}",
-        ),
-        (
-            "function f(){ if($a){ foreach($a as $b){ $x=fn()=>1; ",
-            "}}}",
-        ),
-    ] {
-        let src = format!("<?php {}{}\n", open.repeat(400), close.repeat(400));
-        crate::extract::tests::util::extract_fast("a.php", &src);
+    let source = |n, (open, close): (&str, &str)| open.repeat(n) + &close.repeat(n);
+    let functions = source(2000, ("function f(){ $x=function(){}; ", "}"));
+    let blocks = (
+        "function f(){ if($a){ foreach($a as $b){ $x=fn()=>1; ",
+        "}}}",
+    );
+    let blocks = source(1000, blocks);
+    let method = source(400, ("if($a){ $x=function(){ $this->f(); }; ", "}"));
+    let method = format!("class A{{ function f(){{ {method} }}}}");
+    for src in [functions, blocks, method] {
+        crate::extract::tests::util::extract_fast("a.php", &format!("<?php {src}\n"));
     }
 }

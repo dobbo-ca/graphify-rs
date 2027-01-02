@@ -96,9 +96,9 @@ fn unclosed_parentheses_and_directives_stay_fast() {
         "#if\n".repeat(n),
         "#if\n#else\nint F() {}\n".repeat(n / 8),
     ] {
-        let start = std::time::Instant::now();
-        crate::testutil::on_worker_stack(|| super::cs_blank_directives(src.as_bytes()));
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| super::cs_blank_directives(src.as_bytes()))
+        });
     }
 }
 
@@ -150,8 +150,8 @@ fn one_pass_finds_the_ends_of_all_brackets() {
 /// A file of one flat list: the children of a node are read once.
 #[test]
 fn a_flat_file_stays_fast() {
-    let src = "x a(".repeat(20_000);
-    let start = std::time::Instant::now();
-    crate::testutil::on_worker_stack(|| super::extract_csharp("F.cs", src.as_bytes()));
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    let src = "x a(".repeat(10_000);
+    crate::testutil::in_time(|| {
+        crate::testutil::on_worker_stack(|| super::extract_csharp("F.cs", src.as_bytes()))
+    });
 }

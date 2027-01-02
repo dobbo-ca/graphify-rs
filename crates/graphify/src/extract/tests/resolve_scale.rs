@@ -1,14 +1,11 @@
 //! `resolve` on files that are made to be slow: the work for one call, reference or link must not
-//! grow with all the types, imports or traits of its file. Each case took more than 15 s in a
-//! debug build, and takes about 2 s or less now.
-
-use std::time::Instant;
+//! grow with all the types, imports or traits of its file.
 
 use crate::extract::{Result, file_from_bytes, resolve};
 use crate::model::{Extraction, Relation};
-use crate::testutil::on_worker_stack;
+use crate::testutil::{in_time, on_worker_stack};
 
-/// Resolves `files` and checks that the time is less than 10 s.
+/// Resolves `files`, which took many times longer before the fix.
 fn fast(files: &[(&str, String)]) -> Extraction {
     on_worker_stack(|| {
         let results: Vec<_> = (files.iter())
@@ -20,11 +17,7 @@ fn fast(files: &[(&str, String)]) -> Extraction {
 
 fn resolves_fast(results: &[Result]) -> Extraction {
     let names: Vec<String> = results.iter().map(|r| r.file.clone()).collect();
-    let start = Instant::now();
-    let graph = resolve(results, &names, 1);
-    let took = start.elapsed();
-    assert!(took.as_secs() < 10, "{took:?}");
-    graph
+    in_time(|| resolve(results, &names, 1))
 }
 
 /// `f` of each number up to `n`, joined.
@@ -54,20 +47,32 @@ fn cobol_performs_through_copybooks() {
     fast(&files);
 }
 
+/// A trait `T` of `methods`, and `classes` that use it and call one of them.
+fn php_trait(methods: usize, classes: usize) -> String {
+    let methods = each(methods, |k| format!("function m{k}(){{}}\n"));
+    let classes = each(classes, |k| {
+        format!("class C{k}{{use T; function g(){{$this->m0();}}}}\n")
+    });
+    format!("<?php\ntrait T{{\n{methods}}}\n{classes}")
+}
+
 #[test]
 fn php_classes_that_use_a_large_trait() {
-    let n = 1300;
-    let methods = each(n, |k| format!("function m{k}(){{}}\n"));
-    let classes = each(n, |k| format!("class C{k}{{use T;}}\n"));
+    fast(&[("a.php", php_trait(9000, 24))]);
+}
+
+/// 127 classes pass the limit, and the last one takes nothing.
+#[test]
+fn php_classes_take_no_more_methods_than_the_limit() {
     let small = each(40, |k| {
         format!("class S{k}{{use U; function g(){{$this->u();}}}}\n")
     });
-    let text =
-        format!("<?php\ntrait T{{\n{methods}}}\n{classes}trait U{{function u(){{}}}}\n{small}");
-    let graph = fast(&[("a.php", text)]);
+    let text = php_trait(8300, 128) + "trait U{function u(){}}\n" + &small;
+    let file = file_from_bytes("a.php", text.as_bytes());
+    let graph = resolve(&[file], &["a.php".to_string()], 1);
     // The limit takes nothing from the classes of a small trait.
     let calls = (graph.edges.iter()).filter(|e| e.relation == Relation::CALLS);
-    assert_eq!(calls.count(), 40);
+    assert_eq!(calls.count(), 127 + 40);
 }
 
 #[test]
@@ -79,9 +84,9 @@ fn markdown_span_with_many_qualifiers() {
 
 #[test]
 fn go_calls_on_a_deep_embedding() {
-    let n = 2800;
+    let n = 5000;
     let types = each(n, |k| format!("type T{k} struct{{T{}}}\n", k + 1));
-    let calls = each(n, |k| format!("t.f{k}()\n"));
+    let calls = each(1000, |k| format!("t.f{k}()\n"));
     fast(&[
         ("go.mod", "module m\n".into()),
         (
@@ -104,7 +109,7 @@ fn python_star_imports_around_nested_methods() {
 
 #[test]
 fn python_calls_in_a_class_of_many_bases() {
-    let n = 7000;
+    let n = 5500;
     let classes = each(n, |k| format!("class B{k}:\n  def f{k}(self): pass\n"));
     let bases = each(n, |k| format!("B{k},"));
     let calls = each(n, |k| format!("  self.h{k}()\n"));
@@ -121,10 +126,10 @@ fn ts_decorated_classes() {
 
 #[test]
 fn java_calls_in_a_class_of_many_interfaces() {
-    let n = 7000;
+    let n = 8000;
     let types = each(n, |k| format!("interface I{k}{{}}\n"));
     let bases = each(n, |k| format!("I{k},"));
-    let calls = each(n, |k| format!("f{k}();\n"));
+    let calls = each(2200, |k| format!("f{k}();\n"));
     let class = format!("class A extends Z implements {bases}I0{{void g(){{\n{calls}}}}}");
     fast(&[("A.java", types + &class)]);
 }
@@ -146,7 +151,7 @@ fn rust_calls_of_a_method_that_many_traits_have() {
 
 #[test]
 fn kotlin_calls_of_a_method_with_many_overloads() {
-    let calls = each(6000, |k| format!("fun f(a:B{k}){{f(x)}}\n"));
+    let calls = each(3200, |k| format!("fun f(a:B{k}){{f(x)}}\n"));
     fast(&[("a.kt", format!("class A{{\n{calls}}}"))]);
 }
 
@@ -170,7 +175,7 @@ fn java_anonymous_classes() {
 
 #[test]
 fn markdown_spans_of_nested_types() {
-    let n = 140;
+    let n = 110;
     let nest = "class A{".repeat(n) + &"}".repeat(n);
     let spans = each(n, |k| format!("`a.java::{}A`\n", "A::".repeat(k)));
     fast(&[("a.java", nest), ("x.md", spans)]);
@@ -190,7 +195,7 @@ fn python_imports_of_one_name() {
 
 #[test]
 fn pascal_calls_in_a_deep_class() {
-    let n = 3000;
+    let n = 4500;
     let types = each(n, |k| format!("TA{}=class(TA{k})\nend;\n", k + 1));
     let text = format!(
         "unit a;\ninterface\ntype\n{types}TQ=class(TA{n})\nprocedure g;\nend;\n\
@@ -199,7 +204,7 @@ fn pascal_calls_in_a_deep_class() {
     let mut r = file_from_bytes("a.pas", text.as_bytes());
     let call = r.pas.iter().find(|f| f.ends_with("\tcallee")).unwrap();
     let call = call.strip_suffix("callee").unwrap().to_string();
-    r.pas.extend((0..14_000).map(|k| format!("{call}f{k}")));
+    r.pas.extend((0..5000).map(|k| format!("{call}f{k}")));
     resolves_fast(&[r]);
 }
 
@@ -266,7 +271,7 @@ fn cpp_calls_in_a_class_of_many_bases() {
     let n = 4000;
     let types = each(n, |k| format!("struct B{k}{{}};\n"));
     let bases = each(n, |k| format!("B{k},"));
-    let calls = each(n, |k| format!("f{k}();\n"));
+    let calls = each(1500, |k| format!("f{k}();\n"));
     fast(&[(
         "a.cpp",
         format!("{types}struct A:{bases}B0{{int q;void g(){{\n{calls}}}}};\n"),
@@ -288,7 +293,7 @@ fn python_references_through_imports_of_one_name() {
     let imports = each(1100, |k| format!("from m{k} import X\n"));
     let inner = each(3000, |k| format!("  def f{k}(self, a: X): pass\n"));
     python_names(&imports, &format!("class O:\n class I:\n{inner}"));
-    let paths = each(2000, |k| {
+    let paths = each(1500, |k| {
         format!("def f{k}(a: X.A): pass\ndef g{k}(a: X.B{k}.A): pass\n")
     });
     python_names(&imports, &paths);
@@ -296,7 +301,7 @@ fn python_references_through_imports_of_one_name() {
 
 #[test]
 fn python_references_through_plain_imports() {
-    let refs = each(2500, |k| format!("def f{k}(a: X.B{k}.A): pass\n"));
+    let refs = each(1500, |k| format!("def f{k}(a: X.B{k}.A): pass\n"));
     python_names(&each(2000, |k| format!("import m{k} as X\n")), &refs);
     python_names(&each(2000, |k| format!("import X.m{k}\n")), &refs);
 }

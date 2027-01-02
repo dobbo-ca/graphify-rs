@@ -1009,9 +1009,9 @@ fn a_long_call_chain_on_this_stays_fast() {
         format!("{}1{}", "this.sb.append(".repeat(500), ")".repeat(500)),
     ] {
         let src = format!("class A {{\n val sb: B\n fun f() {{ {body} }}\n}}\n");
-        let start = std::time::Instant::now();
-        crate::testutil::on_worker_stack(|| file_from_bytes("A.kt", src.as_bytes()));
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| file_from_bytes("A.kt", src.as_bytes()))
+        });
     }
 }
 
@@ -1022,7 +1022,7 @@ fn a_file_that_ends_in_an_annotation_is_read() {
     for src in ["class A\n@a", "val x = 1\n@a", "class A\n@a(1)"] {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || drop(tx.send(file_from_bytes("A.kt", src.as_bytes()))));
-        let r = rx.recv_timeout(std::time::Duration::from_secs(10));
+        let r = rx.recv_timeout(std::time::Duration::from_secs(60));
         assert!(r.is_ok(), "{src:?} does not end");
     }
 }

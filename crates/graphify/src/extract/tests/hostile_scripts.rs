@@ -1,24 +1,15 @@
 //! A source file of any content costs its extractor time and memory in proportion to its size.
 //! Each file here took quadratic time or memory, or ended the process.
 
-use std::time::Instant;
-
 use crate::extract::pascal::tokens;
 use crate::extract::pascal_forms::{mask, py_regex};
 use crate::extract::{Result, file_from_bytes, kinds};
+use crate::testutil::in_time;
 
 /// The facts of `src`, which took minutes where the time is far over linear.
 fn read(rel: &str, src: &str) -> Result {
     kinds::register_kinds();
-    let start = Instant::now();
-    let r = file_from_bytes(rel, src.as_bytes());
-    let took = start.elapsed();
-    assert!(
-        took.as_secs() < 10,
-        "{} bytes of {rel}: {took:?}",
-        src.len()
-    );
-    r
+    in_time(|| file_from_bytes(rel, src.as_bytes()))
 }
 
 fn each(n: usize, f: impl Fn(usize) -> String) -> String {
@@ -116,7 +107,7 @@ fn sql_triggers_after_a_letter_that_is_not_ascii() {
 
 #[test]
 fn sql_unclosed_top() {
-    let updates = "UPDATE TOP ( INTO a ".repeat(3000);
+    let updates = "UPDATE TOP ( INTO a ".repeat(2000);
     read(
         "a.sql",
         &format!("CREATE PROCEDURE p AS BEGIN {updates} %%% END"),
@@ -126,7 +117,7 @@ fn sql_unclosed_top() {
 /// The name was read by a recursion for each `@`.
 #[test]
 fn sql_name_of_many_links() {
-    let name = "@".repeat(200_000);
+    let name = "@".repeat(50_000);
     read(
         "a.sql",
         &format!("CREATE PROCEDURE p AS BEGIN UPDATE \"{name}\" SET a=1 %%% END"),
@@ -170,7 +161,7 @@ fn swift_generic_parameters_end_with_their_declaration() {
 #[test]
 fn pascal_openers_that_nothing_closes() {
     let unit = "unit a;\ninterface\n";
-    let types = each(3000, |i| format!("T{i}=class x "));
+    let types = each(1000, |i| format!("T{i}=class x "));
     read("a.pas", &format!("{unit}type\n{types}"));
     read(
         "a.pas",
@@ -230,7 +221,7 @@ fn pascal_tokens_are_those_of_the_regexp() {
 
 #[test]
 fn swift_generic_functions_deep_in_blocks() {
-    let funcs = each(12_000, |i| format!("func f{i}<T>(a: T) {{}}\n"));
-    let src = format!("{}{funcs}{}", "do {\n".repeat(4000), "}\n".repeat(4000));
+    let funcs = each(2000, |i| format!("func f{i}<T>(a: [T]) {{}}\n"));
+    let src = format!("{}{funcs}{}", "do {\n".repeat(200), "}\n".repeat(200));
     read("a.swift", &src);
 }

@@ -232,9 +232,7 @@ fn calls_on_one_long_line_are_linear() {
          PROCEDURE DIVISION.\nP1.\n{}DISPLAY \"CALL 'B' \" CALL 'C'\n",
         "CALL 'A' ".repeat(5000)
     );
-    let start = std::time::Instant::now();
-    let res = file_from_bytes("a.cbl", src.as_bytes());
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let res = crate::testutil::in_time(|| file_from_bytes("a.cbl", src.as_bytes()));
     assert_eq!(res.calls.len(), 5001);
     assert!(!res.call_text.contains(&"B".to_string()));
 }

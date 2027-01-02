@@ -682,9 +682,7 @@ fn a_glob_of_many_double_stars_is_matched_fast() {
     dir.write("package.json", root.as_bytes());
     dir.write(&format!("{deep}package.json"), b"{\"name\":\"p\"}");
     let manifests = collect_manifests(dir.path()).expect("manifests");
-    let start = std::time::Instant::now();
-    let r = introspect_manifests(dir.path(), &manifests);
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    let r = crate::testutil::in_time(|| introspect_manifests(dir.path(), &manifests));
     let member = format!(".\t{}\tp\t", deep.trim_end_matches('/'));
     assert!(r.js_workspaces.iter().any(|l| l.starts_with(&member)));
 }

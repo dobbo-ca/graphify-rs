@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::extract::{file_from_bytes, resolve};
+use crate::testutil::{in_time, on_worker_stack};
 
 /// One resolved edge as labels: (source label, relation, target label).
 pub(crate) type LabelEdge = (String, String, String);
@@ -110,15 +111,8 @@ pub(crate) fn want_edges(srcs: &[(&str, &str)], want: &[[&str; 3]], unwanted: &[
     }
 }
 
-/// Extracts `src` on a worker stack, which must not take 5 s: each file given here took longer
-/// when something was read again for each part of it.
+/// Extracts `src` on a worker stack in time that is near its size: each file given here took
+/// longer when something was read again for each part of it.
 pub(crate) fn extract_fast(rel: &str, src: &str) -> crate::extract::Result {
-    let start = std::time::Instant::now();
-    let r = crate::testutil::on_worker_stack(|| extract_bytes(rel, src.as_bytes()));
-    assert!(
-        start.elapsed().as_secs() < 5,
-        "{rel}: {:?}",
-        start.elapsed()
-    );
-    r
+    in_time(|| on_worker_stack(|| extract_bytes(rel, src.as_bytes())))
 }

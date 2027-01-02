@@ -273,8 +273,6 @@ fn unclosed_quotes_and_runs_of_cuda_markers_stay_fast() {
         "__host__ a ".repeat(30_000),
         format!("{} operator int();", "__host__ a ".repeat(30_000)),
     ] {
-        let start = std::time::Instant::now();
-        decl(&src);
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| decl(&src));
     }
 }

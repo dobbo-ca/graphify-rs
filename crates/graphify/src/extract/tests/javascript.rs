@@ -250,7 +250,5 @@ fn many_unknown_decorators_resolve_fast() {
     let fields: String = (0..16_000).map(|i| format!("@Dec() a{i};\n")).collect();
     let src = format!("class C {{\n{fields}}}\n");
     let results = [file_from_bytes("a.ts", src.as_bytes())];
-    let start = std::time::Instant::now();
-    resolve(&results, &["a.ts".to_string()], 1);
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    crate::testutil::in_time(|| resolve(&results, &["a.ts".to_string()], 1));
 }

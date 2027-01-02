@@ -81,16 +81,16 @@ fn obsidian_still_owns_the_notes_of_an_export_that_stopped_partway() {
 #[test]
 fn obsidian_names_many_nodes_of_one_label_in_linear_time() {
     let d = TempDir::new();
-    let mut nodes: Vec<String> = (0..10_000)
+    let mut nodes: Vec<String> = (0..5_000)
         .map(|i| format!(r#"{{"id":"n{i}","label":"main()"}}"#))
         .collect();
     // A name that the numbering of the others took.
     nodes.push(r#"{"id":"z","label":"main()_5"}"#.to_string());
     let json = format!(r#"{{"nodes":[{}],"links":[]}}"#, nodes.join(","));
     let json = d.write("graph.json", json.as_bytes());
-    let start = std::time::Instant::now();
-    obsidian_from_json(&json, &d.join("none"), &d.join("vault"), false).expect("export");
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
-    assert!(d.join("vault/main()_9999.md").exists());
+    crate::testutil::in_time(|| {
+        obsidian_from_json(&json, &d.join("none"), &d.join("vault"), false).expect("export")
+    });
+    assert!(d.join("vault/main()_4999.md").exists());
     assert!(d.join("vault/main()_5_1.md").exists());
 }

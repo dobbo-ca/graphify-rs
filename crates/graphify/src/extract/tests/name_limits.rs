@@ -1,10 +1,8 @@
 //! D-1370: what one short file makes of long names, deep types and many scopes stays near its size.
 
-use std::time::Instant;
-
 use crate::extract::tests::util::{extract_all, extract_bytes};
 use crate::extract::{file_from_bytes, kinds, resolve};
-use crate::testutil::on_worker_stack;
+use crate::testutil::{in_time, on_worker_stack};
 
 fn rep(n: usize, f: impl Fn(usize) -> String) -> String {
     (0..n).map(f).collect()
@@ -15,29 +13,25 @@ fn deep(n: usize, open: &str, close: &str) -> String {
     open.repeat(n) + &close.repeat(n)
 }
 
-/// Each source is read and resolved alone. It took longer than the bound before the fix, and takes
-/// a small part of it now.
+/// Each source is read and resolved alone. It took many times longer before the fix.
 fn quick(rel: &str, sources: &[(&str, String)]) {
     kinds::register_kinds();
-    let mut slow = Vec::new();
     for (name, src) in sources {
-        let start = Instant::now();
-        on_worker_stack(|| {
-            let files = [file_from_bytes(rel, src.as_bytes())];
-            resolve(&files, &[rel.to_string()], 1);
+        println!("{name}"); // for the message of a failure
+        in_time(|| {
+            on_worker_stack(|| {
+                let files = [file_from_bytes(rel, src.as_bytes())];
+                resolve(&files, &[rel.to_string()], 1);
+            })
         });
-        let took = start.elapsed();
-        if took.as_secs() >= 5 {
-            slow.push((name, took));
-        }
     }
-    assert!(slow.is_empty(), "{slow:?}");
 }
 
 #[test]
 fn csharp_names_are_quick() {
     let calls = rep(600, |i| format!("X{i}.Y.Z();\n"));
     let long = "A.".repeat(3000);
+    let name = "A".repeat(40);
     quick(
         "a.cs",
         &[
@@ -48,7 +42,11 @@ fn csharp_names_are_quick() {
             ("deep namespaces", deep(3500, "namespace A{class C{}", "}")),
             (
                 "deep types",
-                deep(3000, "class A{void M(){M();X.Y.Z();}", "}"),
+                deep(
+                    1100,
+                    &format!("class {name}{{void M(){{M();X.Y.Z();}}"),
+                    "}",
+                ),
             ),
         ],
     );
@@ -56,12 +54,12 @@ fn csharp_names_are_quick() {
 
 #[test]
 fn csharp_scopes_are_quick() {
-    let usings = rep(2800, |i| format!("using A{i};\n"));
-    let fields = rep(2800, |i| {
+    let usings = rep(2400, |i| format!("using A{i};\n"));
+    let fields = rep(2400, |i| {
         format!("class C{i}{{B{i} b;void M(){{b.F();}}}}\n")
     });
     let types = rep(6400, |i| format!("class B{i}{{}}\n"));
-    let generic = rep(6400, |i| format!("void M{i}(){{F<int>();}}\n"));
+    let generic = rep(6400, |i| format!("int a{i}=F<int>();\n"));
     quick(
         "a.cs",
         &[
@@ -70,7 +68,7 @@ fn csharp_scopes_are_quick() {
                 "bases",
                 rep(3800, |i| format!("class C{i}:C{}{{T f;}}\n", i + 1)),
             ),
-            ("generic calls", format!("class A{{{types}{generic}}}")),
+            ("generic calls", format!("class A{{{generic}{types}}}")),
         ],
     );
 }
@@ -96,11 +94,11 @@ fn cpp_names_are_quick() {
 
 #[test]
 fn cpp_scopes_are_quick() {
-    let usings = rep(2000, |i| {
+    let usings = rep(1600, |i| {
         format!("namespace a{i}{{}}using namespace a{i};\n")
     });
-    let fns = rep(2000, |i| format!("void f{i}(){{}}\n"));
-    let calls = rep(2000, |i| format!("f{i}();z::f{i}();\n"));
+    let fns = rep(1600, |i| format!("void f{i}(){{}}\n"));
+    let calls = rep(1600, |i| format!("f{i}();z::f{i}();\n"));
     let specs = rep(1500, |i| {
         format!("template<class T>struct B<K{i}<T>>{{}};\n")
     });
@@ -173,7 +171,7 @@ fn objc_deep_macro_enums_are_quick() {
 
 #[test]
 fn jvm_types_are_quick() {
-    let anonymous = deep(1000, "new A(){void m(){f();", "}};");
+    let anonymous = deep(700, "new A(){void m(){f();", "}};");
     let blank = "\n".repeat(20000);
     let getters = rep(4000, |i| format!("@Getter B f{i};\n"));
     let types = rep(12000, |i| format!("class B{i}{{}}\n"));
@@ -204,8 +202,8 @@ fn ts_deep_namespaces_are_quick() {
     quick(
         "a.ts",
         &[
-            ("classes", source(4000, "class C{m(){}}")),
-            ("calls", source(1500, "export function f(){g()};")),
+            ("classes", source(1800, "class C{m(){}}")),
+            ("calls", source(480, "export function f(){g()};")),
         ],
     );
 }

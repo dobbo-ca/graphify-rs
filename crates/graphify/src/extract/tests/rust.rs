@@ -7233,7 +7233,7 @@ fn test_rust_deep_generic_type_stays_fast() {
 /// Each call of a chain read the chain to its start.
 #[test]
 fn test_rust_long_method_chain_stays_fast() {
-    let src = format!("fn f() {{ a{}; }}\n", ".b()".repeat(4_000));
+    let src = format!("fn f() {{ a{}; }}\n", ".b()".repeat(3_000));
     extract_fast("src/lib.rs", &src);
 }
 

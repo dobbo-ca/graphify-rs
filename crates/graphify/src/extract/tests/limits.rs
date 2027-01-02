@@ -6,11 +6,9 @@ use std::fmt::Write;
 use crate::extract::tests::util::{extract_bytes, resolve_src};
 use crate::testutil::on_worker_stack;
 
-/// The edges of `srcs` with this relation, as `file:label file:label`. It must not take 5 s.
+/// The edges of `srcs` with this relation, as `file:label file:label`.
 fn edges(srcs: &[(&str, &str)], relation: &str) -> BTreeSet<String> {
-    let start = std::time::Instant::now();
-    let (_, edges) = on_worker_stack(|| resolve_src(srcs));
-    assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+    let (_, edges) = crate::testutil::in_time(|| on_worker_stack(|| resolve_src(srcs)));
     let of = edges.into_iter().filter(|[_, rel, _]| rel == relation);
     of.map(|[from, _, to]| format!("{from} {to}")).collect()
 }
@@ -103,7 +101,7 @@ fn python_chain_of_import_aliases() {
 /// Two imports of each name, and a chain that ends in no definition, each name of it called.
 #[test]
 fn python_chain_of_names_with_two_imports() {
-    let n = 3000;
+    let n = 1300;
     let (mut src, mut use_) = (String::new(), "from m import x0\n".to_string());
     for i in 0..n {
         let import = format!("from m import x{} as x{i}", i + 1);

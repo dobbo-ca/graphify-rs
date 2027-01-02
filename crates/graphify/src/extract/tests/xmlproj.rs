@@ -279,9 +279,7 @@ fn slnx_of_nested_projects_is_linear() {
         .map(|i| format!("<Project Path=\"a{i}\"><BuildDependency Project=\"a0\"/>"))
         .collect();
     let src = format!("<Solution>{open}{}</Solution>", "</Project>".repeat(n));
-    let start = std::time::Instant::now();
-    let res = crate::testutil::on_worker_stack(move || run("S.slnx", &src));
-    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
+    let res = crate::testutil::in_time(|| crate::testutil::on_worker_stack(|| run("S.slnx", &src)));
     let imports = res
         .edges
         .iter()

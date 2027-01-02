@@ -294,8 +294,8 @@ fn aliases_in_deep_scopes_stay_fast() {
         ("namespace a {\nusing c::d;\nclass b;\n", "}\n"),
     ] {
         let src = open.repeat(n) + &close.repeat(n);
-        let start = std::time::Instant::now();
-        crate::testutil::on_worker_stack(|| extract_cpp("a.cpp", src.as_bytes()));
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| extract_cpp("a.cpp", src.as_bytes()))
+        });
     }
 }

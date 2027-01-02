@@ -296,21 +296,23 @@ fn fortran_capital_f_keeps_the_text_after_a_concatenation() {
 #[cfg(target_os = "linux")]
 #[test]
 fn fortran_a_stopped_cpp_leaves_no_process() {
-    // The `cc1` of this session that run.
+    // The most CPU time, in ticks of 10 ms, of a `cc1` of this session that runs.
     let running = || {
         let stat = |p: &std::path::Path| {
             let s = std::fs::read_to_string(p).ok()?;
             let (name, rest) = s.split_once('(')?.1.rsplit_once(") ")?;
             let f: Vec<String> = rest.split(' ').map(str::to_string).collect();
-            Some((name.to_string(), f[0].clone(), f[3].clone()))
+            let cpu = f[11].parse::<u32>().ok()? + f[12].parse::<u32>().ok()?;
+            Some((name.to_string(), f[0].clone(), f[3].clone(), cpu))
         };
         let session = stat("/proc/self/stat".as_ref()).unwrap().2;
         gostd::filepath::glob("/proc/[0-9]*/stat".as_ref())
             .unwrap()
             .iter()
             .filter_map(|p| stat(p))
-            .filter(|(name, state, sid)| name == "cc1" && state != "Z" && *sid == session)
-            .count()
+            .filter(|(name, state, sid, _)| name == "cc1" && state != "Z" && *sid == session)
+            .map(|(.., cpu)| cpu)
+            .max()
     };
     // One write of `cc1` is past `CPP_MAX`, so that no later one meets the closed pipe.
     let mut src = format!(
@@ -326,10 +328,9 @@ fn fortran_a_stopped_cpp_leaves_no_process() {
     }
     src.push_str(&"a6\n".repeat(1200));
     file_from_bytes("m.F90", src.as_bytes());
-    // Another test can run a `cpp` of its own for a moment.
-    let end = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-    while running() > 0 {
-        assert!(std::time::Instant::now() < end, "cc1 still runs");
+    // Another test can run a `cpp` of its own, which takes far less than these 2 s.
+    while let Some(cpu) = running() {
+        assert!(cpu < 200, "cc1 still runs");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }

@@ -369,8 +369,6 @@ fn a_ladder_of_diamonds_stays_fast() {
             src += &format!("struct A{i} : {bases} {{}};\nstruct B{i} : {bases} {{}};\n");
         }
         src += "void f() { A24 x; x.go(); }\n";
-        let start = std::time::Instant::now();
-        edges(&[("a.cpp", &src)]);
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| edges(&[("a.cpp", &src)]));
     }
 }

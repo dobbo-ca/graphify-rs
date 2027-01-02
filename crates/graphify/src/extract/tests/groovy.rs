@@ -536,8 +536,8 @@ fn unclosed_and_nested_type_arguments_stay_fast() {
         .into_iter()
         .chain(strings)
     {
-        let start = std::time::Instant::now();
-        crate::testutil::on_worker_stack(|| file_from_bytes("A.groovy", src.as_bytes()));
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| {
+            crate::testutil::on_worker_stack(|| file_from_bytes("A.groovy", src.as_bytes()))
+        });
     }
 }

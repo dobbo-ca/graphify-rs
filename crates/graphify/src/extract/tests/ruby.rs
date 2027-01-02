@@ -1325,8 +1325,6 @@ fn test_ruby_deep_nesting_stays_fast() {
     let classes = lines(200, &|i| format!("class M{i}\ndef f; g; end\n")) + &"end\n".repeat(200);
     kinds::register_kinds();
     for src in [defs, classes] {
-        let start = std::time::Instant::now();
-        extract_ruby("a.rb", src.as_bytes()).expect("parses");
-        assert!(start.elapsed().as_secs() < 3, "{:?}", start.elapsed());
+        crate::testutil::in_time(|| extract_ruby("a.rb", src.as_bytes()).expect("parses"));
     }
 }
