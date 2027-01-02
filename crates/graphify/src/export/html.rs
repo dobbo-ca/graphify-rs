@@ -417,7 +417,8 @@ pub fn html_from_graph(
         .into_iter()
         .map(|(c, count)| (c, (name(c), count)))
         .collect();
-    let of_end = |id: &str| member.get(id).copied();
+    // As `text()` of graph.json: a link end of "" is none.
+    let of_end = |id: &str| member.get(id).filter(|_| !id.is_empty()).copied();
     let ends = g
         .edges()
         .iter()

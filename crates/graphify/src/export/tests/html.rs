@@ -222,7 +222,8 @@ fn html_from_the_graph_is_the_page_from_graph_json() {
     let d = TempDir::new();
     let p = |n: &str| d.path().join(n);
     let mut g = Graph::new();
-    for id in ["a", "b", "c", "d", "lone"] {
+    // "" is the id of a file like `_.md`: its node counts, its links do not.
+    for id in ["a", "b", "c", "d", "lone", ""] {
         g.add_node(Node {
             id: id.into(),
             label: format!("<{id}>\u{2028}").into(),
@@ -237,6 +238,8 @@ fn html_from_the_graph_is_the_page_from_graph_json() {
         ("a", "b"),
         ("d", "b"),
         ("d", "lone"),
+        ("", "c"),
+        ("d", ""),
     ] {
         g.add_edge(Edge {
             source: a.into(),
@@ -246,9 +249,14 @@ fn html_from_the_graph_is_the_page_from_graph_json() {
         });
     }
     let h = r#"{"id":"h","relation":"both_of","nodes":["a","d"]}"#;
-    g.set_hyperedges(vec![gostd::json::unmarshal(h.as_bytes()).unwrap()]);
+    let e = r#"{"id":"e","label":"","nodes":["","d"]}"#;
+    g.set_hyperedges(
+        [h, e]
+            .map(|h| gostd::json::unmarshal(h.as_bytes()).unwrap())
+            .into(),
+    );
     let communities = [
-        (0, vec!["a".into(), "b".into()]),
+        (0, vec!["a".into(), "b".into(), "".into()]),
         (1, vec!["c".into(), "d".into()]),
     ]
     .into();
@@ -284,7 +292,7 @@ fn html_from_the_graph_is_the_page_from_graph_json() {
         &p("graph.json"),
         &labels,
         &p("b.html"),
-        5,
+        6,
         None,
     );
     assert!(full.is_none());
