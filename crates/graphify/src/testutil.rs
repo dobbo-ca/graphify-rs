@@ -65,7 +65,7 @@ pub fn on_worker_stack<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 /// The result of `work`, which must take less than 70 times as long as plain work timed beside it:
 /// a limit in seconds fails on a slow or busy machine. With its fix each input here takes at most 30
-/// times as long, and without it a test has one that takes more than 140 times. The best of three
+/// times as long, and without it a test has one that takes more than 100 times. The best of three
 /// counts.
 #[track_caller]
 pub fn in_time<T>(work: impl Fn() -> T) -> T {
