@@ -1,6 +1,7 @@
 //! D-523, D-1320: `build`, `update`, `watch` and `cluster-only` write `graph.html` when it is
 //! missing, and the pages graphify made follow graph.json (upstream `watch.py`, #375).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -9,6 +10,7 @@ use super::main::rc_for;
 use super::{Error, Out};
 use crate::detect::dir_names;
 use crate::export;
+use crate::model::{Graph, Text};
 
 /// A node limit: whether it is below 0, and its size. A number too large to hold is no limit.
 pub(super) fn node_limit(v: &str) -> Option<(bool, usize)> {
@@ -47,6 +49,9 @@ fn ours(page: &str, template: &str, footer: &str) -> bool {
     page.starts_with(head(template)) && page.strip_suffix(tail).is_some_and(|p| p.ends_with(footer))
 }
 
+/// The graph and communities graph.json was just written from.
+pub(super) type Written<'a> = (&'a Graph, &'a BTreeMap<i64, Vec<Text>>);
+
 /// Renders `graph.html` when it is missing or graphify's own. One of our own that is not to be
 /// rendered (`html`, a limit of 0) or cannot be is removed, as it shows an older graph. A page
 /// that cannot be written is a warning.
@@ -54,6 +59,7 @@ pub(super) fn graph_page(
     out_dir: &str,
     html: bool,
     no_hulls: bool,
+    mem: Option<Written<'_>>,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
     let dir = Path::new(out_dir);
@@ -81,7 +87,8 @@ pub(super) fn graph_page(
         } else {
             rc_for(&graph.to_string_lossy(), stderr).viz_hulls
         };
-        export::html_from_json(&graph, &labels, &page, limit, hulls)
+        mem.and_then(|(g, c)| export::html_from_graph(g, c, &graph, &labels, &page, limit, hulls))
+            .unwrap_or_else(|| export::html_from_json(&graph, &labels, &page, limit, hulls))
     });
     match done {
         Some(Ok(export::Html::Full | export::Html::Aggregated { .. })) => Ok(()),
@@ -161,7 +168,7 @@ pub(super) fn unchanged(
         },
     };
     if wanted {
-        graph_page(out_dir, true, false, stderr)?;
+        graph_page(out_dir, true, false, None, stderr)?;
     }
     Ok(())
 }
@@ -173,9 +180,10 @@ pub(super) fn refresh(
     html: bool,
     callflow: bool,
     no_hulls: bool,
+    mem: Option<Written<'_>>,
     stderr: Out<'_>,
 ) -> Result<(), Error> {
-    graph_page(out_dir, html, no_hulls, stderr)?;
+    graph_page(out_dir, html, no_hulls, mem, stderr)?;
     callflow_pages(out_dir, callflow, stderr)
 }
 
